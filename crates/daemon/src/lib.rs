@@ -127,6 +127,9 @@ struct Worker {
     finished: watch::Receiver<Option<Result<Shutdown, Error>>>,
     /// Cancelled once every resource has been released after shutdown.
     released: CancellationToken,
+    /// Resources reach the script through the policy, so dropping the daemon
+    /// alone would not drop and stop it.
+    script: Arc<OnceLock<Script>>,
     _deadline: AbortOnDropHandle<()>,
 }
 
@@ -201,6 +204,7 @@ impl Daemon {
             force: force.clone(),
             finished: completion,
             released,
+            script: policy.script.clone(),
             _deadline: AbortOnDropHandle::new(deadline),
         };
 
@@ -357,6 +361,9 @@ impl Drop for Worker {
         self.shutdown.cancel();
         self.stopping.cancel();
         self.force.cancel();
+        if let Some(script) = self.script.get() {
+            script.stop();
+        }
     }
 }
 
@@ -437,6 +444,10 @@ async fn serve(
         stopping.cancel();
         policy.calls.close();
         policy.calls.wait().await;
+        // Errors from the last calls are reported before the environment stops.
+        if let Err(error) = script.finish().await {
+            tracing::debug!(%error, "reporting unhandled policy errors failed");
+        }
         hooks
     };
 
@@ -454,7 +465,11 @@ async fn serve(
 
     tokio::select! {
         biased;
-        _ = force.cancelled() => Ok(Shutdown::TimedOut),
+        _ = force.cancelled() => {
+            // Calls after the deadline would wait for an environment that is stopping.
+            stopping.cancel();
+            Ok(Shutdown::TimedOut)
+        }
         result = script.finished() => Err(match result {
             Ok(()) => Error::Closed,
             Err(error) => error.into(),

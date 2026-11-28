@@ -19,7 +19,7 @@ const LOADER = "file:///kotoconn/loader.cjs";
 
 const binding = process._linkedBinding("kotoconn");
 const controller = new AbortController();
-const { kotoconn, internal } = binding.start(id, { invoke, shutdown });
+const { kotoconn, internal } = binding.start(id, { invoke, shutdown, finish });
 kotoconn.shutdown_signal = controller.signal;
 // For the modules that the bootstrap serves.
 binding.kotoconn = kotoconn;
@@ -122,6 +122,11 @@ process.on("rejectionHandled", (promise) => unhandled.delete(promise));
 process.on("uncaughtException", (error) => report("exception", describe(error)));
 
 const nextImmediate = () => new Promise((resolve) => setImmediate(resolve));
+
+// Reporting a reason can reject another promise, which schedules another report.
+async function finish() {
+  while (flushing) await nextImmediate();
+}
 
 async function startup() {
   const load = createRequire(entry)(LOADER);

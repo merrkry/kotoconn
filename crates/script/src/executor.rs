@@ -12,8 +12,8 @@ use std::sync::Arc;
 type Job = Box<dyn FnOnce(&Env) + Send>;
 
 /// Runs jobs on the JavaScript thread, in order. While any clone exists, the
-/// environment's event loop stays alive. Jobs that arrive after the environment
-/// stopped are dropped without running.
+/// environment's event loop stays alive. Jobs still queued when the environment
+/// stops never run, and Node-API may leak them instead of dropping them.
 #[derive(Clone)]
 pub(crate) struct Executor(Arc<ThreadsafeFunction<Job, (), (), napi::Status, false>>);
 

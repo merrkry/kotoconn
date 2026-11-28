@@ -183,6 +183,20 @@ impl Script {
         .await
     }
 
+    /// Reports the unhandled rejections and exceptions seen so far, which policy
+    /// can still handle until the event loop checks for immediates.
+    pub async fn finish(&self) -> Result<(), Error> {
+        self.call(|env, host, reply| {
+            host.finish(
+                env,
+                Box::new(move |_, result| {
+                    let _ = reply.send(result.map(drop).map_err(Error));
+                }),
+            );
+        })
+        .await
+    }
+
     /// Stops the environment, even while JavaScript runs. Pending calls fail.
     pub fn stop(&self) {
         self.stopping.store(true, Ordering::Release);
@@ -245,7 +259,12 @@ impl Script {
                 let _ = reply.send(Err(error.into()));
             }
         });
-        result.await.map_err(|_| stopped())?
+        // Node.js discards jobs still queued when the environment stops without
+        // dropping them, so their reply channels never close.
+        tokio::select! {
+            result = result => result.map_err(|_| stopped())?,
+            _ = settled(&self.finished) => Err(stopped()),
+        }
     }
 }
 

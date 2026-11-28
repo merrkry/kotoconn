@@ -41,6 +41,8 @@ pub(crate) struct Bootstrap {
     pub invoke: Callback,
     /// Starts shutdown and runs the shutdown hooks; resolves once they have run.
     pub shutdown: Callback,
+    /// Resolves once the unhandled errors seen so far have been reported.
+    pub finish: Callback,
 }
 
 /// Lives on the environment's JavaScript thread for as long as the environment.
@@ -165,9 +167,16 @@ impl Host {
 
     /// Runs shutdown: pending and later sleeps reject, then shutdown hooks run.
     pub fn shutdown(&self, env: &Env, done: Settled) {
-        match self
-            .bootstrap
-            .shutdown
+        self.call_bootstrap(env, &self.bootstrap.shutdown, done);
+    }
+
+    /// Reports the unhandled errors seen so far.
+    pub fn finish(&self, env: &Env, done: Settled) {
+        self.call_bootstrap(env, &self.bootstrap.finish, done);
+    }
+
+    fn call_bootstrap(&self, env: &Env, function: &Callback, done: Settled) {
+        match function
             .unknown(env)
             .and_then(|function| Ok((function, Undefined.into_js(env)?)))
         {
