@@ -27,14 +27,14 @@ ARCHITECTURES = ("x86_64", "aarch64")
 
 # Release asset digests by architecture.
 LIBNODE = {
-    "x86_64": "",
-    "aarch64": "",
+    "x86_64": "7817e81899e3d0cbd571f2924caaa2e7b46816664bab1703498df3413f5e29f2",
+    "aarch64": "9e2b497a9d8615c45761f792183efe83936ce4ff75e15fc6999a2769d01601ce",
 }
 # The shim source these builds came from, and their digests by architecture.
-SHIM_BUILT_FROM = ""
+SHIM_BUILT_FROM = "7476a2d02bd001ab"
 SHIM_BUILDS = {
-    "x86_64": "",
-    "aarch64": "",
+    "x86_64": "31ff4ae0a51da268ed26f9b59c8eb98a6fd386d9b89ade2d527a26e4043a635f",
+    "aarch64": "41272730e285dce11a089d6c21a7f4f32ec996c090f2e81b6923f7aef52e0524",
 }
 
 
