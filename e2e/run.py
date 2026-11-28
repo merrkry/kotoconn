@@ -77,8 +77,9 @@ def policy(
     obfuscated: bool = False,
 ):
     source = """import { kotoconn as k } from '@kotoconn/bindings';
+import { lookup } from '@kotoconn/api';
 import { destination } from './routing.ts';
-const resolver = async name => await k.lookup(name);
+const resolver = async name => await lookup(name);
 const listenPort: number = await Promise.resolve(1080);
 """
     if naive is not None:
@@ -93,7 +94,7 @@ const listenPort: number = await Promise.resolve(1080);
             config = "{}"
         else:
             # Resolve at startup so the generated policy also exercises top-level await.
-            source += f"const address{index} = (await k.lookup('{server}'))[0];\n"
+            source += f"const address{index} = (await lookup('{server}'))[0];\n"
             config = f"{{server: k.ip_endpoint(address{index}, {port})"
             if kind == "shadowsocks2022":
                 config += f", password: '{KEY}'"
@@ -132,10 +133,11 @@ await k.inbound({{
 """
     # The TypeScript suite changes the TCP destination. UDP cannot rewrite targets.
     routing = """import { kotoconn as k } from '@kotoconn/bindings';
+import { lookup } from '@kotoconn/api';
 export async function destination(target: {ip: ReturnType<typeof k.ip>, port: number}) {
     if (target.port === 9003) throw new Error('e2e handler failure');
     const port: number = REWRITE ? 9001 : target.port;
-    const address = REWRITE ? (await k.lookup('echo'))[0] : target.ip;
+    const address = REWRITE ? (await lookup('echo'))[0] : target.ip;
     return await Promise.resolve(k.ip_endpoint(address, port));
 }
 """.replace("REWRITE", "true" if rewrite else "false")

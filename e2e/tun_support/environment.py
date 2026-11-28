@@ -151,11 +151,11 @@ def enter(
         target = f"/inputs/{option}"
         argv += ["--mount", f"type=bind,source={binary},target={target},readonly"]
         if option == "binary":
-            native = binary.with_name("libcronet.so")
-            if native.is_file():
+            # Shared libraries staged next to the binary.
+            for native in sorted(binary.parent.glob("lib*.so*")):
                 argv += [
                     "--mount",
-                    f"type=bind,source={native},target={Path(target).with_name('libcronet.so')},readonly",
+                    f"type=bind,source={native},target={Path(target).with_name(native.name)},readonly",
                 ]
         overrides += ["--" + option.replace("_", "-"), target]
     argv += [
@@ -251,7 +251,8 @@ def policy(
     auto_route: bool = False,
 ):
     path.write_text(f"""import {{ kotoconn as k }} from '@kotoconn/bindings';
-const resolver = name => k.lookup(name);
+import {{ lookup }} from '@kotoconn/api';
+const resolver = lookup;
 const direct = await k.outbound({{
     via: k.host_network({{}}),
     resolve_server: resolver,

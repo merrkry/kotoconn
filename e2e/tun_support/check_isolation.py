@@ -94,14 +94,13 @@ def check_runtime_access(args: argparse.Namespace, directory: Path):
         "--mount",
         f"type=bind,source={binary},target=/inputs/kotoconn,readonly",
     ]
-    native = binary.with_name("libcronet.so")
-    if native.is_file():
+    # Shared libraries staged next to the binary.
+    for native in sorted(binary.parent.glob("lib*.so*")):
         command += [
             "--mount",
-            f"type=bind,source={native},target=/inputs/libcronet.so,readonly",
-            "--env",
-            "LD_LIBRARY_PATH=/inputs",
+            f"type=bind,source={native},target=/inputs/{native.name},readonly",
         ]
+    command += ["--env", "LD_LIBRARY_PATH=/inputs"]
 
     # Rootless containers map their root to the artifact owner and would hide
     # owner-only library permissions. Test loading under another UID explicitly.
