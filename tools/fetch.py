@@ -1,13 +1,17 @@
 """Download pinned release assets into the build cache."""
 
+from __future__ import annotations
+
 import hashlib
 import shutil
 import ssl
 import tempfile
 import urllib.request
-from collections.abc import Callable
 from pathlib import Path
-from typing import BinaryIO
+from typing import TYPE_CHECKING, BinaryIO
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 
 def digest(path: Path) -> str:

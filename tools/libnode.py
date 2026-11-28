@@ -72,11 +72,18 @@ def library_dir(target: str) -> Path:
         f"{base}/{libnode_asset}", LIBNODE[architecture], directory / SONAME, decompress
     )
     fetch.pinned(f"{base}/{shim_asset}", SHIM_BUILDS[architecture], directory / SHIM)
+    # The linker finds libnode by its development name.
+    link = directory / "libnode.so"
+    if not link.is_symlink():
+        link.symlink_to(SONAME)
     return directory
 
 
 def environment(target: str, env: dict[str, str]) -> dict[str, str]:
-    directory = library_dir(target)
+    """Locate libnode for Cargo and at run time. A preset `KOTOCONN_LIBNODE_DIR`
+    selects local builds, for example while changing the shim."""
+    preset = env.get("KOTOCONN_LIBNODE_DIR")
+    directory = Path(preset) if preset else library_dir(target)
     env = env | {"KOTOCONN_LIBNODE_DIR": str(directory)}
     env["LD_LIBRARY_PATH"] = os.pathsep.join(
         filter(None, [str(directory), env.get("LD_LIBRARY_PATH")])
@@ -85,7 +92,9 @@ def environment(target: str, env: dict[str, str]) -> dict[str, str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Report what the libnode workflow builds.")
+    parser = argparse.ArgumentParser(
+        description="Report what the libnode workflow builds."
+    )
     parser.add_argument("query", choices=["version", "soname", "shim-id", "assets"])
     parser.add_argument("architecture", nargs="?", choices=ARCHITECTURES)
     args = parser.parse_args()

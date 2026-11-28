@@ -9,6 +9,7 @@ members = [
     "crates/hysteria2",
     "crates/inbounds",
     "crates/naive",
+    "crates/node",
     "crates/outbounds",
     "crates/protocol",
     "crates/script",
@@ -56,6 +57,7 @@ kotoconn-http = { path = "crates/http" }
 kotoconn-hysteria2 = { path = "crates/hysteria2" }
 kotoconn-inbounds = { path = "crates/inbounds" }
 kotoconn-naive = { path = "crates/naive" }
+kotoconn-node = { path = "crates/node" }
 kotoconn-outbounds = { path = "crates/outbounds" }
 kotoconn-protocol = { path = "crates/protocol" }
 kotoconn-script = { path = "crates/script" }
@@ -63,6 +65,9 @@ kotoconn-shadowsocks2022 = { path = "crates/shadowsocks2022" }
 kotoconn-socks5 = { path = "crates/socks5" }
 kotoconn-tun = { path = "crates/tun" }
 kotoconn-typescript = { path = "crates/typescript" }
+nix = { version = "0.32.0", default-features = false }
+napi = { version = "3.16.3", default-features = false, features = ["napi9"] }
+napi-derive = "3.7.2"
 moka = { version = "0.12.16", default-features = false, features = ["sync"] }
 oxc = { version = "0.149.0", default-features = false }
 parking_lot = "0.12.5"
@@ -72,7 +77,6 @@ quinn-proto = { version = "0.11.18", default-features = false }
 rustls = { version = "0.23.44", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 sha2 = "0.11.0"
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs", "pem"] }
-rquickjs = "0.13.0"
 rustix = "1.1.4"
 serde_json = "1.0.151"
 shadowsocks = { version = "1.25.0", default-features = false }
