@@ -166,7 +166,6 @@ fn binding() -> kotoconn_node::Binding {
 fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value> {
     let id: String = crate::api::argument(context, 0, "id")?;
     let options: Unknown = context.get(1)?;
-    let env = *env;
     let id = id
         .parse::<u64>()
         .map_err(|_| invalid("invalid environment ID"))?;
@@ -176,10 +175,10 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
 
     let options = crate::convert::object(options)?;
     let bootstrap = Bootstrap {
-        invoke: crate::convert::property(&env, &options, "invoke")?,
-        shutdown: crate::convert::property(&env, &options, "shutdown")?,
+        invoke: crate::convert::property(env, &options, "invoke")?,
+        shutdown: crate::convert::property(env, &options, "shutdown")?,
     };
-    let executor = Executor::new(&env)?;
+    let executor = Executor::new(env)?;
     let host = Rc::new(Host::new(
         startup.resources,
         startup.runtime,
@@ -188,13 +187,13 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     ));
     env.set_instance_data(host.clone(), (), |_| {})?;
 
-    let mut kotoconn = Object::new(&env)?;
-    crate::host::install(&env, &mut kotoconn, &host)?;
+    let mut kotoconn = Object::new(env)?;
+    crate::host::install(env, &mut kotoconn, &host)?;
 
-    let mut internal = Object::new(&env)?;
+    let mut internal = Object::new(env)?;
     let api = API.clone().map_err(invalid)?;
-    internal.set_named_property("api", api.into_js(&env)?)?;
-    add(&env, &mut internal, "transpile", |env, context| {
+    internal.set_named_property("api", api.into_js(env)?)?;
+    add(env, &mut internal, "transpile", |env, context| {
         let path: String = crate::api::argument(context, 0, "path")?;
         let source: String = crate::api::argument(context, 1, "source")?;
         let code = kotoconn_typescript::transpile(&path, &source)
@@ -203,7 +202,7 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     })?;
 
     let ready = startup.ready;
-    add(&env, &mut internal, "ready", move |env, context| {
+    add(env, &mut internal, "ready", move |env, context| {
         let failure: Option<String> = crate::api::argument(context, 0, "failure")?;
         ready.send_if_modified(|ready| {
             let unset = ready.is_none();
@@ -220,7 +219,7 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     })?;
 
     let settling = host.clone();
-    add(&env, &mut internal, "settle", move |env, context| {
+    add(env, &mut internal, "settle", move |env, context| {
         let call: f64 = crate::api::argument(context, 0, "call")?;
         let fulfilled: bool = crate::api::argument(context, 1, "fulfilled")?;
         let value = context.get::<Unknown>(2)?;
@@ -233,7 +232,7 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
         Ok(Undefined.into_js(env)?.raw())
     })?;
 
-    add(&env, &mut internal, "report", |env, context| {
+    add(env, &mut internal, "report", |env, context| {
         let kind: String = crate::api::argument(context, 0, "kind")?;
         let reason: String = crate::api::argument(context, 1, "reason")?;
         match kind.as_str() {
@@ -245,13 +244,13 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     })?;
 
     let counting = host.clone();
-    add(&env, &mut internal, "creations_pending", move |env, _| {
+    add(env, &mut internal, "creations_pending", move |env, _| {
         Ok((counting.creations_pending() as f64).into_js(env)?.raw())
     })?;
 
     let waiting = host.clone();
     add(
-        &env,
+        env,
         &mut internal,
         "on_creations_settled",
         move |env, context| {
@@ -262,18 +261,18 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     )?;
 
     let hooks = host.clone();
-    add(&env, &mut internal, "next_shutdown_hook", move |env, _| {
+    add(env, &mut internal, "next_shutdown_hook", move |env, _| {
         Ok(hooks.next_shutdown_hook(env)?.raw())
     })?;
 
-    let mut processes = Object::new(&env)?;
+    let mut processes = Object::new(env)?;
     for (name, action) in [
         ("started", Host::program_started as fn(&Host, i32)),
         ("exited", Host::program_exited),
         ("kill", Host::kill_program),
     ] {
         let host = host.clone();
-        add(&env, &mut processes, name, move |env, context| {
+        add(env, &mut processes, name, move |env, context| {
             // A program that failed to spawn has no process ID.
             let pid: Option<f64> = crate::api::argument(context, 0, "pid")?;
             if let Some(pid) =
@@ -286,12 +285,12 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     }
     internal.set_named_property("processes", processes)?;
 
-    let mut started = Object::new(&env)?;
+    let mut started = Object::new(env)?;
     started.set_named_property("kotoconn", kotoconn)?;
     started.set_named_property("internal", internal)?;
 
     startup.executor.send_replace(Some(executor));
-    Ok(started.into_unknown(&env)?.raw())
+    Ok(started.into_unknown(env)?.raw())
 }
 
 fn add(

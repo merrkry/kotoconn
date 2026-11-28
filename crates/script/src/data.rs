@@ -41,24 +41,24 @@ pub(crate) struct SniffConfig {
 js_object!(from; SniffConfig { timeout });
 
 js_string_enum! {
-#[derive(TS, StructuralConvert)]
-#[convert(from(config::SniffProtocol), into(config::SniffProtocol))]
-#[ts(as = "config::SniffProtocol")]
-pub(crate) enum SniffProtocol {
-    Http = "http",
-    Tls = "tls",
-    Quic = "quic",
-}
+    #[derive(TS, StructuralConvert)]
+    #[convert(from(config::SniffProtocol), into(config::SniffProtocol))]
+    #[ts(as = "config::SniffProtocol")]
+    pub(crate) enum SniffProtocol {
+        Http = "http",
+        Tls = "tls",
+        Quic = "quic",
+    }
 }
 
 js_string_enum! {
-#[derive(TS, StructuralConvert)]
-#[convert(from(config::TransportProtocol), into(config::TransportProtocol))]
-#[ts(as = "config::TransportProtocol")]
-pub(crate) enum TransportProtocol {
-    Tcp = "tcp",
-    Udp = "udp",
-}
+    #[derive(TS, StructuralConvert)]
+    #[convert(from(config::TransportProtocol), into(config::TransportProtocol))]
+    #[ts(as = "config::TransportProtocol")]
+    pub(crate) enum TransportProtocol {
+        Tcp = "tcp",
+        Udp = "udp",
+    }
 }
 
 #[derive(TS)]
