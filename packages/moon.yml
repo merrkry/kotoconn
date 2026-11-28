@@ -31,7 +31,7 @@ tasks:
   test:
     inputs: ["@group(sources)"]
     command: pnpm --filter @kotoconn/bindings exec tsc -p tests/tsconfig.json
-    deps: [install, rust:generate-bindings, rust:generate-test-bindings]
+    deps: [install, rust:generate-bindings]
   check:
     inputs: ["@group(sources)"]
     deps: [check-format, lint, typecheck, test]
@@ -41,7 +41,6 @@ fileGroups:
     - "!/packages/**/dist/**"
     - "!/packages/**/node_modules/**"
     - "!/packages/bindings/src/generated.d.ts"
-    - "!/packages/bindings/tests/generated.d.ts"
     - /package.json
     - /pnpm-lock.yaml
     - /pnpm-workspace.yaml

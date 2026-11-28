@@ -1,48 +1,88 @@
 #[path = "support/resources.rs"]
 mod resources;
 
-use std::collections::HashMap;
-
-#[tokio::test]
-async fn normalizes_imports_and_evaluates_shared_modules_once() {
-    let sources = HashMap::from([
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn imports_files_packages_and_builtins_and_evaluates_shared_modules_once() {
+    resources::start(&[
         (
-            "lib/value.ts".into(),
-            "export const state: { count: number } = { count: 0 };".into(),
+            "lib/value.ts",
+            "export const state: { count: number } = { count: 0 };",
+        ),
+        ("lib/entry.ts", "export { state } from './value.ts';"),
+        (
+            "node_modules/typed/package.json",
+            r#"{ "name": "typed", "type": "module", "exports": "./index.ts" }"#,
         ),
         (
-            "lib/entry.ts".into(),
-            "export { state } from './value.ts';".into(),
+            "node_modules/typed/index.ts",
+            "export const double = (value: number): number => value * 2;",
         ),
         (
-            "main.ts".into(),
+            "main.ts",
             r#"
             import { state } from './lib/entry.ts';
+            import { double } from 'typed';
+            import { isIP } from 'node:net';
             const again = await import('./lib/../lib/value.ts');
             state.count++;
             if (again.state !== state || again.state.count !== 1) throw Error('module cache');
-        "#
-            .into(),
+            if (double(21) !== 42 || isIP('::1') !== 6) throw Error('imports');
+        "#,
         ),
-    ]);
-
-    resources::start(sources).await.unwrap();
+    ])
+    .await
+    .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn typescript_semantics_survive_transpilation() {
+    resources::load(
+        r#"
+        import type { Missing } from './types-only.ts';
+        enum Stage { Ready = 42 }
+        const events: string[] = [];
+        class Service {
+            constructor(readonly value: number) {}
+            async run<T>(input: T): Promise<T> {
+                events.push('start');
+                try {
+                    if (await Promise.resolve(this.value) !== Stage.Ready) throw Error('constructor');
+                    events.push('resume');
+                    await Promise.reject(new Error('expected'));
+                } catch (error: unknown) {
+                    if (!(error instanceof Error) || error.message !== 'expected') throw error;
+                    events.push('catch');
+                    return input;
+                } finally {
+                    events.push('finally');
+                }
+            }
+        }
+        const pending = new Service(Stage.Ready).run<string>('result' as Missing & string);
+        events.push('caller');
+        if (await pending !== 'result') throw Error('wrong return value');
+        if (events.join(',') !== 'start,caller,resume,catch,finally') throw Error(events.join(','));
+    "#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn propagates_module_resolution_syntax_and_execution_errors() {
     for (source, message) in [
         ("import './missing.ts';", "missing.ts"),
-        ("import '../outside.ts';", "relative to the source root"),
-        ("import '/absolute.ts';", "relative to the source root"),
         ("const value: =", "main.ts"),
         ("throw new Error('evaluation failed');", "evaluation failed"),
         (
             "await Promise.reject(new Error('job failed'));",
             "job failed",
         ),
+        (
+            "queueMicrotask(() => { throw new Error('task failed'); });",
+            "uncaught exception during startup",
+        ),
     ] {
-        let result = resources::start(HashMap::from([("main.ts".into(), source.into())])).await;
+        let result = resources::start(&[("main.ts", source)]).await;
         let error = result.err().expect("expected module loading to fail");
 
         assert!(error.to_string().contains(message), "{error}");

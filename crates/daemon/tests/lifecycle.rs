@@ -1,7 +1,9 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use kotoconn_config::{ResolvePolicy, ResourceConfig};
 use kotoconn_daemon::{Daemon, Error, Policy, Shutdown};
-use kotoconn_script::ModuleSource;
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -47,17 +49,10 @@ async fn pending_policy_calls_do_not_block_the_policy_that_releases_them() {
 }
 
 async fn start(source: &str, grace: Duration) -> Daemon {
-    tokio::time::timeout(
-        TIMEOUT,
-        Daemon::start_with_sources(
-            "main.ts".into(),
-            HashMap::from([("main.ts".into(), source.into())]),
-            grace,
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap()
+    tokio::time::timeout(TIMEOUT, Daemon::start(policy::entry(source), grace))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 fn handler(daemon: &Daemon) -> ResolvePolicy {
@@ -76,29 +71,30 @@ async fn shutdown_drains_accepted_calls_and_closes_existing_handles() {
     fn shared<T: Send + Sync>() {}
     shared::<Policy>();
     shared::<Daemon>();
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let (release, resume) = std::sync::mpsc::channel();
-    let sources = GatedSource {
-        entered: Some(entered),
-        resume,
-        modules: HashMap::from([
-            (
-                "main.ts".into(),
-                r#"
-                import { kotoconn as k } from '@kotoconn/bindings';
-                await k.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: async () => {
-                    await import('./gate.ts');
-                    return [k.ip('127.0.0.1')];
-                }});
-            "#
-                .into(),
-            ),
-            ("gate.ts".into(), "export {};".into()),
-        ]),
-    };
-    let daemon = Daemon::start_with_sources("main.ts".into(), sources, TIMEOUT)
-        .await
-        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let entered = directory.path().join("entered");
+    let gate = directory.path().join("gate");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let source = format!(
+        r#"
+        import {{ kotoconn as k }} from '@kotoconn/bindings';
+        import {{ writeFileSync }} from 'node:fs';
+        import {{ readFile }} from 'node:fs/promises';
+        await k.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: async () => {{
+            writeFileSync({entered:?}, '');
+            // Reading the FIFO completes once the test writes to it.
+            await readFile({gate:?});
+            return [k.ip('127.0.0.1')];
+        }}}});
+    "#
+    );
+    let daemon = start(&source, TIMEOUT).await;
 
     let policy = daemon.policy().clone();
     let id = handler(&daemon);
@@ -106,12 +102,15 @@ async fn shutdown_drains_accepted_calls_and_closes_existing_handles() {
         let (policy, id) = (policy.clone(), id.clone());
         async move { policy.resolve(&id, "work".into()).await }
     });
-    tokio::time::timeout(TIMEOUT, waiting)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while !entered.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 
-    // Hold an accepted call at a controlled source read until shutdown is requested.
+    // Hold an accepted call at the gate until shutdown is requested.
     let shutdown = daemon.shutdown();
     tokio::pin!(shutdown);
     tokio::select! {
@@ -120,7 +119,8 @@ async fn shutdown_drains_accepted_calls_and_closes_existing_handles() {
         _ = std::future::ready(()) => {}
     }
 
-    release.send(()).unwrap();
+    // Opening the FIFO for writing waits for its reader, so it runs on its own thread.
+    std::thread::spawn(move || std::fs::write(gate, "open"));
     assert_eq!(
         tokio::time::timeout(TIMEOUT, shutdown)
             .await
@@ -143,14 +143,15 @@ async fn shutdown_hooks_run_before_admission_closes_and_release_pending_sleeps()
     let source = format!(
         r#"
         import {{ kotoconn as k }} from '@kotoconn/bindings';
-        // A refresh loop keeps a native sleep pending until shutdown rejects it.
-        (async () => {{ while (true) await k.sleep(k.timeout(3_600_000)); }})().catch(() => {{}});
+        import {{ exec, sleep }} from '@kotoconn/api';
+        // A refresh loop keeps a sleep pending until shutdown rejects it.
+        (async () => {{ while (true) await sleep(k.timeout(3_600_000)); }})().catch(() => {{}});
         let served;
         const handled = new Promise(resolve => served = resolve);
         await k.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: () => {{ served(); return [k.ip('192.0.2.1')]; }}}});
         k.on_shutdown(async () => {{
             await handled;
-            await k.exec(['sh', '-c', 'cat > "$1"', 'sh', {path:?}], {{ input: 'cleaned' }});
+            await exec(['sh', '-c', 'cat > "$1"', 'sh', {path:?}], {{ input: 'cleaned' }});
         }});
     "#,
         path = cleaned.to_str().unwrap(),
@@ -191,7 +192,8 @@ async fn shutdown_hooks_run_when_an_inbound_fails_to_bind() {
     let source = format!(
         r#"
         import {{ kotoconn as k }} from '@kotoconn/bindings';
-        k.on_shutdown(() => k.exec(['sh', '-c', 'cat > "$1"', 'sh', {path:?}], {{ input: 'cleaned' }}));
+        import {{ exec }} from '@kotoconn/api';
+        k.on_shutdown(() => exec(['sh', '-c', 'cat > "$1"', 'sh', {path:?}], {{ input: 'cleaned' }}));
         await k.inbound({{
             implementation: k.socks5_inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: {port} }} }}),
             route: () => null,
@@ -201,16 +203,9 @@ async fn shutdown_hooks_run_when_an_inbound_fails_to_bind() {
         path = cleaned.to_str().unwrap(),
     );
 
-    let started = tokio::time::timeout(
-        TIMEOUT,
-        Daemon::start_with_sources(
-            "main.ts".into(),
-            HashMap::from([("main.ts".into(), source)]),
-            TIMEOUT,
-        ),
-    )
-    .await
-    .unwrap();
+    let started = tokio::time::timeout(TIMEOUT, Daemon::start(policy::entry(source), TIMEOUT))
+        .await
+        .unwrap();
 
     assert!(started.is_err());
     assert_eq!(std::fs::read_to_string(&cleaned).unwrap(), "cleaned");
@@ -269,36 +264,4 @@ async fn file_sources_load_imports_and_preserve_startup_errors() {
     std::fs::write(&entry, "import './value.ts';").unwrap();
     let error = Daemon::start(&entry, TIMEOUT).await.err().unwrap();
     assert!(error.to_string().contains("startup failed"), "{error}");
-
-    #[cfg(unix)]
-    {
-        let outside = directory.path().join("outside.ts");
-        std::fs::write(&outside, "export {};").unwrap();
-        std::os::unix::fs::symlink(outside, root.join("link.ts")).unwrap();
-        std::fs::write(&entry, "import './link.ts';").unwrap();
-        let error = Daemon::start(&entry, TIMEOUT).await.err().unwrap();
-        assert!(
-            error.to_string().contains("outside the source root"),
-            "{error}"
-        );
-    }
-}
-
-// The sender lives in the test, so unwinding also releases a blocked source read.
-struct GatedSource {
-    entered: Option<tokio::sync::oneshot::Sender<()>>,
-    resume: std::sync::mpsc::Receiver<()>,
-    modules: HashMap<String, String>,
-}
-
-impl ModuleSource for GatedSource {
-    fn read(&mut self, name: &str) -> std::io::Result<String> {
-        if name == "gate.ts"
-            && let Some(entered) = self.entered.take()
-        {
-            let _ = entered.send(());
-            self.resume.recv().map_err(std::io::Error::other)?;
-        }
-        self.modules.read(name)
-    }
 }

@@ -1,29 +1,17 @@
 //! Policy log events, emitted through the daemon's tracing subscriber.
 
-use crate::native::invalid;
-use rquickjs::{Ctx, FromJs, Result, Value};
+use crate::convert::js_string_enum;
 use ts_rs::TS;
 
-#[derive(TS)]
-#[ts(rename_all = "lowercase")]
-pub(crate) enum LogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
-}
-
-impl<'js> FromJs<'js> for LogLevel {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        match String::from_js(ctx, value)?.as_str() {
-            "error" => Ok(Self::Error),
-            "warn" => Ok(Self::Warn),
-            "info" => Ok(Self::Info),
-            "debug" => Ok(Self::Debug),
-            "trace" => Ok(Self::Trace),
-            _ => Err(invalid("expected error, warn, info, debug or trace")),
-        }
+js_string_enum! {
+    #[derive(TS)]
+    #[ts(rename_all = "lowercase")]
+    pub(crate) enum LogLevel {
+        Error = "error",
+        Warn = "warn",
+        Info = "info",
+        Debug = "debug",
+        Trace = "trace",
     }
 }
 

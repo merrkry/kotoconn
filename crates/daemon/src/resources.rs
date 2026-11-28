@@ -795,9 +795,9 @@ mod tests {
     use super::*;
 
     fn manager() -> Arc<Manager> {
-        let (commands, _) = tokio::sync::mpsc::channel(1);
         let policy = Policy {
-            commands,
+            script: Arc::default(),
+            calls: tokio_util::task::TaskTracker::new(),
             stopping: CancellationToken::new(),
         };
         Manager::new(policy, CancellationToken::new())

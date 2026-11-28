@@ -1,8 +1,9 @@
 import { kotoconn as k } from "@kotoconn/bindings";
+import { lookup } from "@kotoconn/api";
 
 const naive = await k.outbound({
   via: k.host_network({}),
-  resolve_server: (name) => k.lookup(name),
+  resolve_server: lookup,
   protocol: k.naive_outbound({
     server: k.domain("proxy.example.com", 443),
     username: "user",

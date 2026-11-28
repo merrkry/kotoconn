@@ -1,3 +1,6 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use anyhow::Result;
 use hickory_proto::{
     op::{Edns, Message, Query, ResponseCode},
@@ -9,7 +12,6 @@ use hickory_proto::{
 use kotoconn_config::{ResolvePolicy, ResourceConfig};
 use kotoconn_daemon::{Daemon, Shutdown};
 use std::{
-    collections::HashMap,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -160,12 +162,7 @@ async fn upstream(truncate_udp: bool) -> Result<Upstream> {
 }
 
 async fn start(source: String) -> Result<Daemon> {
-    Ok(Daemon::start_with_sources(
-        "main.ts".into(),
-        HashMap::from([("main.ts".into(), source)]),
-        Duration::from_secs(1),
-    )
-    .await?)
+    Ok(Daemon::start(policy::entry(source), Duration::from_secs(1)).await?)
 }
 
 fn ip_endpoint(address: SocketAddr) -> String {
@@ -212,11 +209,11 @@ fn source(
     format!(
         r#"
         import {{kotoconn as k}} from '@kotoconn/bindings';
-        import {{dns_service}} from '@kotoconn/api';
+        import {{dns_service, lookup}} from '@kotoconn/api';
         let calls = 0;
         const resolve = name => {{
             if (name === 'stats') return [k.ip(`192.0.2.${{calls}}`)];
-            return k.lookup(name);
+            return lookup(name);
         }};
         const proxy = await k.outbound({{via: k.host_network({{}}), resolve_server: resolve, protocol: k.socks5_outbound({{server: k.ip_endpoint(k.ip('{}'), {})}})}});
         const service = await dns_service({{outbound: proxy, upstream: {{protocol: '{protocol}', server: {server}}}, {cache} timeout: k.timeout({timeout})}});
@@ -536,7 +533,7 @@ fn resolving_source(gateway: SocketAddr) -> String {
     format!(
         r#"
         import {{kotoconn as k}} from '@kotoconn/bindings';
-        import {{dns_service}} from '@kotoconn/api';
+        import {{dns_service, lookup}} from '@kotoconn/api';
         const unused = () => {{ throw Error('IP servers need no resolution'); }};
         const proxy = await k.outbound({{via: k.host_network({{}}), resolve_server: unused, protocol: k.socks5_outbound({{server: k.ip_endpoint(k.ip('{}'), {})}})}});
         const service = await dns_service({{outbound: proxy, upstream: {{protocol: 'tcp', server: {upstream}}}}});
@@ -630,7 +627,7 @@ async fn shutdown_keeps_outbound_connections_for_pending_policy_calls() -> Resul
     let address = upstream.local_addr()?;
     let daemon = start(format!(r#"
         import {{kotoconn as k}} from '@kotoconn/bindings';
-        import {{dns_service}} from '@kotoconn/api';
+        import {{dns_service, lookup}} from '@kotoconn/api';
         const unused = () => [];
         const direct = await k.outbound({{via: k.host_network({{}}), resolve_server: unused, protocol: k.direct_outbound({{}})}});
         const service = await dns_service({{outbound: direct, upstream: {{protocol: 'tcp', server: {server}}}, timeout: k.timeout(30000)}});

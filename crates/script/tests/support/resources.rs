@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use kotoconn_config::*;
-use kotoconn_script::{ModuleSource, NativeFuture, Resources, Script};
+use kotoconn_script::{NativeFuture, Resources, Script};
 use std::{
     collections::HashMap,
     num::NonZeroU64,
@@ -121,25 +121,41 @@ impl Resources for Recorder {
     }
 }
 
+/// Writes `sources`, relative paths and their contents, to a new directory under
+/// Cargo's scratch directory for tests, and returns the directory.
+pub fn write(sources: &[(&str, &str)]) -> std::path::PathBuf {
+    let directory = tempfile::Builder::new()
+        .prefix("policy-")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap()
+        .keep();
+    for (name, source) in sources {
+        let path = directory.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, source).unwrap();
+    }
+    directory
+}
+
+/// Starts `main.ts` from `sources` and waits until it is ready.
 pub async fn start(
-    sources: impl ModuleSource + 'static,
+    sources: &[(&str, &str)],
 ) -> Result<(Script, Arc<Recorder>), kotoconn_script::Error> {
     start_with(Arc::new(Recorder::default()), sources).await
 }
 
 pub async fn start_with(
     recorder: Arc<Recorder>,
-    sources: impl ModuleSource + 'static,
+    sources: &[(&str, &str)],
 ) -> Result<(Script, Arc<Recorder>), kotoconn_script::Error> {
-    let script = Script::new(sources, recorder.clone(), || false).await?;
-    script.evaluate("main.ts").await?;
+    let directory = write(sources);
+    let script = Script::start(&directory.join("main.ts"), recorder.clone())?;
+    script.ready().await?;
     Ok((script, recorder))
 }
 
 pub async fn load(source: &str) -> (Script, Arc<Recorder>) {
-    start(HashMap::from([("main.ts".to_owned(), source.to_owned())]))
-        .await
-        .unwrap()
+    start(&[("main.ts", source)]).await.unwrap()
 }
 
 /// Registers `handler` as the resolve handler of an outbound, so tests can call it.

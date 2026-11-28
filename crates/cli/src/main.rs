@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use kotoconn_daemon::{Daemon, Shutdown};
-use std::{future::Future, io::IsTerminal, path::PathBuf, time::Duration};
+use std::{io::IsTerminal, path::PathBuf, time::Duration};
 
 #[derive(Parser)]
 #[command(name = "kotoconn", version, about = "Programmable proxy daemon")]
@@ -23,7 +23,7 @@ enum LogFormat {
 enum Command {
     /// Run a policy in the foreground until SIGINT or SIGTERM.
     Run {
-        /// TypeScript entry file; relative imports stay inside its directory.
+        /// TypeScript or JavaScript entry module.
         #[arg(short, long)]
         config: PathBuf,
         /// Seconds to run shutdown hooks and drain accepted work.
@@ -33,10 +33,12 @@ enum Command {
 }
 
 fn main() -> Result<std::process::ExitCode> {
+    // Before any thread starts, so that every thread inherits the signal mask.
+    let signals = signals::block()?;
     let cli = Cli::parse();
     init_logging(cli.log_format)?;
 
-    let result = execute(cli);
+    let result = execute(cli, signals);
     if let Err(error) = &result {
         tracing::error!(event = "daemon_failed", error = %format_args!("{error:#}"), "daemon failed");
     }
@@ -48,11 +50,11 @@ fn main() -> Result<std::process::ExitCode> {
     })
 }
 
-fn execute(cli: Cli) -> Result<()> {
+fn execute(cli: Cli, signals: signals::Blocked) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let result = runtime.block_on(run(cli));
+    let result = runtime.block_on(run(cli, signals));
     // The daemon already drained or cancelled its work. OS resolver calls may be
     // uncancellable; they must not extend the shutdown deadline during runtime drop.
     runtime.shutdown_background();
@@ -78,13 +80,13 @@ fn init_logging(format: LogFormat) -> Result<()> {
     .map_err(|error| anyhow::anyhow!("initialize logging: {error}"))
 }
 
-async fn run(Cli { command, .. }: Cli) -> Result<()> {
+async fn run(Cli { command, .. }: Cli, signals: signals::Blocked) -> Result<()> {
     match command {
         Command::Run {
             config,
             shutdown_timeout,
         } => {
-            let signal = shutdown_signal()?;
+            let signal = signals.shutdown()?;
             let daemon = Daemon::launch(config, Duration::from_secs(shutdown_timeout))?;
 
             let running = async {
@@ -115,25 +117,63 @@ async fn run(Cli { command, .. }: Cli) -> Result<()> {
     Ok(())
 }
 
-fn shutdown_signal() -> Result<impl Future<Output = ()>> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{SignalKind, signal};
+/// Shutdown signals. Embedded Node.js installs its own signal handlers, so the
+/// daemon blocks the signals in every thread and receives them synchronously.
+#[cfg(unix)]
+mod signals {
+    use anyhow::{Context, Result};
+    use nix::sys::signal::{SigSet, Signal};
+    use std::future::Future;
 
-        let mut interrupt = signal(SignalKind::interrupt()).context("listen for Ctrl-C")?;
-        let mut terminate = signal(SignalKind::terminate()).context("listen for SIGTERM")?;
-        Ok(async move {
-            tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
-            }
-        })
+    pub struct Blocked(SigSet);
+
+    pub fn block() -> Result<Blocked> {
+        let mut set = SigSet::empty();
+        set.add(Signal::SIGINT);
+        set.add(Signal::SIGTERM);
+        set.thread_block().context("block shutdown signals")?;
+        Ok(Blocked(set))
     }
-    #[cfg(windows)]
-    {
-        let mut interrupt = tokio::signal::windows::ctrl_c().context("listen for Ctrl-C")?;
-        Ok(async move {
-            interrupt.recv().await;
-        })
+
+    impl Blocked {
+        /// Completes on the first SIGINT or SIGTERM.
+        pub fn shutdown(self) -> Result<impl Future<Output = ()>> {
+            let (received, signal) = tokio::sync::oneshot::channel();
+            std::thread::Builder::new()
+                .name("kotoconn-signals".into())
+                .spawn(move || {
+                    if self.0.wait().is_ok() {
+                        let _ = received.send(());
+                    }
+                })
+                .context("listen for shutdown signals")?;
+            Ok(async move {
+                // A failed wait leaves the daemon running until another stop.
+                if signal.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+mod signals {
+    use anyhow::{Context, Result};
+    use std::future::Future;
+
+    pub struct Blocked;
+
+    pub fn block() -> Result<Blocked> {
+        Ok(Blocked)
+    }
+
+    impl Blocked {
+        pub fn shutdown(self) -> Result<impl Future<Output = ()>> {
+            let mut interrupt = tokio::signal::windows::ctrl_c().context("listen for Ctrl-C")?;
+            Ok(async move {
+                interrupt.recv().await;
+            })
+        }
     }
 }

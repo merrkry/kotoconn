@@ -1,3 +1,6 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use anyhow::Result;
 use kotoconn_config::{
     InboundId, InboundImpl, OutboundProtocol, ResourceConfig, Socks5OutboundConfig,
@@ -5,19 +8,14 @@ use kotoconn_config::{
 use kotoconn_daemon::Daemon;
 use kotoconn_outbounds::{Outbound, System, SystemResolver};
 use kotoconn_protocol::*;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
 };
 
 async fn start(source: String) -> Result<Daemon> {
-    Ok(Daemon::start_with_sources(
-        "main.ts".into(),
-        HashMap::from([("main.ts".into(), source)]),
-        Duration::from_secs(1),
-    )
-    .await?)
+    Ok(Daemon::start(policy::entry(source), Duration::from_secs(1)).await?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -28,7 +26,8 @@ async fn typescript_anytls_routes_tcp_and_udp_over_an_http_carrier() -> Result<(
         let key = certificate.signing_key.serialize_pem();
         let server = start(format!(r#"
             import {{ kotoconn as k }} from '@kotoconn/bindings';
-            const resolver = name => k.lookup(name);
+            import {{ lookup }} from '@kotoconn/api';
+            const resolver = lookup;
             const direct = await k.outbound({{ via: k.host_network({{}}), resolve_server: resolver, protocol: k.direct_outbound({{}}) }});
             const routing = flow => flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, flow.destination);
             const listen = {{address: k.ip('127.0.0.1'), port: 0}};
@@ -47,7 +46,8 @@ async fn typescript_anytls_routes_tcp_and_udp_over_an_http_carrier() -> Result<(
         };
         let client = start(format!(r#"
             import {{ kotoconn as k }} from '@kotoconn/bindings';
-            const resolver = name => k.lookup(name);
+            import {{ lookup }} from '@kotoconn/api';
+            const resolver = lookup;
             const lower = await k.outbound({{via: k.host_network({{}}), resolve_server: resolver, protocol: k.http_outbound({{server: k.ip_endpoint(k.ip('127.0.0.1'), {})}})}});
             const anytls = await k.outbound({{via: lower, resolve_server: resolver, protocol: k.anytls_outbound({{
                 server: k.ip_endpoint(k.ip('127.0.0.1'), {}), password: 'secret',

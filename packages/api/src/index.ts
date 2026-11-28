@@ -1,4 +1,7 @@
 import { kotoconn as k } from "@kotoconn/bindings";
+import { spawn } from "node:child_process";
+import { lookup as resolveHost } from "node:dns/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   Outbound,
   OutboundConfig,
@@ -12,6 +15,95 @@ import type {
   Endpoint,
   Timeout,
 } from "@kotoconn/bindings";
+
+/** Waits for `timeout`. Rejects once shutdown starts, including when it already has. */
+export function sleep(timeout: Timeout): Promise<void> {
+  return delay(timeout.milliseconds, undefined, { signal: k.shutdown_signal });
+}
+
+/**
+ * Addresses of a host name from the operating system's resolver, which also reads
+ * `/etc/hosts`, without duplicates. Usable directly as a resolve handler.
+ */
+export async function lookup(name: string): Promise<IpAddr[]> {
+  const results = await resolveHost(name, { all: true });
+  const addresses = [...new Set(results.map((result) => result.address))];
+  return addresses.map((address) => k.ip(address));
+}
+
+export interface ExecOptions {
+  /** Kills the program and the processes it started once it runs this long. */
+  timeout?: Timeout;
+  /** Written to the program's standard input, which is empty otherwise. */
+  input?: string;
+}
+
+export interface ExecResult {
+  /** The exit status, unless a signal ended the program. */
+  status: number | undefined;
+  /** The name of the signal that ended the program, such as `SIGKILL`. */
+  signal: string | undefined;
+  stdout: string;
+  stderr: string;
+}
+
+/**
+ * Runs a program without a shell until it exits and its output closes. The program
+ * gets its own process group, so terminal signals for the daemon do not reach it.
+ * A timeout, or the daemon stopping, before the program exits kills its group;
+ * processes that a program leaves behind after it exits are its own business.
+ */
+export function exec(argv: readonly string[], options: ExecOptions = {}): Promise<ExecResult> {
+  const [program, ...args] = argv;
+  if (program === undefined) return Promise.reject(new Error("exec needs a program"));
+
+  return new Promise((resolve, reject) => {
+    const child = spawn(program, args, { detached: true, stdio: "pipe" });
+    let exited = false;
+    const stdout: Buffer[] = [];
+    const stderr: Buffer[] = [];
+    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    // A program may exit without reading its input; its result still counts.
+    child.stdin.on("error", () => {});
+    child.stdin.end(options.input);
+
+    const timer =
+      options.timeout &&
+      setTimeout(() => {
+        if (!exited) processes.kill(child.pid);
+        reject(new Error(`${program} timed out after ${options.timeout?.milliseconds} ms`));
+      }, options.timeout.milliseconds);
+
+    child.on("spawn", () => processes.started(child.pid));
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      reject(new Error(`spawn ${program}: ${error.message}`));
+    });
+    child.on("exit", () => {
+      exited = true;
+      processes.exited(child.pid);
+    });
+    child.on("close", (status, signal) => {
+      clearTimeout(timer);
+      resolve({
+        status: status ?? undefined,
+        signal: signal ?? undefined,
+        stdout: Buffer.concat(stdout).toString(),
+        stderr: Buffer.concat(stderr).toString(),
+      });
+    });
+  });
+}
+
+/** Process groups of running programs, which the runtime kills when it stops. */
+const processes: {
+  started(pid: number | undefined): void;
+  exited(pid: number | undefined): void;
+  kill(pid: number | undefined): void;
+} = (
+  process as unknown as { _linkedBinding(name: string): { processes: typeof processes } }
+)._linkedBinding("kotoconn").processes;
 
 export interface DnsServiceOptions {
   upstream: DnsUpstreamConfig;
@@ -274,7 +366,7 @@ function checked(
   (async () => {
     while (!closed) {
       await check();
-      await k.sleep(options.interval);
+      await sleep(options.interval);
     }
   })().catch(() => {
     // Shutdown rejects the sleep, which ends the rounds.
@@ -387,7 +479,7 @@ export async function subscription(options: SubscriptionOptions): Promise<Subscr
   await refresh();
   (async () => {
     while (!closed) {
-      await k.sleep(options.interval);
+      await sleep(options.interval);
       if (closed) return;
       await refresh().catch((error) =>
         k.log("warn", `subscription update failed: ${String(error)}`),
@@ -431,6 +523,8 @@ export interface AutoRouteOptions {
    * the proxy during the drain.
    */
   drain_first?: boolean;
+  /** Runs the `ip` commands. Defaults to `exec`. */
+  exec?: (argv: readonly string[]) => Promise<ExecResult>;
 }
 
 /**
@@ -454,15 +548,22 @@ export async function auto_route(options: AutoRouteOptions): Promise<void> {
     [String(priority + 1), ["lookup", "main", "suppress_prefixlength", "0"]],
     [String(priority + 2), ["lookup", table]],
   ];
+  const run = options.exec ?? exec;
+  const ip = async (argv: string[]) => {
+    const result = await run(["ip", ...argv]);
+    if (result.status !== 0) {
+      throw new Error(`ip ${argv.join(" ")} failed: ${result.stderr.trim()}`);
+    }
+  };
 
   const remove = async () => {
     for (const family of ["-4", "-6"]) {
       for (const [priority] of rules) {
         // Each deletion removes one rule; a failure means none is left.
-        while ((await k.exec(["ip", family, "rule", "del", "priority", priority])).status === 0) {}
+        while ((await run(["ip", family, "rule", "del", "priority", priority])).status === 0) {}
       }
       // Flushing fails when the table does not exist, which leaves nothing to remove.
-      await k.exec(["ip", family, "route", "flush", "table", table]);
+      await run(["ip", family, "route", "flush", "table", table]);
     }
   };
 
@@ -492,11 +593,4 @@ export async function auto_route(options: AutoRouteOptions): Promise<void> {
   }
   // Shutdown may have removed the routes while these commands still ran.
   if (stopping) await remove();
-}
-
-async function ip(argv: string[]): Promise<void> {
-  const result = await k.exec(["ip", ...argv]);
-  if (result.status !== 0) {
-    throw new Error(`ip ${argv.join(" ")} failed: ${result.stderr.trim()}`);
-  }
 }

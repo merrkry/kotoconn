@@ -1,8 +1,9 @@
 import { kotoconn as k, type RoutePolicy } from "@kotoconn/bindings";
+import { lookup } from "@kotoconn/api";
 
 const outbound = await k.outbound({
   via: k.host_network({}),
-  resolve_server: (name) => k.lookup(name),
+  resolve_server: lookup,
   protocol: k.direct_outbound({}),
 });
 
@@ -13,7 +14,7 @@ const routing: RoutePolicy = async (flow) => {
   }
   const domain = flow.sniff?.domain ?? flow.destination.domain;
   if (domain) {
-    const addresses = await k.lookup(domain);
+    const addresses = await lookup(domain);
     const address = addresses[0];
     return address ? k.route(outbound, k.ip_endpoint(address, flow.destination.port)) : k.reject();
   }

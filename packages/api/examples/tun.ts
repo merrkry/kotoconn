@@ -1,11 +1,11 @@
 import { kotoconn as k } from "@kotoconn/bindings";
-import { auto_route, dns_service } from "@kotoconn/api";
+import { auto_route, dns_service, lookup } from "@kotoconn/api";
 
 // The mark lets the daemon's own sockets bypass the TUN routes.
 const mark = 0x2022;
 const direct = await k.outbound({
   via: k.host_network({ mark }),
-  resolve_server: (name) => k.lookup(name),
+  resolve_server: lookup,
   protocol: k.direct_outbound({}),
 });
 const dns = await dns_service({

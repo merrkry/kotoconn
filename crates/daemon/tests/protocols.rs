@@ -1,9 +1,12 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use anyhow::Result;
 use kotoconn_config::*;
 use kotoconn_daemon::Daemon;
 use kotoconn_outbounds::{Outbound, System, SystemResolver};
 use kotoconn_protocol::*;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -48,7 +51,8 @@ async fn daemon_with_idle(idle: u32) -> Result<Daemon> {
     let source = format!(
         r#"
         import {{ kotoconn as k }} from '@kotoconn/bindings';
-        const resolver = name => k.lookup(name);
+        import {{ lookup }} from '@kotoconn/api';
+        const resolver = lookup;
         const direct = await k.outbound({{ via: k.host_network({{}}), resolve_server: resolver, protocol: k.direct_outbound({{}}) }});
         const inbounds = [];
         const routing = flow => {{
@@ -64,12 +68,7 @@ async fn daemon_with_idle(idle: u32) -> Result<Daemon> {
         certificate = hysteria_certificate().cert.pem(),
         private_key = hysteria_certificate().signing_key.serialize_pem(),
     );
-    Ok(Daemon::start_with_sources(
-        "main.ts".into(),
-        HashMap::from([("main.ts".into(), source)]),
-        Duration::from_secs(1),
-    )
-    .await?)
+    Ok(Daemon::start(policy::entry(source), Duration::from_secs(1)).await?)
 }
 
 fn address(daemon: &Daemon, kind: &str) -> Endpoint {
@@ -557,17 +556,15 @@ async fn capability_checks_and_udp_policy_contract_reject_invalid_requests() -> 
         assert!(error.to_string().contains("carrier lacks required capabilities"), "{error:#}");
         let source = r#"
             import { kotoconn as k } from '@kotoconn/bindings';
-            const resolver = name => k.lookup(name);
+            import { lookup } from '@kotoconn/api';
+            const resolver = lookup;
             const d = await k.outbound({via: k.host_network({}), resolve_server: resolver, protocol: k.direct_outbound({})});
             await k.inbound({
                 implementation: k.http_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
                 route: flow => k.route(d, flow.destination), udp_idle_timeout: k.timeout(1000),
             });
         "#;
-        let daemon = Daemon::start_with_sources(
-            "main.ts".into(),
-            HashMap::from([("main.ts".into(), source.into())]),
-            Duration::from_secs(1),
+        let daemon = Daemon::start(policy::entry(source), Duration::from_secs(1),
         )
         .await?;
         let (inbound, handler) = daemon
@@ -676,8 +673,7 @@ async fn routing_metadata_identifies_inbound_and_tcp_udp_sources() -> Result<()>
                 udp_idle_timeout: k.timeout(10000)
             }});
         "#);
-        let daemon = Daemon::start_with_sources(
-            "main.ts".into(), HashMap::from([("main.ts".into(), source)]), Duration::from_secs(1),
+        let daemon = Daemon::start(policy::entry(source), Duration::from_secs(1),
         ).await?;
         let endpoint = socket_addr(&address(&daemon, "socks5"))?;
         let scope = Scope::new();

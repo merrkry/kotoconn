@@ -1,6 +1,8 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use kotoconn_daemon::{Daemon, Shutdown};
 use std::{
-    collections::HashMap,
     fmt::Write,
     sync::{Arc, Mutex},
     time::Duration,
@@ -39,11 +41,7 @@ async fn policy_logs_and_reports_rejections_left_unhandled_after_queued_jobs() {
 
     let daemon = tokio::time::timeout(
         TIMEOUT,
-        Daemon::start_with_sources(
-            "main.ts".into(),
-            HashMap::from([(
-                "main.ts".into(),
-                r#"
+        Daemon::start(policy::entry(r#"
                 import { kotoconn as k } from '@kotoconn/bindings';
                 await k.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: async () => {
                     k.log('info', 'resolving');
@@ -54,11 +52,7 @@ async fn policy_logs_and_reports_rejections_left_unhandled_after_queued_jobs() {
                     late.catch(() => {});
                     return [];
                 }});
-            "#
-                .into(),
-            )]),
-            TIMEOUT,
-        ),
+            "#), TIMEOUT),
     )
     .await
     .unwrap()
@@ -89,11 +83,7 @@ async fn describing_a_reason_can_reject_or_handle_promises() {
     let events = Events::default();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
-    let daemon = Daemon::start_with_sources(
-        "main.ts".into(),
-        HashMap::from([(
-            "main.ts".into(),
-            r#"
+    let daemon = Daemon::start(policy::entry(r#"
             import { kotoconn as k } from '@kotoconn/bindings';
             await k.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: () => {
                 Promise.reject({
@@ -113,11 +103,7 @@ async fn describing_a_reason_can_reject_or_handle_promises() {
                 });
                 return [];
             }});
-            "#
-            .into(),
-        )]),
-        TIMEOUT,
-    )
+            "#), TIMEOUT)
     .await
     .unwrap();
     let id = resolve_server(&daemon);

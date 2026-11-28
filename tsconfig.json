@@ -13,6 +13,6 @@
     "noUnusedParameters": true,
     "verbatimModuleSyntax": true,
     "skipLibCheck": false,
-    "types": []
+    "types": ["node"]
   }
 }

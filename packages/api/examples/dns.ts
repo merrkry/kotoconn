@@ -1,9 +1,9 @@
 import { kotoconn as k } from "@kotoconn/bindings";
-import { dns_service } from "@kotoconn/api";
+import { dns_service, lookup } from "@kotoconn/api";
 
 const proxy = await k.outbound({
   via: k.host_network({}),
-  resolve_server: (name) => k.lookup(name),
+  resolve_server: lookup,
   protocol: k.socks5_outbound({
     server: k.ip_endpoint(k.ip("127.0.0.1"), 1080),
   }),

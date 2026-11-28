@@ -1,9 +1,12 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use anyhow::Result;
 use kotoconn_config::*;
 use kotoconn_daemon::{Daemon, Shutdown};
 use kotoconn_outbounds::{Outbound, System, SystemResolver};
 use kotoconn_protocol::*;
-use std::{collections::HashMap, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -12,12 +15,7 @@ use tokio::{
 const LIMIT: Duration = Duration::from_secs(20);
 
 async fn start(source: String) -> Result<Daemon> {
-    Ok(Daemon::start_with_sources(
-        "main.ts".into(),
-        HashMap::from([("main.ts".into(), source)]),
-        LIMIT,
-    )
-    .await?)
+    Ok(Daemon::start(policy::entry(source), LIMIT).await?)
 }
 
 /// The resolve handler of the first outbound, which the policies use as a command hook.

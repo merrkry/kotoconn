@@ -3,7 +3,6 @@ mod resources;
 
 use kotoconn_script::Script;
 use resources::{Ending, load};
-use std::collections::HashMap;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_rejected_subscription_update_keeps_the_current_dialers() {
@@ -39,7 +38,7 @@ async fn shutdown_removes_routes_that_an_installation_adds_meanwhile() {
         const rules = new Set();
         // Hooks run newest first, so the blocked command finishes after the preset's cleanup.
         k.on_shutdown(() => release());
-        k.exec = async argv => {
+        const exec = async argv => {
             const [, family, kind, operation] = argv;
             if (kind === 'rule') {
                 const priority = argv[5];
@@ -61,20 +60,19 @@ async fn shutdown_removes_routes_that_an_installation_adds_meanwhile() {
                 return [];
             },});
         auto_route({
-            interface: 'testtun0', mark: 8226,
+            interface: 'testtun0', mark: 8226, exec,
             inbound: {drain() {}, async wait() {}},
         });
         await installing;
     "#).await;
 
     script.shutdown().await.unwrap();
-    script.idle().await;
     let result = script.resolve(&recorder.resolve_server(), "check").await;
     assert!(result.is_ok(), "{}", result.err().unwrap());
 }
 
 async fn evaluate(source: &str) -> Result<Script, kotoconn_script::Error> {
-    resources::start(HashMap::from([("main.ts".to_owned(), source.to_owned())]))
+    resources::start(&[("main.ts", source)])
         .await
         .map(|(script, _)| script)
 }
@@ -89,7 +87,8 @@ async fn resources_register_their_handlers_and_each_handler_family_is_callable()
 
     let (script, recorder) = load(r#"
             import { kotoconn as k } from '@kotoconn/bindings';
-            const addresses = await k.lookup('127.0.0.1');
+            import { lookup } from '@kotoconn/api';
+            const addresses = await lookup('127.0.0.1');
             const outbound = await k.outbound({via: k.host_network({}), resolve_server: async name => addresses, protocol: k.direct_outbound({}),});
             await k.inbound({
                 implementation: k.http_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
@@ -599,8 +598,8 @@ async fn groups_pick_members_from_health_checks() {
 
     resources::start_with(
         recorder,
-        HashMap::from([(
-            "main.ts".to_owned(),
+        &[(
+            "main.ts",
             r#"
             import { kotoconn as k } from '@kotoconn/bindings';
             import { fallback, fastest, http_check, selector } from '@kotoconn/api';
@@ -642,9 +641,8 @@ async fn groups_pick_members_from_health_checks() {
             try { manual.select(outbounds[0]); } catch { rejected = true; }
             if (!rejected) throw Error('selected an outbound outside the group');
             for (const group of [latest, sticky, ordered, unhealthy, manual]) group.close();
-        "#
-            .to_owned(),
-        )]),
+        "#,
+        )],
     )
     .await
     .unwrap();
@@ -712,7 +710,7 @@ async fn a_failed_auto_route_installation_removes_what_it_added() {
         import { auto_route } from '@kotoconn/api';
         // Rules and routes the recorded `ip` commands leave, as family/kind/priority keys.
         const installed = new Set();
-        k.exec = async argv => {
+        const exec = async argv => {
             const [, family, kind, operation] = argv;
             const key = `${family}/${kind}/${kind === 'rule' ? argv[5] : 'default'}`;
             if (operation === 'del' || operation === 'flush') {
@@ -726,7 +724,7 @@ async fn a_failed_auto_route_installation_removes_what_it_added() {
 
         let rejected = false;
         try {
-            await auto_route({interface: 'testtun0', mark: 8226, inbound: {drain() {}, async wait() {}}});
+            await auto_route({interface: 'testtun0', mark: 8226, exec, inbound: {drain() {}, async wait() {}}});
         } catch (error) {
             rejected = String(error).includes('IPv6 is disabled');
         }

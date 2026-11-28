@@ -7,6 +7,3 @@ publish.workspace = true
 [dependencies]
 oxc = { workspace = true, features = ["codegen", "semantic", "transformer"] }
 thiserror.workspace = true
-
-[dev-dependencies]
-rquickjs = { workspace = true, features = ["macro", "loader", "futures"] }
