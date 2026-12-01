@@ -92,20 +92,21 @@ jobs:
             | grep "  node-v$VERSION.tar.xz\$" | sha256sum --check
           tar -xJf "node-v$VERSION.tar.xz"
           python3 tools/libnode.py configure-flags > out/configure-flags
-          docker run --rm -v "$PWD:/work" -w "/work/node-v$VERSION" \
+          # Mount only the Node source tree and out dir so Cargo does not see the repo's Cargo.toml.
+          docker run --rm -v "$PWD/node-v$VERSION:/src" -v "$PWD/out:/out" -w /src \
             -e SONAME -e ASSET "$IMAGE" bash -euo pipefail -c '
               # Node.js compiles temporal_capi with Rust when Temporal support is enabled.
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
                 | sh -s -- -y --profile minimal --default-toolchain stable
               export PATH="$HOME/.cargo/bin:$PATH"
-              mapfile -t flags < /work/out/configure-flags
+              mapfile -t flags < /out/configure-flags
               ./configure "${flags[@]}"
               grep -q "\"v8_enable_temporal_support\": 1" config.gypi
               make -j"$(nproc)"
               built="$(find out/Release -name "$SONAME" -type f -print -quit)"
               test -n "$built" || { echo "configure did not build $SONAME"; exit 1; }
               strip --strip-unneeded "$built"
-              xz -T0 -c "$built" > "/work/out/$ASSET"
+              xz -T0 -c "$built" > "/out/$ASSET"
             '
           gh release upload "$TAG" "out/$ASSET"
       - name: Build the shim
