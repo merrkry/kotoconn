@@ -8,6 +8,7 @@ shim source, run the workflow and pin the digests it reports.
 """
 
 import argparse
+import hashlib
 import lzma
 import os
 import shutil
@@ -24,8 +25,14 @@ SHIM = "libkotoconn_node.so"
 SHIM_SOURCE = ROOT / "crates/node/src/embed.cc"
 RELEASE = f"libnode-v{VERSION}"
 ARCHITECTURES = ("x86_64", "aarch64")
+CONFIGURE_FLAGS = (
+    "--shared",
+    "--without-npm",
+    "--v8-enable-temporal-support",
+)
 
-# Release asset digests by architecture.
+# The configure flags these builds came from, and their digests by architecture.
+LIBNODE_BUILT_FROM = ""
 LIBNODE = {
     "x86_64": "7817e81899e3d0cbd571f2924caaa2e7b46816664bab1703498df3413f5e29f2",
     "aarch64": "9e2b497a9d8615c45761f792183efe83936ce4ff75e15fc6999a2769d01601ce",
@@ -38,14 +45,18 @@ SHIM_BUILDS = {
 }
 
 
+def libnode_id() -> str:
+    return hashlib.sha256("\n".join(CONFIGURE_FLAGS).encode()).hexdigest()[:16]
+
+
 def shim_id() -> str:
     return fetch.digest(SHIM_SOURCE)[:16]
 
 
 def asset_names(architecture: str) -> tuple[str, str]:
-    """Release assets for libnode and the current shim source."""
+    """Release assets for the current libnode configuration and shim source."""
     return (
-        f"libnode-v{VERSION}-linux-{architecture}.so.xz",
+        f"libnode-v{VERSION}-{libnode_id()}-linux-{architecture}.so.xz",
         f"kotoconn-node-{shim_id()}-linux-{architecture}.so",
     )
 
@@ -54,6 +65,11 @@ def library_dir(target: str) -> Path:
     architecture = target.split("-", 1)[0]
     if not target.endswith("-linux-gnu") or architecture not in ARCHITECTURES:
         raise ValueError(f"no libnode build for {target}")
+    if libnode_id() != LIBNODE_BUILT_FROM:
+        raise ValueError(
+            "libnode configure flags changed since its builds were pinned; "
+            "run the libnode workflow and pin the new digests in tools/libnode.py"
+        )
     if shim_id() != SHIM_BUILT_FROM:
         raise ValueError(
             f"{SHIM_SOURCE.relative_to(ROOT)} changed since its builds were pinned; "
@@ -62,7 +78,9 @@ def library_dir(target: str) -> Path:
 
     libnode_asset, shim_asset = asset_names(architecture)
     base = f"https://github.com/merrkry/kotoconn/releases/download/{RELEASE}"
-    directory = ROOT / "target" / "libnode" / f"v{VERSION}-{shim_id()}" / target
+    directory = (
+        ROOT / "target" / "libnode" / f"v{VERSION}-{libnode_id()}-{shim_id()}" / target
+    )
 
     def decompress(source: BinaryIO, output: BinaryIO) -> None:
         with lzma.open(source) as unpacked:
@@ -95,7 +113,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Report what the libnode workflow builds."
     )
-    parser.add_argument("query", choices=["version", "soname", "shim-id", "assets"])
+    parser.add_argument(
+        "query",
+        choices=[
+            "version",
+            "soname",
+            "libnode-id",
+            "shim-id",
+            "configure-flags",
+            "assets",
+        ],
+    )
     parser.add_argument("architecture", nargs="?", choices=ARCHITECTURES)
     args = parser.parse_args()
 
@@ -103,8 +131,12 @@ def main() -> None:
         print(VERSION)
     elif args.query == "soname":
         print(SONAME)
+    elif args.query == "libnode-id":
+        print(libnode_id())
     elif args.query == "shim-id":
         print(shim_id())
+    elif args.query == "configure-flags":
+        print("\n".join(CONFIGURE_FLAGS))
     else:
         if args.architecture is None:
             parser.error("assets needs an architecture")

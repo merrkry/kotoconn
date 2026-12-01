@@ -91,9 +91,16 @@ jobs:
           curl -fsSL "https://nodejs.org/dist/v$VERSION/SHASUMS256.txt" \
             | grep "  node-v$VERSION.tar.xz\$" | sha256sum --check
           tar -xJf "node-v$VERSION.tar.xz"
+          python3 tools/libnode.py configure-flags > out/configure-flags
           docker run --rm -v "$PWD:/work" -w "/work/node-v$VERSION" \
             -e SONAME -e ASSET "$IMAGE" bash -euo pipefail -c '
-              ./configure --shared --without-npm
+              # Node.js compiles temporal_capi with Rust when Temporal support is enabled.
+              curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
+                | sh -s -- -y --profile minimal --default-toolchain stable
+              export PATH="$HOME/.cargo/bin:$PATH"
+              mapfile -t flags < /work/out/configure-flags
+              ./configure "${flags[@]}"
+              grep -q "'\''v8_enable_temporal_support'\'': 1" config.gypi
               make -j"$(nproc)"
               built="$(find out/Release -name "$SONAME" -type f -print -quit)"
               test -n "$built" || { echo "configure did not build $SONAME"; exit 1; }
@@ -139,6 +146,7 @@ jobs:
             echo "### ${{ matrix.architecture }}"
             echo '```'
             sha256sum "out/$LIBNODE" "out/$SHIM"
+            echo "libnode config: $(python3 tools/libnode.py libnode-id)"
             echo "shim source: $(python3 tools/libnode.py shim-id)"
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
