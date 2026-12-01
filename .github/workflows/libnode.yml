@@ -100,7 +100,7 @@ jobs:
               export PATH="$HOME/.cargo/bin:$PATH"
               mapfile -t flags < /work/out/configure-flags
               ./configure "${flags[@]}"
-              grep -q "'\''v8_enable_temporal_support'\'': 1" config.gypi
+              grep -q "\"v8_enable_temporal_support\": 1" config.gypi
               make -j"$(nproc)"
               built="$(find out/Release -name "$SONAME" -type f -print -quit)"
               test -n "$built" || { echo "configure did not build $SONAME"; exit 1; }
