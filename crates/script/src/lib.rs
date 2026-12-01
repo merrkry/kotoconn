@@ -1,23 +1,34 @@
-//! QuickJS policy runtime and native configuration bindings.
+//! The policy runtime: an embedded Node.js environment and its native bindings.
 
 mod api;
+mod convert;
 mod data;
 mod dns;
+mod environment;
+mod executor;
 mod handler;
 mod host;
-mod loader;
 mod log;
 mod native;
-mod process;
-mod rejection;
-mod task;
 mod types;
 
-pub use loader::ModuleSource;
-
+use convert::{FromJs, IntoJs};
+use executor::Executor;
+use host::Host;
 use kotoconn_config::*;
-use rquickjs::{AsyncContext, AsyncRuntime, CatchResultExt, Module};
-use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
+use napi::{Env, bindgen_prelude::Unknown};
+use std::{
+    future::Future,
+    num::NonZeroU64,
+    path::Path,
+    pin::Pin,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::sync::{oneshot, watch};
 
 pub type NativeFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -30,11 +41,16 @@ pub trait Resources: Send + Sync + 'static {
     /// Abort the resource. Closing a closed resource does nothing.
     fn close(&self, id: ResourceId) -> Result<(), String>;
 
-    /// Stop admission and abort the remaining work after `timeout`.
-    fn drain(&self, id: ResourceId, timeout: Duration) -> Result<(), String>;
+    /// Stop admission and abort remaining work after `timeout`, if given.
+    fn drain(&self, id: ResourceId, timeout: Option<std::time::Duration>) -> Result<(), String>;
 
     /// Completes once the resource has closed and released its native state.
     fn released(&self, id: ResourceId) -> NativeFuture<()>;
+
+    /// Non-unique label for a live resource, if one was configured.
+    fn label(&self, _id: ResourceId) -> Option<String> {
+        None
+    }
 
     /// Ends early when the outbound closes or drains.
     fn probe(
@@ -50,101 +66,70 @@ pub trait Resources: Send + Sync + 'static {
     ) -> NativeFuture<Result<DnsResponse, String>>;
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, thiserror::Error)]
 #[error("{0}")]
 pub struct Error(String);
 
-/// A policy runtime and its JS functions. This runtime stays on its owning thread.
-/// All access must be polled on that thread; the daemon supplies the Send + Sync handle.
+impl From<napi::Error> for Error {
+    fn from(error: napi::Error) -> Self {
+        Self(error.reason)
+    }
+}
+
+/// A policy running in its own Node.js environment on a dedicated thread. Calls
+/// may come from any thread and run concurrently. Dropping the handle stops the
+/// environment.
 pub struct Script {
-    // Context and its traced host/functions must be freed before the runtime.
-    context: AsyncContext,
-    runtime: AsyncRuntime,
-    rejections: rejection::Tracker,
-    released: Arc<host::Released>,
+    executor: watch::Receiver<Option<Executor>>,
+    ready: watch::Receiver<Option<Result<(), Error>>>,
+    done: watch::Receiver<Option<Result<(), Error>>>,
+    finished: watch::Receiver<Option<Result<(), Error>>>,
+    stop: Arc<kotoconn_node::Stop>,
+    stopping: Arc<AtomicBool>,
 }
 
 impl Script {
-    /// Interrupts must be signalled from outside the JS thread, including during startup.
-    /// The callback must not block or enter QuickJS.
-    pub async fn new(
-        sources: impl ModuleSource + 'static,
-        resources: Arc<dyn Resources>,
-        interrupt: impl FnMut() -> bool + 'static,
-    ) -> Result<Self, Error> {
-        let runtime = AsyncRuntime::new().map_err(js_error)?;
-        runtime
-            .set_interrupt_handler(Some(Box::new(interrupt)))
-            .await;
-        runtime
-            .set_loader(loader::Resolver, loader::Loader(sources))
-            .await;
-        let rejections = rejection::Tracker::new();
-        runtime
-            .set_host_promise_rejection_tracker(Some(rejections.handler()))
-            .await;
-        let context = AsyncContext::full(&runtime).await.map_err(js_error)?;
+    /// Starts the environment and runs the entry module's default export, a file that
+    /// may import other files, packages and Node.js built-in modules. Native work
+    /// started by the policy runs on the current Tokio runtime.
+    pub fn start(entry: &Path, resources: Arc<dyn Resources>) -> Result<Self, Error> {
+        let runtime = tokio::runtime::Handle::try_current()
+            .map_err(|error| Error(format!("policy needs a Tokio runtime: {error}")))?;
+        let entry = entry
+            .canonicalize()
+            .map_err(|error| Error(format!("{}: {error}", entry.display())))?;
 
-        let released = context
-            .async_with(async |ctx| {
-                (async {
-                    loader::install(&ctx, resources)?;
-                    let module =
-                        Module::declare_def::<loader::Native, _>(ctx.clone(), loader::MODULE_NAME)?;
-                    module.eval()?.1.into_future::<()>().await?;
-                    Ok(loader::host(&ctx)?.borrow().released.clone())
-                })
-                .await
-                .catch(&ctx)
-                .map_err(js_error)
-            })
-            .await?;
+        let stop = Arc::new(kotoconn_node::Stop::new());
+        let stopping = Arc::new(AtomicBool::new(false));
+        let started = environment::spawn(environment::Launch {
+            entry,
+            resources,
+            runtime,
+            stop: stop.clone(),
+            stopping: stopping.clone(),
+        })?;
 
         Ok(Self {
-            context,
-            runtime,
-            rejections,
-            released,
+            executor: started.executor,
+            ready: started.ready,
+            done: started.done,
+            finished: started.finished,
+            stop,
+            stopping,
         })
     }
 
-    /// Evaluate the entry module and its dependencies from explicit, relative module
-    /// names. Startup finishes once evaluation, including top-level await, and every
-    /// resource creation started until then have settled. An unhandled rejection
-    /// before then fails startup. Handler calls may run concurrently.
-    pub async fn evaluate(&self, entry: &str) -> Result<(), Error> {
-        let evaluated = self
-            .with(async |ctx| {
-                Module::import(&ctx, entry)?.into_future::<()>().await?;
+    /// Completes once the entry function calls `daemon.ready()` or `daemon.serve()`.
+    /// Failing or returning before then, or an unhandled rejection or uncaught exception
+    /// before readiness, fails startup. Handler calls may run meanwhile.
+    pub async fn ready(&self) -> Result<(), Error> {
+        settled(&self.ready).await
+    }
 
-                let creations = loader::host(&ctx)?.borrow().creations.clone();
-                loop {
-                    creations.settled().await;
-                    self.rejections.settled().await;
-                    // A rejection handler can start another creation.
-                    if creations.is_settled() {
-                        break;
-                    }
-                }
-                Ok(())
-            })
-            .await;
-
-        let reasons = self.rejections.finish_startup();
-        if let Err(error) = evaluated {
-            for reason in reasons {
-                tracing::warn!(target: "policy", %reason, "unhandled promise rejection");
-            }
-            return Err(error);
-        }
-
-        match reasons.as_slice() {
-            [] => Ok(()),
-            reasons => Err(Error(format!(
-                "unhandled promise rejection during startup: {}",
-                reasons.join("; ")
-            ))),
-        }
+    /// Completes once the entry function settles. Fails if it rejects during normal
+    /// execution (outside shutdown).
+    pub async fn done(&self) -> Result<(), Error> {
+        settled(&self.done).await
     }
 
     pub async fn route(
@@ -153,40 +138,33 @@ impl Script {
         flow: SessionInfo,
     ) -> Result<RouteDecision, Error> {
         let protocol = flow.protocol;
-
-        let decision = self
-            .with(async |ctx| {
-                let function = loader::host(&ctx)?.borrow().handler(handler.id())?;
-                Ok(host::RoutePolicy::new(function)
-                    .call(data::SessionInfo::from(flow))
-                    .await?
-                    .value)
+        let decision: native::Decision = self
+            .call_handler(handler.id(), move |env| {
+                let mut session = data::SessionInfo::from(flow);
+                session.inbound.label = Host::get(env)?
+                    .resources
+                    .label(session.inbound.value.into());
+                session.into_js(env)
             })
             .await?;
 
-        match (&decision, protocol) {
+        match (&decision.value, protocol) {
             (RouteDecision::ForwardTcp { .. }, TransportProtocol::Udp) => Err(Error(
                 "UDP routing must use route_udp; target override is not supported".into(),
             )),
             (RouteDecision::ForwardUdp { .. }, TransportProtocol::Tcp) => {
                 Err(Error("TCP routing must use route".into()))
             }
-            _ => Ok(decision),
+            _ => Ok(decision.value),
         }
     }
 
     pub async fn resolve(&self, handler: &ResolvePolicy, name: &str) -> Result<Vec<IpAddr>, Error> {
-        self.with(async |ctx| {
-            let function = loader::host(&ctx)?.borrow().handler(handler.id())?;
-
-            Ok(host::ResolvePolicy::new(function)
-                .call(name.to_owned())
-                .await?
-                .into_iter()
-                .map(Into::into)
-                .collect())
-        })
-        .await
+        let name = name.to_owned();
+        let addresses: Vec<native::IpAddr> = self
+            .call_handler(handler.id(), move |env| name.into_js(env))
+            .await?;
+        Ok(addresses.into_iter().map(|address| address.value).collect())
     }
 
     pub async fn dns(
@@ -195,87 +173,121 @@ impl Script {
         request: DnsRequest,
         info: Option<DnsRequestInfo>,
     ) -> Result<DnsHandlerResult, Error> {
-        self.with(async |ctx| {
-            let function = loader::host(&ctx)?.borrow().handler(handler.id())?;
-
-            Ok(host::DnsPolicy::new(function)
-                .call(dns::Request {
+        let result: native::DnsResult = self
+            .call_handler(handler.id(), move |env| {
+                dns::Request {
                     value: request,
                     info,
-                })
-                .await?
-                .value)
-        })
-        .await
+                }
+                .into_js(env)
+            })
+            .await?;
+        Ok(result.value)
     }
 
-    /// Start policy shutdown: reject pending and later sleeps, then run shutdown hooks
-    /// one at a time, newest first. A failed hook is logged and the next one still runs.
-    /// Handler calls may run concurrently, and hooks they register during this call run too.
+    /// Starts policy shutdown: aborts `daemon.signal` (resolving `daemon.stopped`) and
+    /// waits for the entry function to finish unwinding. Handler calls may run concurrently.
     pub async fn shutdown(&self) -> Result<(), Error> {
-        self.with(async |ctx| {
-            let host = loader::host(&ctx)?;
-            host.borrow().shutdown.cancel();
-
-            loop {
-                // Release the host borrow before calling JS, which may register more hooks.
-                let Some(function) = host.borrow().next_shutdown_hook() else {
-                    return Ok(());
-                };
-
-                if let Err(error) = handler::Hook::new(function).call().await.catch(&ctx) {
-                    tracing::error!(%error, "shutdown hook failed");
-                }
-            }
+        self.call(|env, host, reply| {
+            host.shutdown(
+                env,
+                Box::new(move |_, result| {
+                    let _ = reply.send(result.map(drop).map_err(Error));
+                }),
+            );
         })
         .await
     }
 
-    async fn with<T: 'static>(
+    /// Stops the environment, even while JavaScript runs. Pending calls fail.
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.stop.request();
+    }
+
+    /// Completes once the environment has stopped and released its JavaScript state.
+    /// Fails when it stopped without `stop`, for example through `process.exit()`.
+    pub async fn finished(&self) -> Result<(), Error> {
+        settled(&self.finished).await
+    }
+
+    async fn call_handler<T: FromJs + Send + 'static>(
         &self,
-        f: impl for<'js> AsyncFnOnce(rquickjs::Ctx<'js>) -> rquickjs::Result<T>,
+        handler: NonZeroU64,
+        input: impl for<'env> FnOnce(&'env Env) -> convert::Result<Unknown<'env>> + Send + 'static,
     ) -> Result<T, Error> {
-        self.context
-            .async_with(async |ctx| f(ctx.clone()).await.catch(&ctx).map_err(js_error))
-            .await
-    }
-
-    /// Drive native futures started by JS even when no handler call is waiting.
-    pub async fn idle(&self) {
-        self.runtime.idle().await;
-    }
-
-    /// Continuously drive detached JS promises while the daemon waits for requests,
-    /// and unregister handlers once their last native reference drops.
-    pub async fn drive(&self) {
-        let collect = async {
-            loop {
-                self.released.notify.notified().await;
-                let collected = self
-                    .with(async |ctx| {
-                        loader::host(&ctx)?.borrow().collect_released();
-                        Ok(())
-                    })
-                    .await;
-                if let Err(error) = collected {
-                    tracing::error!(%error, "releasing handlers failed");
+        self.call(move |env, host, reply| {
+            let input = match input(env) {
+                Ok(input) => input,
+                Err(error) => {
+                    let _ = reply.send(Err(error.into()));
+                    return;
                 }
-            }
-        };
+            };
+            host.call_handler(
+                env,
+                handler,
+                input,
+                Box::new(move |env, result| {
+                    let output = result
+                        .map_err(Error)
+                        .and_then(|value| T::from_js(env, value).map_err(Error::from));
+                    let _ = reply.send(output);
+                }),
+            );
+        })
+        .await
+    }
 
-        tokio::join!(self.runtime.drive(), collect);
+    /// Runs `job` on the JavaScript thread and waits for its reply.
+    async fn call<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Env, Rc<Host>, oneshot::Sender<Result<T, Error>>) + Send + 'static,
+    ) -> Result<T, Error> {
+        let stopped = || Error("policy environment has stopped".into());
+        let executor = self
+            .executor
+            .clone()
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| stopped())?
+            .clone()
+            .ok_or_else(stopped)?;
+
+        let (reply, result) = oneshot::channel();
+        executor.spawn(move |env| match Host::get(env) {
+            Ok(host) => job(env, host, reply),
+            Err(error) => {
+                let _ = reply.send(Err(error.into()));
+            }
+        });
+        // Node.js discards jobs still queued when the environment stops without
+        // dropping them, so their reply channels never close.
+        tokio::select! {
+            result = result => result.map_err(|_| stopped())?,
+            _ = settled(&self.finished) => Err(stopped()),
+        }
     }
 }
 
-fn js_error(error: impl std::fmt::Display) -> Error {
-    Error(error.to_string())
+/// Waits for a result that the environment thread always sets before it exits.
+async fn settled(result: &watch::Receiver<Option<Result<(), Error>>>) -> Result<(), Error> {
+    let mut result = result.clone();
+    let result = result
+        .wait_for(Option::is_some)
+        .await
+        .map_err(|_| Error("policy thread exited without a result".into()))?;
+    // SAFETY: `wait_for` returns a value that its predicate accepted.
+    result.clone().expect("the result was checked")
+}
+
+impl Drop for Script {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 /// Generated declarations for the exact native API installed by this crate.
 pub fn typescript_declarations() -> String {
     types::declarations()
 }
-
-#[cfg(test)]
-#[path = "tests/runtime.rs"]
-mod tests;

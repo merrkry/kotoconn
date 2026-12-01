@@ -15,161 +15,393 @@ async fn load(source: &str) -> (Script, ResolvePolicy) {
 // Policies record events in `log`; their resolve handler fails unless `log` matches `name`.
 const CHECK_LOG: &str = "if (log.join('|') !== name) throw Error(`log: ${log.join('|')}`);";
 
-#[tokio::test(start_paused = true)]
-async fn sleep_waits_for_its_timeout_and_rejects_once_shutdown_starts() {
-    let (script, id) = load(&format!(
-        r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        const log = [];
-        k.sleep(k.timeout(60000)).then(() => log.push('slept'));
-        k.sleep(k.timeout(3600000)).then(() => log.push('woke'), () => log.push('pending rejected'));
-        await k.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: async name => {{
-            if (name === 'late') {{
-                await k.sleep(k.timeout(60000)).then(() => log.push('late slept'), () => log.push('late rejected'));
-                return [];
-            }}
-            {CHECK_LOG}
-            return [];
-        }}}});
-    "#
-    ))
-    .await;
-
-    // Paused time advances only when nothing else can run, so the driver handles the first wake-up.
-    tokio::select! {
-        _ = script.drive() => unreachable!("driver lives while its runtime exists"),
-        _ = tokio::time::sleep(Duration::from_secs(61)) => {}
-    }
-    script.resolve(&id, "slept").await.unwrap();
-
-    script.shutdown().await.unwrap();
-    script.idle().await;
-    script.resolve(&id, "late").await.unwrap();
-    script
-        .resolve(&id, "slept|pending rejected|late rejected")
-        .await
-        .unwrap();
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_hooks_run_newest_first_one_at_a_time_despite_failures() {
+async fn entry_function_aborts_signal_and_unwinds_async_using_in_reverse_order() {
     let (script, id) = load(&format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        const log = [];
-        k.on_shutdown(() => {{ log.push('first'); }});
-        k.on_shutdown(async () => {{ throw Error('rejected hook'); }});
-        k.on_shutdown(() => {{ throw Error('thrown hook'); }});
-        k.on_shutdown(async () => {{
-            const result = await k.exec(['sh', '-c', 'cat; echo diagnostic >&2; exit 3'], {{ input: 'input' }});
-            await k.sleep(k.timeout(0)).catch(() => log.push('sleep rejected'));
-            log.push(`${{result.status}} ${{result.signal}} ${{result.stdout}} ${{result.stderr.trim()}}`);
-        }});
-        await k.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: name => {{
-            if (name === 'register') k.on_shutdown(() => {{ log.push('registered later'); }});
-            else if (name === 'register again') k.on_shutdown(() => {{}});
-            else {CHECK_LOG}
-            return [];
-        }}}});
+        import * as k from '@kotoconn/bindings';
+        import {{ setTimeout as delay }} from 'node:timers/promises';
+
+        export default async function (daemon) {{
+            const log = [];
+            const aborted = delay(3_600_000, undefined, {{ signal: daemon.signal }})
+                .then(() => 'woke', () => 'aborted');
+
+            await using first = {{
+                async [Symbol.asyncDispose]() {{
+                    if (!daemon.signal.aborted) throw Error('signal not aborted before disposal');
+                    log.push('first');
+                }},
+            }};
+            await using failing = {{
+                async [Symbol.asyncDispose]() {{
+                    log.push('failing');
+                    throw Error('disposal failed');
+                }},
+            }};
+            await using second = {{
+                async [Symbol.asyncDispose]() {{
+                    log.push('second');
+                }},
+            }};
+            void first; void failing; void second;
+
+            await daemon.outbound({{
+                via: k.host_network({{}}),
+                protocol: k.direct_outbound({{}}),
+                resolve_server: async name => {{
+                    if (await aborted !== 'aborted') throw Error('signal did not abort pending delay');
+                    {CHECK_LOG}
+                    return [];
+                }},
+            }});
+
+            await daemon.serve();
+        }}
     "#
     ))
     .await;
 
-    script.resolve(&id, "register").await.unwrap();
     tokio::time::timeout(TIMEOUT, script.shutdown())
         .await
         .unwrap()
         .unwrap();
 
-    script
-        .resolve(
-            &id,
-            "registered later|sleep rejected|3 undefined input diagnostic|first",
-        )
-        .await
-        .unwrap();
-    let error = script.resolve(&id, "register again").await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("shutdown hooks have already run"),
-        "{error}"
-    );
+    script.resolve(&id, "second|failing|first").await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exec_reports_results_and_rejects_failures() {
-    let directory = tempfile::tempdir().unwrap();
-    let pid_file = directory.path().join("pid");
-    let (script, id) = load(&format!(
+async fn entry_module_validation_and_runtime_failure_reporting() {
+    let missing = resources::start(&[("main.ts", "export const x = 1;")]).await;
+    assert!(
+        missing
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("must export a default function")
+    );
+
+    let forgot_ready =
+        resources::start(&[("main.ts", "export default async function () {}")]).await;
+    assert!(
+        forgot_ready
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("daemon.ready()")
+    );
+
+    let (script, recorder) = resources::load(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        const log = [];
-        const rejects = async (promise, message) => {{
-            try {{ await promise; }} catch (error) {{
-                if (String(error).includes(message)) return log.push(message);
-                throw error;
-            }}
-            throw Error(`expected rejection: ${{message}}`);
-        }};
-        await k.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: async name => {{
-            if (name !== 'run') {{ {CHECK_LOG} return []; }}
-
-            const empty = await k.exec(['cat']);
-            log.push(`${{empty.status}} ${{empty.signal}} [${{empty.stdout}}]`);
-            const killed = await k.exec(['sh', '-c', 'kill -9 $$']);
-            log.push(`${{killed.status}} ${{killed.signal}}`);
-            const lossy = await k.exec(['printf', '\\377']);
-            log.push(lossy.stdout === '\uFFFD' ? 'lossy' : `bytes ${{lossy.stdout}}`);
-
-            await rejects(k.exec([]), 'needs a program');
-            await rejects(k.exec(['/nonexistent/kotoconn-program']), 'spawn');
-            await rejects(k.exec(
-                ['sh', '-c', 'sleep 1000 & echo $! > "$1"; wait', 'sh', {pid_file:?}],
-                {{ timeout: k.timeout(200) }},
-            ), 'timed out');
-            return [];
-        }}}});
-    "#,
-        pid_file = pid_file.to_str().unwrap(),
-    ))
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {
+            let trigger;
+            const crash = new Promise((resolve) => { trigger = resolve; });
+            await daemon.outbound({
+                via: k.host_network({}),
+                protocol: k.direct_outbound({}),
+                resolve_server: () => { trigger(); return []; },
+            });
+            daemon.ready();
+            await crash;
+            throw new Error('runtime boom');
+        }
+        "#,
+    )
     .await;
-
-    tokio::time::timeout(TIMEOUT, script.resolve(&id, "run"))
+    let _ = script.resolve(&recorder.resolve_server(), "crash").await;
+    let error = tokio::time::timeout(TIMEOUT, script.done())
         .await
         .unwrap()
-        .unwrap();
-    script
-        .resolve(
-            &id,
-            "0 undefined []|undefined 9|lossy|needs a program|spawn|timed out",
-        )
-        .await
-        .unwrap();
-
-    // The timeout kills the shell's background child too. It can fire before the shell
-    // records the child's PID; then nothing is left to observe.
-    if let Some(pid) = std::fs::read_to_string(&pid_file)
-        .ok()
-        .and_then(|pid| pid.trim().parse::<u32>().ok())
-    {
-        tokio::time::timeout(TIMEOUT, exited(pid)).await.unwrap();
-    }
+        .unwrap_err();
+    assert!(error.to_string().contains("runtime boom"), "{error}");
 }
 
-// SIGKILL delivery is asynchronous, and the child may stay a zombie until it is reaped.
-async fn exited(pid: u32) {
-    loop {
-        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            Err(_) => return,
-            Ok(stat)
-                if stat
-                    .rsplit_once(") ")
-                    .is_some_and(|(_, rest)| rest.starts_with('Z')) =>
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_resources_expose_id_label_and_async_dispose_drain() {
+    let (script, recorder) = resources::load(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        import { auto_route } from '@kotoconn/api';
+
+        export default async function (daemon) {
+            const installed = new Set();
+            const exec = async argv => {
+                const [, family, kind, operation] = argv;
+                const key = `${family}/${kind}/${kind === 'rule' ? argv[5] : 'default'}`;
+                if (operation === 'del' || operation === 'flush') {
+                    return {status: installed.delete(key) ? 0 : 2, stderr: ''};
+                }
+                installed.add(key);
+                return {status: 0, stderr: ''};
+            };
+
             {
-                return;
+                await using drainedOutbound = await daemon.outbound({
+                    label: 'primary',
+                    via: k.host_network({}),
+                    protocol: k.direct_outbound({}),
+                });
+                if (drainedOutbound.id !== 1 || drainedOutbound.label !== 'primary') {
+                    throw Error(`unexpected metadata: id=${drainedOutbound.id} label=${drainedOutbound.label}`);
+                }
+                if (typeof drainedOutbound[Symbol.asyncDispose] !== 'function') {
+                    throw Error('missing Symbol.asyncDispose on native resource');
+                }
+                if (Symbol.dispose in drainedOutbound) {
+                    throw Error('native resource must not implement synchronous Symbol.dispose');
+                }
             }
-            Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+
+            const closedOutbound = await daemon.outbound({
+                via: k.host_network({}),
+                protocol: k.direct_outbound({}),
+            });
+            if (closedOutbound.id !== 2 || closedOutbound.label !== undefined) {
+                throw Error(`unexpected unlabeled metadata: id=${closedOutbound.id} label=${closedOutbound.label}`);
+            }
+            closedOutbound.close();
+
+            let drained = 0;
+            {
+                await using routes = await auto_route({
+                    interface: 'testtun0',
+                    mark: 8226,
+                    exec,
+                    inbound: { drain() { drained++; }, async wait() {} },
+                });
+                if (installed.size === 0) throw Error('auto_route did not install routes');
+                await routes.close();
+                if (installed.size !== 0 || drained !== 1) {
+                    throw Error(`close failed: installed=${installed.size} drained=${drained}`);
+                }
+            }
+            // Disposing after close is idempotent.
+            if (drained !== 1) throw Error(`close was not idempotent: drained=${drained}`);
+
+            await daemon.serve();
         }
-    }
+    "#,
+    )
+    .await;
+
+    script.shutdown().await.unwrap();
+    let created = recorder.created();
+    assert_eq!(created.len(), 2);
+    assert_eq!(
+        recorder.ended(created[0].0),
+        Some(resources::Ending::Drain(None))
+    );
+    assert_eq!(recorder.ended(created[1].0), Some(resources::Ending::Abort));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cell_supports_prev_reuse_refcounting_rollback_and_direct_passthrough() {
+    let (script, recorder) = resources::load(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        import { cell, direct_passthrough, host_direct_outbound } from '@kotoconn/api';
+
+        export default async function (daemon) {
+            const events = [];
+            const makeUnit = (name) => ({
+                name,
+                async [Symbol.asyncDispose]() {
+                    events.push(`dispose:${name}`);
+                },
+            });
+
+            {
+                await using slot = await cell((scope, prev) => {
+                    if (prev !== undefined) throw Error('initial build should see undefined prev');
+                    const shared = scope.use(makeUnit('shared'));
+                    const oldOnly = scope.use(makeUnit('old-only'));
+                    // Re-using the same resource within one generation is idempotent.
+                    scope.use(shared);
+                    return { shared, oldOnly };
+                });
+
+                // A failed replace rolls back newly created resources and preserves shared ones.
+                let failed = false;
+                try {
+                    await slot.replace((scope, prev) => {
+                        scope.use(prev.shared);
+                        scope.use(makeUnit('rolled-back'));
+                        throw Error('build failed');
+                    });
+                } catch {
+                    failed = true;
+                }
+                if (!failed) throw Error('expected replace failure');
+                if (events.join(',') !== 'dispose:rolled-back') {
+                    throw Error(`unexpected rollback events: ${events.join(',')}`);
+                }
+
+                // A successful replace keeps `shared` alive and disposes `old-only`.
+                await slot.replace((scope, prev) => {
+                    const shared = scope.use(prev.shared);
+                    const fresh = scope.use(makeUnit('fresh'));
+                    return { shared, oldOnly: fresh };
+                });
+                // Give background disposal a microtask turn to run.
+                await new Promise((resolve) => setImmediate(resolve));
+                if (events.join(',') !== 'dispose:rolled-back,dispose:old-only') {
+                    throw Error(`unexpected replace events: ${events.join(',')}`);
+                }
+            }
+            if (events.join(',') !== 'dispose:rolled-back,dispose:old-only,dispose:fresh,dispose:shared') {
+                throw Error(`unexpected final disposal events: ${events.join(',')}`);
+            }
+
+            // Explicit direct passthrough shortcut resolves TCP domains, handles IP targets,
+            // rejects domain UDP targets, and drains cleanly upon replacement.
+            await using router = await cell(direct_passthrough(daemon, {
+                label: 'bootstrap',
+                resolve: (name) => (name === 'example.test' ? [k.ip('192.0.2.10')] : []),
+            }));
+            const inbound = await daemon.inbound({
+                implementation: k.http_inbound({ listen: { address: k.ip('127.0.0.1'), port: 0 } }),
+                route: (flow) => router.current(flow),
+                udp_idle_timeout: { seconds: 1 },
+            });
+            await daemon.serve();
+            await router.replace(async (scope) => {
+                const next = scope.use(await host_direct_outbound(daemon, { label: 'steady' }));
+                return (flow) => k.route(next, flow.destination);
+            });
+            inbound.close();
+        }
+        "#,
+    )
+    .await;
+
+    use kotoconn_config::{
+        Endpoint, InboundId, OutboundId, ResourceConfig, RouteDecision, SessionInfo,
+        TransportProtocol,
+    };
+
+    let created = recorder.created();
+    let [
+        (bootstrap_id, _),
+        (inbound_id, ResourceConfig::Inbound(inbound)),
+    ] = created.as_slice()
+    else {
+        panic!("expected bootstrap outbound and inbound: {created:?}");
+    };
+    let bootstrap_outbound = OutboundId(bootstrap_id.0);
+    let session = |protocol, destination| SessionInfo {
+        inbound: InboundId(inbound_id.0),
+        source: "127.0.0.1:12345".parse().unwrap(),
+        protocol,
+        sniff: None,
+        destination,
+    };
+    assert_eq!(
+        script
+            .route(
+                &inbound.route,
+                session(
+                    TransportProtocol::Tcp,
+                    Endpoint::Domain {
+                        name: "example.test".into(),
+                        port: 443,
+                    },
+                ),
+            )
+            .await
+            .unwrap(),
+        RouteDecision::ForwardTcp {
+            outbound: bootstrap_outbound,
+            to: Endpoint::Ip {
+                address: "192.0.2.10".parse().unwrap(),
+                port: 443,
+            },
+        }
+    );
+    assert_eq!(
+        script
+            .route(
+                &inbound.route,
+                session(
+                    TransportProtocol::Tcp,
+                    Endpoint::Domain {
+                        name: "missing.test".into(),
+                        port: 443,
+                    },
+                ),
+            )
+            .await
+            .unwrap(),
+        RouteDecision::Reject
+    );
+    assert_eq!(
+        script
+            .route(
+                &inbound.route,
+                session(
+                    TransportProtocol::Tcp,
+                    Endpoint::Ip {
+                        address: "192.0.2.20".parse().unwrap(),
+                        port: 80,
+                    },
+                ),
+            )
+            .await
+            .unwrap(),
+        RouteDecision::ForwardTcp {
+            outbound: bootstrap_outbound,
+            to: Endpoint::Ip {
+                address: "192.0.2.20".parse().unwrap(),
+                port: 80,
+            },
+        }
+    );
+    assert_eq!(
+        script
+            .route(
+                &inbound.route,
+                session(
+                    TransportProtocol::Udp,
+                    Endpoint::Ip {
+                        address: "192.0.2.20".parse().unwrap(),
+                        port: 53,
+                    },
+                ),
+            )
+            .await
+            .unwrap(),
+        RouteDecision::ForwardUdp {
+            outbound: bootstrap_outbound,
+        }
+    );
+    assert_eq!(
+        script
+            .route(
+                &inbound.route,
+                session(
+                    TransportProtocol::Udp,
+                    Endpoint::Domain {
+                        name: "example.test".into(),
+                        port: 53,
+                    },
+                ),
+            )
+            .await
+            .unwrap(),
+        RouteDecision::Reject
+    );
+
+    script.shutdown().await.unwrap();
+    let created = recorder.created();
+    assert_eq!(created.len(), 3);
+    assert_eq!(created[0].1.label(), Some("bootstrap"));
+    assert_eq!(created[2].1.label(), Some("steady"));
+    assert_eq!(
+        recorder.ended(created[0].0),
+        Some(resources::Ending::Drain(None))
+    );
+    assert_eq!(
+        recorder.ended(created[2].0),
+        Some(resources::Ending::Drain(None))
+    );
 }

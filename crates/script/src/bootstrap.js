@@ -1,0 +1,286 @@
+"use strict";
+// The main script of a policy environment. It serves the kotoconn modules and
+// TypeScript, runs the entry module's default export with `daemon`, and reports
+// readiness, completion, unhandled errors and shutdown to native code.
+
+const { createRequire, registerHooks } = require("node:module");
+const { readFileSync } = require("node:fs");
+const { fileURLToPath, pathToFileURL } = require("node:url");
+
+const [, entry, id] = process.argv;
+// Policy sees the entry module as its only argument.
+process.argv.length = 2;
+
+const BINDINGS = "kotoconn:bindings";
+const API = "kotoconn:api";
+// The main script's own import() only reaches built-in modules. A CommonJS module
+// loaded through the regular loader imports with the default ESM loader.
+const LOADER = "file:///kotoconn/loader.cjs";
+
+const binding = process._linkedBinding("kotoconn");
+for (const Resource of [binding.Outbound, binding.Inbound, binding.DnsServiceRef]) {
+  Resource.prototype[Symbol.asyncDispose] = async function () {
+    this.drain();
+    await this.wait();
+  };
+}
+
+const controller = new AbortController();
+const shutdownReason = new Error("policy is shutting down");
+let resolveStopped;
+const stopped = new Promise((resolve) => {
+  resolveStopped = resolve;
+});
+controller.signal.addEventListener("abort", () => resolveStopped(), { once: true });
+
+const TemporalDuration = Temporal.Duration;
+
+function parseDuration(value) {
+  try {
+    const duration = TemporalDuration.from(value);
+    if (duration.years !== 0 || duration.months !== 0 || duration.weeks !== 0) {
+      return "calendar units (years, months, weeks) are not supported";
+    }
+    if (duration.sign < 0) {
+      return "duration must not be negative";
+    }
+    return [
+      duration.days,
+      duration.hours,
+      duration.minutes,
+      duration.seconds,
+      duration.milliseconds,
+      duration.microseconds,
+      duration.nanoseconds,
+    ];
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+function makeDuration(seconds, milliseconds, microseconds, nanoseconds) {
+  return new TemporalDuration(0, 0, 0, 0, 0, 0, seconds, milliseconds, microseconds, nanoseconds);
+}
+
+const { exports: bindings, daemon, internal } = binding.start(id, {
+  invoke,
+  shutdown,
+  parseDuration,
+  makeDuration,
+});
+// For the modules that the bootstrap serves.
+binding.exports = Object.freeze(bindings);
+
+let shuttingDown = false;
+let readyCalled = false;
+let readySettled = false;
+let doneSettled = false;
+
+function abortShutdown() {
+  shuttingDown = true;
+  if (!controller.signal.aborted) controller.abort(shutdownReason);
+}
+
+function reportReady(failure) {
+  if (readySettled) return;
+  readySettled = true;
+  internal.ready(failure);
+}
+
+async function reportDone(failure) {
+  if (doneSettled) return;
+  doneSettled = true;
+  if (!controller.signal.aborted) {
+    abortShutdown();
+    // Let `daemon.stopped` continuations run before signaling completion to Rust.
+    await nextImmediate();
+  }
+  internal.done(failure);
+}
+
+// Reasons that fail startup; `undefined` once readiness has been settled.
+let failures = [];
+
+function formatFailure({ kind, reason }) {
+  const label = kind === "rejection" ? "unhandled promise rejection" : "uncaught exception";
+  return `${label} during startup: ${reason}`;
+}
+
+function takeFailures() {
+  const entries = failures ?? [];
+  failures = undefined;
+  return entries;
+}
+
+function flushStartupFailures() {
+  for (const { kind, reason } of takeFailures()) internal.report(kind, reason);
+}
+
+function report(kind, reason) {
+  if (failures === undefined) {
+    internal.report(kind, reason);
+  } else {
+    failures.push({ kind, reason });
+  }
+}
+
+process.on("unhandledRejection", (reason) => report("rejection", describe(reason)));
+process.on("uncaughtException", (error) => report("exception", describe(error)));
+
+const nextImmediate = () => new Promise((resolve) => setImmediate(resolve));
+
+Object.defineProperties(daemon, {
+  signal: { value: controller.signal, enumerable: true },
+  stopped: { value: stopped, enumerable: true },
+  ready: {
+    value() {
+      if (readyCalled) return;
+      readyCalled = true;
+      nextImmediate().then(() => {
+        if (readySettled) return;
+        const entries = takeFailures();
+        reportReady(entries.length > 0 ? entries.map(formatFailure).join("; ") : undefined);
+      });
+    },
+    enumerable: true,
+  },
+  serve: {
+    value() {
+      daemon.ready();
+      return stopped;
+    },
+    enumerable: true,
+  },
+});
+Object.freeze(daemon);
+
+registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === "@kotoconn/bindings") return { url: BINDINGS, shortCircuit: true };
+    if (specifier === "@kotoconn/api") return { url: API, shortCircuit: true };
+    if (specifier === LOADER) return { url: LOADER, format: "commonjs", shortCircuit: true };
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    if (url === BINDINGS) {
+      const names = Object.keys(binding.exports);
+      const source = [
+        'const b = process._linkedBinding("kotoconn").exports;',
+        ...names.map((name) => `export const ${name} = b.${name};`),
+      ].join("\n");
+      return { format: "module", source, shortCircuit: true };
+    }
+    if (url === API) return { format: "module", source: internal.api, shortCircuit: true };
+    if (url === LOADER) {
+      const source = "module.exports = (url) => import(url);";
+      return { format: "commonjs", source, shortCircuit: true };
+    }
+    if (url.startsWith("file:") && /\.m?ts$/.test(url)) {
+      const path = fileURLToPath(url);
+      const source = internal.transpile(path, readFileSync(path, "utf8"));
+      return { format: "module", source, shortCircuit: true };
+    }
+    return next(url, context);
+  },
+});
+
+/** Describes a thrown value for logs; describing must not throw itself. */
+function describe(value) {
+  try {
+    if (value instanceof Error && typeof value.stack === "string") return value.stack;
+    return String(value);
+  } catch {
+    return "<unprintable value>";
+  }
+}
+
+/** Calls a policy function and reports its settled result for `call`. */
+function invoke(fn, input, call) {
+  let result;
+  try {
+    result = fn(input);
+  } catch (error) {
+    internal.settle(call, false, describe(error));
+    return;
+  }
+  Promise.resolve(result).then(
+    (value) => internal.settle(call, true, value),
+    (error) => internal.settle(call, false, describe(error)),
+  );
+}
+
+function isShutdownAbort(error) {
+  const seen = new Set();
+  for (let current = error; current && typeof current === "object"; current = current.cause) {
+    if (current === shutdownReason) return true;
+    if (seen.has(current)) return false;
+    seen.add(current);
+  }
+  return false;
+}
+
+function reportShutdownFailure(error) {
+  if (isShutdownAbort(error)) return;
+  if (error instanceof SuppressedError) {
+    reportShutdownFailure(error.suppressed);
+    reportShutdownFailure(error.error);
+    return;
+  }
+  internal.report("shutdown", describe(error));
+}
+
+async function run() {
+  const load = createRequire(entry)(LOADER);
+  const mod = await load(pathToFileURL(entry).href);
+  if (typeof mod?.default !== "function") {
+    throw new TypeError("policy entry module must export a default function");
+  }
+  await mod.default(daemon);
+}
+
+const mainDone = run().then(
+  async () => {
+    await nextImmediate();
+    if (!readySettled) {
+      if (readyCalled) {
+        const entries = takeFailures();
+        reportReady(entries.length > 0 ? entries.map(formatFailure).join("; ") : undefined);
+      } else if (shuttingDown) {
+        flushStartupFailures();
+        reportReady("policy stopped during startup");
+      } else {
+        const entries = takeFailures();
+        const suffix = entries.length > 0 ? `; ${entries.map(formatFailure).join("; ")}` : "";
+        reportReady(`policy exited without calling daemon.ready() or daemon.serve()${suffix}`);
+        await reportDone(undefined);
+        return;
+      }
+    }
+    await reportDone(undefined);
+  },
+  async (error) => {
+    await nextImmediate();
+    if (!readySettled) {
+      flushStartupFailures();
+      if (shuttingDown) {
+        reportShutdownFailure(error);
+        reportReady("policy stopped during startup");
+      } else {
+        reportReady(describe(error));
+      }
+      await reportDone(undefined);
+      return;
+    }
+    if (shuttingDown) {
+      reportShutdownFailure(error);
+      await reportDone(undefined);
+    } else {
+      await reportDone(describe(error));
+    }
+  },
+);
+
+async function shutdown() {
+  abortShutdown();
+  await mainDone;
+}

@@ -1,7 +1,9 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use kotoconn_config::{ResolvePolicy, ResourceConfig};
 use kotoconn_daemon::{Daemon, Error, Policy, Shutdown};
-use kotoconn_script::ModuleSource;
-use std::{collections::HashMap, time::Duration};
+use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -9,21 +11,24 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 async fn pending_policy_calls_do_not_block_the_policy_that_releases_them() {
     let daemon = start(
         r#"
-        import {kotoconn as k} from '@kotoconn/bindings';
-        let entered = 0;
-        let ready, release;
-        const allEntered = new Promise(resolve => ready = resolve);
-        const gate = new Promise(resolve => release = resolve);
-        await k.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: async name => {
-            if (name === 'release') {
-                await allEntered;
-                release();
-                return [];
-            }
-            if (++entered === 80) ready();
-            await gate;
-            return [k.ip('192.0.2.1')];
-        }});
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {
+            let entered = 0;
+            let ready, release;
+            const allEntered = new Promise(resolve => ready = resolve);
+            const gate = new Promise(resolve => release = resolve);
+            await daemon.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: async name => {
+                if (name === 'release') {
+                    await allEntered;
+                    release();
+                    return [];
+                }
+                if (++entered === 80) ready();
+                await gate;
+                return [k.ip('192.0.2.1')];
+            }});
+            await daemon.serve();
+        }
     "#,
         TIMEOUT,
     )
@@ -47,17 +52,10 @@ async fn pending_policy_calls_do_not_block_the_policy_that_releases_them() {
 }
 
 async fn start(source: &str, grace: Duration) -> Daemon {
-    tokio::time::timeout(
-        TIMEOUT,
-        Daemon::start_with_sources(
-            "main.ts".into(),
-            HashMap::from([("main.ts".into(), source.into())]),
-            grace,
-        ),
-    )
-    .await
-    .unwrap()
-    .unwrap()
+    tokio::time::timeout(TIMEOUT, Daemon::start(policy::entry(source), grace))
+        .await
+        .unwrap()
+        .unwrap()
 }
 
 fn handler(daemon: &Daemon) -> ResolvePolicy {
@@ -65,7 +63,7 @@ fn handler(daemon: &Daemon) -> ResolvePolicy {
         .resources()
         .into_iter()
         .find_map(|(_, config)| match config {
-            ResourceConfig::Outbound(outbound) => Some(outbound.resolve_server),
+            ResourceConfig::Outbound(outbound) => outbound.resolve_server,
             _ => None,
         })
         .unwrap()
@@ -76,29 +74,33 @@ async fn shutdown_drains_accepted_calls_and_closes_existing_handles() {
     fn shared<T: Send + Sync>() {}
     shared::<Policy>();
     shared::<Daemon>();
-    let (entered, waiting) = tokio::sync::oneshot::channel();
-    let (release, resume) = std::sync::mpsc::channel();
-    let sources = GatedSource {
-        entered: Some(entered),
-        resume,
-        modules: HashMap::from([
-            (
-                "main.ts".into(),
-                r#"
-                import { kotoconn as k } from '@kotoconn/bindings';
-                await k.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: async () => {
-                    await import('./gate.ts');
-                    return [k.ip('127.0.0.1')];
-                }});
-            "#
-                .into(),
-            ),
-            ("gate.ts".into(), "export {};".into()),
-        ]),
-    };
-    let daemon = Daemon::start_with_sources("main.ts".into(), sources, TIMEOUT)
-        .await
-        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let entered = directory.path().join("entered");
+    let gate = directory.path().join("gate");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&gate)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let source = format!(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        import {{ writeFileSync }} from 'node:fs';
+        import {{ readFile }} from 'node:fs/promises';
+        export default async function (daemon) {{
+            await daemon.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: async () => {{
+                writeFileSync({entered:?}, '');
+                // Reading the FIFO completes once the test writes to it.
+                await readFile({gate:?});
+                return [k.ip('127.0.0.1')];
+            }}}});
+            await daemon.serve();
+        }}
+    "#
+    );
+    let daemon = start(&source, TIMEOUT).await;
 
     let policy = daemon.policy().clone();
     let id = handler(&daemon);
@@ -106,12 +108,15 @@ async fn shutdown_drains_accepted_calls_and_closes_existing_handles() {
         let (policy, id) = (policy.clone(), id.clone());
         async move { policy.resolve(&id, "work".into()).await }
     });
-    tokio::time::timeout(TIMEOUT, waiting)
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(TIMEOUT, async {
+        while !entered.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 
-    // Hold an accepted call at a controlled source read until shutdown is requested.
+    // Hold an accepted call at the gate until shutdown is requested.
     let shutdown = daemon.shutdown();
     tokio::pin!(shutdown);
     tokio::select! {
@@ -120,7 +125,8 @@ async fn shutdown_drains_accepted_calls_and_closes_existing_handles() {
         _ = std::future::ready(()) => {}
     }
 
-    release.send(()).unwrap();
+    // Opening the FIFO for writing waits for its reader, so it runs on its own thread.
+    std::thread::spawn(move || std::fs::write(gate, "open"));
     assert_eq!(
         tokio::time::timeout(TIMEOUT, shutdown)
             .await
@@ -137,21 +143,28 @@ async fn shutdown_drains_accepted_calls_and_closes_existing_handles() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_hooks_run_before_admission_closes_and_release_pending_sleeps() {
+async fn shutdown_unwinds_policy_before_admission_closes_and_release_pending_sleeps() {
     let directory = tempfile::tempdir().unwrap();
     let cleaned = directory.path().join("cleaned");
     let source = format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        // A refresh loop keeps a native sleep pending until shutdown rejects it.
-        (async () => {{ while (true) await k.sleep(k.timeout(3_600_000)); }})().catch(() => {{}});
-        let served;
-        const handled = new Promise(resolve => served = resolve);
-        await k.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: () => {{ served(); return [k.ip('192.0.2.1')]; }}}});
-        k.on_shutdown(async () => {{
-            await handled;
-            await k.exec(['sh', '-c', 'cat > "$1"', 'sh', {path:?}], {{ input: 'cleaned' }});
-        }});
+        import * as k from '@kotoconn/bindings';
+        import {{ writeFile }} from 'node:fs/promises';
+        import {{ setTimeout as delay }} from 'node:timers/promises';
+        export default async function (daemon) {{
+            // A refresh loop keeps a timer pending until shutdown aborts daemon.signal.
+            (async () => {{ while (true) await delay(3_600_000, undefined, {{ signal: daemon.signal }}); }})().catch(() => {{}});
+            let served;
+            const handled = new Promise(resolve => served = resolve);
+            await daemon.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: () => {{ served(); return [k.ip('192.0.2.1')]; }}}});
+            await using _cleanup = {{
+                async [Symbol.asyncDispose]() {{
+                    await handled;
+                    await writeFile({path:?}, 'cleaned');
+                }},
+            }};
+            await daemon.serve();
+        }}
     "#,
         path = cleaned.to_str().unwrap(),
     );
@@ -161,8 +174,8 @@ async fn shutdown_hooks_run_before_admission_closes_and_release_pending_sleeps()
     let id = handler(&daemon);
 
     daemon.stop();
-    // The hook waits for this call, so admission is still open after the shutdown request.
-    let addresses = tokio::time::timeout(TIMEOUT, policy.resolve(&id, "during hooks".into()))
+    // The disposer waits for this call, so admission is still open after the shutdown request.
+    let addresses = tokio::time::timeout(TIMEOUT, policy.resolve(&id, "during unwinding".into()))
         .await
         .unwrap()
         .unwrap();
@@ -177,40 +190,41 @@ async fn shutdown_hooks_run_before_admission_closes_and_release_pending_sleeps()
     );
     assert_eq!(std::fs::read_to_string(&cleaned).unwrap(), "cleaned");
     assert!(matches!(
-        policy.resolve(&id, "after hooks".into()).await,
+        policy.resolve(&id, "after unwinding".into()).await,
         Err(Error::Closed)
     ));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_hooks_run_when_an_inbound_fails_to_bind() {
+async fn shutdown_unwinds_policy_when_an_inbound_fails_to_bind() {
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = occupied.local_addr().unwrap().port();
     let directory = tempfile::tempdir().unwrap();
     let cleaned = directory.path().join("cleaned");
     let source = format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        k.on_shutdown(() => k.exec(['sh', '-c', 'cat > "$1"', 'sh', {path:?}], {{ input: 'cleaned' }}));
-        await k.inbound({{
-            implementation: k.socks5_inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: {port} }} }}),
-            route: () => null,
-            udp_idle_timeout: k.timeout(1000),
-        }});
+        import * as k from '@kotoconn/bindings';
+        import {{ writeFile }} from 'node:fs/promises';
+        export default async function (daemon) {{
+            await using _cleanup = {{
+                async [Symbol.asyncDispose]() {{
+                    await writeFile({path:?}, 'cleaned');
+                }},
+            }};
+            await daemon.inbound({{
+                implementation: k.socks5_inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: {port} }} }}),
+                route: () => null,
+                udp_idle_timeout: {{ seconds: 1 }},
+            }});
+            await daemon.serve();
+        }}
     "#,
         path = cleaned.to_str().unwrap(),
     );
 
-    let started = tokio::time::timeout(
-        TIMEOUT,
-        Daemon::start_with_sources(
-            "main.ts".into(),
-            HashMap::from([("main.ts".into(), source)]),
-            TIMEOUT,
-        ),
-    )
-    .await
-    .unwrap();
+    let started = tokio::time::timeout(TIMEOUT, Daemon::start(policy::entry(source), TIMEOUT))
+        .await
+        .unwrap();
 
     assert!(started.is_err());
     assert_eq!(std::fs::read_to_string(&cleaned).unwrap(), "cleaned");
@@ -221,8 +235,11 @@ async fn deadline_cancels_unsettled_promises_and_interrupts_running_js() {
     for body in ["await new Promise(() => {});", "while (true) {}"] {
         let source = format!(
             r#"
-            import {{ kotoconn as k }} from '@kotoconn/bindings';
-            await k.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: async () => {{ {body} return []; }}}});
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {{
+                await daemon.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: async () => {{ {body} return []; }}}});
+                await daemon.serve();
+            }}
         "#
         );
         let daemon = start(&source, Duration::from_millis(30)).await;
@@ -258,7 +275,7 @@ async fn file_sources_load_imports_and_preserve_startup_errors() {
     std::fs::write(root.join("value.ts"), "export const value: number = 42;").unwrap();
     std::fs::write(
         &entry,
-        "import { value } from './value.ts'; if (value !== 42) throw Error('wrong import');",
+        "import { value } from './value.ts'; export default async function (daemon) { if (value !== 42) throw Error('wrong import'); await daemon.serve(); }",
     )
     .unwrap();
     let daemon = Daemon::start(&entry, TIMEOUT).await.unwrap();
@@ -266,39 +283,89 @@ async fn file_sources_load_imports_and_preserve_startup_errors() {
     drop(daemon);
 
     std::fs::write(root.join("value.ts"), "throw Error('startup failed');").unwrap();
-    std::fs::write(&entry, "import './value.ts';").unwrap();
+    std::fs::write(
+        &entry,
+        "import './value.ts'; export default async function () {}",
+    )
+    .unwrap();
     let error = Daemon::start(&entry, TIMEOUT).await.err().unwrap();
     assert!(error.to_string().contains("startup failed"), "{error}");
-
-    #[cfg(unix)]
-    {
-        let outside = directory.path().join("outside.ts");
-        std::fs::write(&outside, "export {};").unwrap();
-        std::os::unix::fs::symlink(outside, root.join("link.ts")).unwrap();
-        std::fs::write(&entry, "import './link.ts';").unwrap();
-        let error = Daemon::start(&entry, TIMEOUT).await.err().unwrap();
-        assert!(
-            error.to_string().contains("outside the source root"),
-            "{error}"
-        );
-    }
 }
 
-// The sender lives in the test, so unwinding also releases a blocked source read.
-struct GatedSource {
-    entered: Option<tokio::sync::oneshot::Sender<()>>,
-    resume: std::sync::mpsc::Receiver<()>,
-    modules: HashMap<String, String>,
-}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn voluntary_exit_drains_cleanly_and_runtime_throw_fails_wait() {
+    let directory = tempfile::tempdir().unwrap();
+    let return_aborted = directory.path().join("return-aborted");
+    let return_stopped = directory.path().join("return-stopped");
+    let daemon = start(
+        &format!(
+            r#"
+            import {{ writeFileSync }} from 'node:fs';
+            export default async function (daemon) {{
+                daemon.signal.addEventListener('abort', () => writeFileSync({return_aborted:?}, ''));
+                daemon.stopped.then(() => writeFileSync({return_stopped:?}, ''));
+                daemon.ready();
+            }}
+            "#
+        ),
+        TIMEOUT,
+    )
+    .await;
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, daemon.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+        Shutdown::Drained
+    );
+    assert!(
+        return_aborted.exists(),
+        "daemon.signal did not abort on return"
+    );
+    assert!(
+        return_stopped.exists(),
+        "daemon.stopped did not resolve on return"
+    );
 
-impl ModuleSource for GatedSource {
-    fn read(&mut self, name: &str) -> std::io::Result<String> {
-        if name == "gate.ts"
-            && let Some(entered) = self.entered.take()
-        {
-            let _ = entered.send(());
-            self.resume.recv().map_err(std::io::Error::other)?;
-        }
-        self.modules.read(name)
-    }
+    let throw_aborted = directory.path().join("throw-aborted");
+    let throw_stopped = directory.path().join("throw-stopped");
+    let daemon = start(
+        &format!(
+            r#"
+            import * as k from '@kotoconn/bindings';
+            import {{ writeFileSync }} from 'node:fs';
+            export default async function (daemon) {{
+                daemon.signal.addEventListener('abort', () => writeFileSync({throw_aborted:?}, ''));
+                daemon.stopped.then(() => writeFileSync({throw_stopped:?}, ''));
+                let trigger;
+                const crash = new Promise((resolve) => {{ trigger = resolve; }});
+                await daemon.outbound({{
+                    via: k.host_network({{}}),
+                    protocol: k.direct_outbound({{}}),
+                    resolve_server: () => {{ trigger(); return []; }},
+                }});
+                daemon.ready();
+                await crash;
+                throw new Error('policy crashed');
+            }}
+            "#
+        ),
+        TIMEOUT,
+    )
+    .await;
+    let id = handler(&daemon);
+    let _ = daemon.policy().resolve(&id, "crash".into()).await;
+    let error = tokio::time::timeout(TIMEOUT, daemon.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("policy crashed"), "{error}");
+    assert!(
+        throw_aborted.exists(),
+        "daemon.signal did not abort on throw"
+    );
+    assert!(
+        throw_stopped.exists(),
+        "daemon.stopped did not resolve on throw"
+    );
 }

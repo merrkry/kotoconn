@@ -23,9 +23,13 @@ pub struct OutboundId(pub NonZeroU64);
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
 pub struct OutboundConfig {
+    /// Non-unique human-readable label for logs and diagnostics.
+    #[ts(optional)]
+    pub label: Option<String>,
     pub via: OutboundVia,
-    #[ts(type = "ResolvePolicy")]
-    pub resolve_server: ResolvePolicy,
+    /// Required when the outbound's server is a domain name and its carrier needs IPs.
+    #[ts(optional, type = "ResolvePolicy")]
+    pub resolve_server: Option<ResolvePolicy>,
     pub protocol: OutboundProtocol,
 }
 
@@ -59,4 +63,18 @@ pub enum OutboundProtocol {
     Naive(NaiveOutboundConfig),
     Direct(DirectOutboundConfig),
     Socks5(Socks5OutboundConfig),
+}
+
+impl OutboundProtocol {
+    pub fn server(&self) -> Option<&crate::Endpoint> {
+        match self {
+            Self::Hysteria2(options) => Some(&options.server),
+            Self::AnyTls(options) => Some(&options.server),
+            Self::Shadowsocks2022(options) => Some(&options.server),
+            Self::Http(options) => Some(&options.server),
+            Self::Naive(options) => Some(&options.server),
+            Self::Socks5(options) => Some(&options.server),
+            Self::Direct(_) => None,
+        }
+    }
 }

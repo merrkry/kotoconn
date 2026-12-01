@@ -1,13 +1,14 @@
 //! JS option structs. StructuralConvert checks correspondence with the config crate.
 
+use crate::convert::{FromJs, Result, invalid, js_object, js_string_enum};
 use crate::host::{DnsPolicy, Host, ResolvePolicy, RoutePolicy};
 use crate::native::*;
 use kotoconn_config as config;
-use rquickjs::{Ctx, FromJs, IntoJs, Result, Value};
+use napi::{Env, bindgen_prelude::Unknown};
 use structural_convert::StructuralConvert;
 use ts_rs::TS;
 
-#[derive(FromJs, IntoJs, TS, StructuralConvert)]
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::SessionInfo), into(config::SessionInfo))]
 #[ts(as = "config::SessionInfo")]
 pub(crate) struct SessionInfo {
@@ -18,7 +19,9 @@ pub(crate) struct SessionInfo {
     pub sniff: Option<SniffResult>,
 }
 
-#[derive(FromJs, IntoJs, TS, StructuralConvert)]
+js_object!(from, into; SessionInfo { inbound, source, protocol, destination, sniff });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::SniffResult), into(config::SniffResult))]
 #[ts(as = "config::SniffResult")]
 pub(crate) struct SniffResult {
@@ -26,87 +29,71 @@ pub(crate) struct SniffResult {
     pub domain: Option<String>,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from, into; SniffResult { protocol, domain });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::SniffConfig), into(config::SniffConfig))]
 #[ts(as = "config::SniffConfig")]
 pub(crate) struct SniffConfig {
-    pub timeout: Timeout,
+    pub timeout: DurationLike,
 }
 
-#[derive(TS, StructuralConvert)]
-#[convert(from(config::SniffProtocol), into(config::SniffProtocol))]
-#[ts(as = "config::SniffProtocol")]
-pub(crate) enum SniffProtocol {
-    Http,
-    Tls,
-    Quic,
-}
+js_object!(from; SniffConfig { timeout });
 
-impl<'js> FromJs<'js> for SniffProtocol {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        match String::from_js(ctx, value)?.as_str() {
-            "http" => Ok(Self::Http),
-            "tls" => Ok(Self::Tls),
-            "quic" => Ok(Self::Quic),
-            _ => Err(invalid("expected http, tls or quic")),
-        }
+js_string_enum! {
+    #[derive(TS, StructuralConvert)]
+    #[convert(from(config::SniffProtocol), into(config::SniffProtocol))]
+    #[ts(as = "config::SniffProtocol")]
+    pub(crate) enum SniffProtocol {
+        Http = "http",
+        Tls = "tls",
+        Quic = "quic",
     }
 }
 
-impl<'js> IntoJs<'js> for SniffProtocol {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        match self {
-            Self::Http => "http",
-            Self::Tls => "tls",
-            Self::Quic => "quic",
-        }
-        .into_js(ctx)
+js_string_enum! {
+    #[derive(TS, StructuralConvert)]
+    #[convert(from(config::TransportProtocol), into(config::TransportProtocol))]
+    #[ts(as = "config::TransportProtocol")]
+    pub(crate) enum TransportProtocol {
+        Tcp = "tcp",
+        Udp = "udp",
     }
 }
 
-#[derive(TS, StructuralConvert)]
-#[convert(from(config::TransportProtocol), into(config::TransportProtocol))]
-#[ts(as = "config::TransportProtocol")]
-pub(crate) enum TransportProtocol {
-    Tcp,
-    Udp,
-}
-
-impl<'js> FromJs<'js> for TransportProtocol {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        match String::from_js(ctx, value)?.as_str() {
-            "tcp" => Ok(Self::Tcp),
-            "udp" => Ok(Self::Udp),
-            _ => Err(invalid("expected tcp or udp")),
-        }
-    }
-}
-
-impl<'js> IntoJs<'js> for TransportProtocol {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        match self {
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-        }
-        .into_js(ctx)
-    }
-}
-
-#[derive(FromJs, TS)]
+#[derive(TS)]
 #[ts(as = "config::OutboundConfig")]
-pub(crate) struct OutboundConfig<'js> {
+pub(crate) struct OutboundConfig {
+    pub label: Option<String>,
     pub via: OutboundVia,
-    pub resolve_server: ResolvePolicy<'js>,
+    pub resolve_server: Option<ResolvePolicy>,
     pub protocol: OutboundProtocol,
 }
 
-impl<'js> OutboundConfig<'js> {
-    pub fn register(self, host: &Host<'js>) -> Result<config::OutboundConfig> {
+js_object!(from; OutboundConfig { label, via, resolve_server, protocol });
+
+impl OutboundConfig {
+    pub fn register(self, host: &Host) -> Result<config::OutboundConfig> {
         Ok(config::OutboundConfig {
+            label: self.label,
             via: self.via.into(),
-            resolve_server: host.register(self.resolve_server.function)?,
+            resolve_server: self
+                .resolve_server
+                .map(|handler| host.register(handler.callback))
+                .transpose()?,
             protocol: self.protocol.into(),
         })
+    }
+}
+
+impl FromJs for OutboundVia {
+    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        if let Ok(outbound) = Outbound::from_js(env, value) {
+            return Ok(Self::Outbound(outbound));
+        }
+        HostNetwork::from_js(env, value)
+            .map(Self::Host)
+            .map_err(|_| invalid("expected an outbound or host network"))
     }
 }
 
@@ -118,18 +105,7 @@ pub(crate) enum OutboundVia {
     Host(HostNetwork),
 }
 
-impl<'js> FromJs<'js> for OutboundVia {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        if let Ok(outbound) = Outbound::from_js(ctx, value.clone()) {
-            return Ok(Self::Outbound(outbound));
-        }
-        HostNetwork::from_js(ctx, value)
-            .map(Self::Host)
-            .map_err(|_| invalid("expected an outbound or host network"))
-    }
-}
-
-#[derive(FromJs, TS, StructuralConvert)]
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::HostNetworkConfig), into(config::HostNetworkConfig))]
 #[ts(as = "config::HostNetworkConfig")]
 pub(crate) struct HostNetworkConfig {
@@ -137,19 +113,25 @@ pub(crate) struct HostNetworkConfig {
     pub interface: Option<String>,
 }
 
-#[derive(FromJs, TS)]
+js_object!(from; HostNetworkConfig { mark, interface });
+
+#[derive(TS)]
 #[ts(as = "config::InboundConfig")]
-pub(crate) struct InboundConfig<'js> {
-    pub route: RoutePolicy<'js>,
+pub(crate) struct InboundConfig {
+    pub label: Option<String>,
+    pub route: RoutePolicy,
     pub sniff: Option<SniffConfig>,
-    pub udp_idle_timeout: Timeout,
+    pub udp_idle_timeout: DurationLike,
     pub implementation: InboundImpl,
 }
 
-impl<'js> InboundConfig<'js> {
-    pub fn register(self, host: &Host<'js>) -> Result<config::InboundConfig> {
+js_object!(from; InboundConfig { label, route, sniff, udp_idle_timeout, implementation });
+
+impl InboundConfig {
+    pub fn register(self, host: &Host) -> Result<config::InboundConfig> {
         Ok(config::InboundConfig {
-            route: host.register(self.route.function)?,
+            label: self.label,
+            route: host.register(self.route.callback)?,
             sniff: self.sniff.map(Into::into),
             udp_idle_timeout: self.udp_idle_timeout.into(),
             implementation: self.implementation.into(),
@@ -157,7 +139,7 @@ impl<'js> InboundConfig<'js> {
     }
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::DnsUpstreamConfig), into(config::DnsUpstreamConfig))]
 #[ts(as = "config::DnsUpstreamConfig")]
 pub(crate) struct DnsUpstreamConfig {
@@ -165,45 +147,55 @@ pub(crate) struct DnsUpstreamConfig {
     pub server: SocketAddr,
 }
 
-#[derive(FromJs, TS)]
+js_object!(from; DnsUpstreamConfig { protocol, server });
+
+#[derive(TS)]
 #[ts(as = "config::DnsServiceConfig")]
 pub(crate) struct DnsServiceConfig {
+    pub label: Option<String>,
     pub upstream: DnsUpstreamConfig,
     pub outbound: Outbound,
     pub cache_capacity: Capacity,
-    pub timeout: Timeout,
+    pub timeout: DurationLike,
 }
+
+js_object!(from; DnsServiceConfig { label, upstream, outbound, cache_capacity, timeout });
 
 impl From<DnsServiceConfig> for config::DnsServiceConfig {
     fn from(value: DnsServiceConfig) -> Self {
         Self {
+            label: value.label,
             upstream: value.upstream.into(),
             outbound: value.outbound.value,
             cache_capacity: value.cache_capacity.0,
-            timeout: value.timeout.value,
+            timeout: value.timeout.0,
         }
     }
 }
 
-#[derive(FromJs, TS)]
+#[derive(TS)]
 #[ts(as = "config::DnsListenerConfig")]
-pub(crate) struct DnsListenerConfig<'js> {
+pub(crate) struct DnsListenerConfig {
+    pub label: Option<String>,
     pub listen: SocketAddr,
     pub protocols: Vec<TransportProtocol>,
-    pub answer: DnsPolicy<'js>,
+    pub answer: DnsPolicy,
 }
 
-impl<'js> DnsListenerConfig<'js> {
-    pub fn register(self, host: &Host<'js>) -> Result<config::DnsListenerConfig> {
+js_object!(from; DnsListenerConfig { label, listen, protocols, answer });
+
+impl DnsListenerConfig {
+    pub fn register(self, host: &Host) -> Result<config::DnsListenerConfig> {
         Ok(config::DnsListenerConfig {
+            label: self.label,
             listen: self.listen.into(),
             protocols: self.protocols.into_iter().map(Into::into).collect(),
-            answer: host.register(self.answer.function)?,
+            answer: host.register(self.answer.callback)?,
         })
     }
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::DirectInboundConfig), into(config::DirectInboundConfig))]
 #[ts(as = "config::DirectInboundConfig")]
 pub(crate) struct DirectInboundConfig {
@@ -211,7 +203,9 @@ pub(crate) struct DirectInboundConfig {
     pub target: Endpoint,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; DirectInboundConfig { listen, target });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::TunAddress), into(config::TunAddress))]
 #[ts(as = "config::TunAddress")]
 pub(crate) struct TunAddress {
@@ -219,7 +213,9 @@ pub(crate) struct TunAddress {
     pub prefix: Byte,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; TunAddress { address, prefix });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::TunInboundConfig), into(config::TunInboundConfig))]
 #[ts(as = "config::TunInboundConfig")]
 pub(crate) struct TunInboundConfig {
@@ -228,23 +224,31 @@ pub(crate) struct TunInboundConfig {
     pub addresses: Vec<TunAddress>,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; TunInboundConfig { name, mtu, addresses });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::DirectOutboundConfig), into(config::DirectOutboundConfig))]
 #[ts(as = "config::DirectOutboundConfig")]
 pub(crate) struct DirectOutboundConfig {}
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; DirectOutboundConfig {});
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::Socks5OutboundConfig), into(config::Socks5OutboundConfig))]
 #[ts(as = "config::Socks5OutboundConfig")]
 pub(crate) struct Socks5OutboundConfig {
     pub server: Endpoint,
 }
 
-#[derive(FromJs, IntoJs, TS)]
+js_object!(from; Socks5OutboundConfig { server });
+
+#[derive(TS)]
 pub(crate) struct SocketAddr {
     pub address: IpAddr,
     pub port: Port,
 }
+
+js_object!(from, into; SocketAddr { address, port });
 
 impl From<SocketAddr> for std::net::SocketAddr {
     fn from(value: SocketAddr) -> Self {
@@ -261,21 +265,25 @@ impl From<std::net::SocketAddr> for SocketAddr {
     }
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::HttpInboundConfig), into(config::HttpInboundConfig))]
 #[ts(as = "config::HttpInboundConfig")]
 pub(crate) struct HttpInboundConfig {
     pub listen: SocketAddr,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; HttpInboundConfig { listen });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::Socks5InboundConfig), into(config::Socks5InboundConfig))]
 #[ts(as = "config::Socks5InboundConfig")]
 pub(crate) struct Socks5InboundConfig {
     pub listen: SocketAddr,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; Socks5InboundConfig { listen });
+
+#[derive(TS, StructuralConvert)]
 #[convert(
     from(config::Shadowsocks2022InboundConfig),
     into(config::Shadowsocks2022InboundConfig)
@@ -286,14 +294,18 @@ pub(crate) struct Shadowsocks2022InboundConfig {
     pub password: String,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; Shadowsocks2022InboundConfig { listen, password });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::HttpOutboundConfig), into(config::HttpOutboundConfig))]
 #[ts(as = "config::HttpOutboundConfig")]
 pub(crate) struct HttpOutboundConfig {
     pub server: Endpoint,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; HttpOutboundConfig { server });
+
+#[derive(TS, StructuralConvert)]
 #[convert(
     from(config::Shadowsocks2022OutboundConfig),
     into(config::Shadowsocks2022OutboundConfig)
@@ -304,7 +316,9 @@ pub(crate) struct Shadowsocks2022OutboundConfig {
     pub password: String,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; Shadowsocks2022OutboundConfig { server, password });
+
+#[derive(TS, StructuralConvert)]
 #[convert(
     from(config::Hysteria2InboundConfig),
     into(config::Hysteria2InboundConfig)
@@ -320,7 +334,9 @@ pub(crate) struct Hysteria2InboundConfig {
     pub obfs_password: Option<String>,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; Hysteria2InboundConfig { listen, password, certificate, private_key, obfs_password });
+
+#[derive(TS, StructuralConvert)]
 #[convert(
     from(config::Hysteria2OutboundConfig),
     into(config::Hysteria2OutboundConfig)
@@ -336,7 +352,9 @@ pub(crate) struct Hysteria2OutboundConfig {
     pub obfs_password: Option<String>,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; Hysteria2OutboundConfig { server, password, server_name, ca_certificate, obfs_password });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::TlsClientConfig), into(config::TlsClientConfig))]
 #[ts(as = "config::TlsClientConfig")]
 pub(crate) struct TlsClientConfig {
@@ -344,7 +362,9 @@ pub(crate) struct TlsClientConfig {
     pub certificate: Option<String>,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; TlsClientConfig { server_name, certificate });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::TlsServerConfig), into(config::TlsServerConfig))]
 #[ts(as = "config::TlsServerConfig")]
 pub(crate) struct TlsServerConfig {
@@ -352,7 +372,9 @@ pub(crate) struct TlsServerConfig {
     pub private_key: String,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; TlsServerConfig { certificate, private_key });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::AnyTlsInboundConfig), into(config::AnyTlsInboundConfig))]
 #[ts(as = "config::AnyTlsInboundConfig")]
 pub(crate) struct AnyTlsInboundConfig {
@@ -362,17 +384,21 @@ pub(crate) struct AnyTlsInboundConfig {
     pub padding_scheme: Option<String>,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; AnyTlsInboundConfig { listen, password, tls, padding_scheme });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::AnyTlsOutboundConfig), into(config::AnyTlsOutboundConfig))]
 #[ts(as = "config::AnyTlsOutboundConfig")]
 pub(crate) struct AnyTlsOutboundConfig {
     pub server: Endpoint,
     pub password: String,
     pub tls: TlsClientConfig,
-    pub idle_session_timeout: Option<Timeout>,
+    pub idle_session_timeout: Option<DurationLike>,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; AnyTlsOutboundConfig { server, password, tls, idle_session_timeout });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::NaiveOutboundConfig), into(config::NaiveOutboundConfig))]
 #[ts(as = "config::NaiveOutboundConfig")]
 pub(crate) struct NaiveOutboundConfig {
@@ -384,7 +410,9 @@ pub(crate) struct NaiveOutboundConfig {
     pub quic: Option<bool>,
 }
 
-#[derive(FromJs, TS, StructuralConvert)]
+js_object!(from; NaiveOutboundConfig { server, username, password, server_name, certificate, quic });
+
+#[derive(TS, StructuralConvert)]
 #[convert(from(config::NaiveInboundConfig), into(config::NaiveInboundConfig))]
 #[ts(as = "config::NaiveInboundConfig")]
 pub(crate) struct NaiveInboundConfig {
@@ -394,3 +422,5 @@ pub(crate) struct NaiveInboundConfig {
     pub certificate: String,
     pub private_key: String,
 }
+
+js_object!(from; NaiveInboundConfig { listen, username, password, certificate, private_key });

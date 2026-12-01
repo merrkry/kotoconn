@@ -1,12 +1,14 @@
 #![cfg(target_os = "linux")]
 
+#[path = "support/policy.rs"]
+mod policy;
+
 use anyhow::Result;
 use kotoconn_config::{OutboundProtocol, Socks5OutboundConfig};
 use kotoconn_daemon::{Daemon, Shutdown};
 use kotoconn_outbounds::{Outbound, System, SystemResolver};
 use kotoconn_protocol::{Connector, Scope, target};
 use std::{
-    collections::HashMap,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -18,20 +20,19 @@ use tokio::{
 async fn daemon(implementation: String, outbound: String) -> Result<Daemon> {
     let source = format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        const resolver = name => k.lookup(name);
-        const outbound = await k.outbound({{ via: k.host_network({{}}), resolve_server: resolver, protocol: {outbound} }});
-        const routing = flow => k.route(outbound, flow.destination);
-        const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
-        await k.inbound({{ implementation: {implementation}, route: routing, udp_idle_timeout: k.timeout(1000) }});
+        import * as k from '@kotoconn/bindings';
+        import {{ lookup }} from 'node:dns/promises';
+        export default async function (daemon) {{
+            const resolver = async name => (await lookup(name, {{ all: true }})).map(r => k.ip(r.address));
+            const outbound = await daemon.outbound({{ via: k.host_network({{}}), resolve_server: resolver, protocol: {outbound} }});
+            const routing = flow => k.route(outbound, flow.destination);
+            const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
+            await daemon.inbound({{ implementation: {implementation}, route: routing, udp_idle_timeout: {{ seconds: 1 }} }});
+            await daemon.serve();
+        }}
     "#
     );
-    Ok(Daemon::start_with_sources(
-        "main.ts".into(),
-        HashMap::from([("main.ts".into(), source)]),
-        Duration::from_secs(5),
-    )
-    .await?)
+    Ok(Daemon::start(policy::entry(source), Duration::from_secs(5)).await?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

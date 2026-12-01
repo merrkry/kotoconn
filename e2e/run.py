@@ -76,9 +76,12 @@ def policy(
     quic: bool = False,
     obfuscated: bool = False,
 ):
-    source = """import { kotoconn as k } from '@kotoconn/bindings';
+    source = """import * as k from '@kotoconn/bindings';
+import { lookup as hostLookup } from 'node:dns/promises';
 import { destination } from './routing.ts';
-const resolver = async name => await k.lookup(name);
+const lookup = async (name: string) =>
+    (await hostLookup(name, { all: true })).map(r => k.ip(r.address));
+export default async function (daemon) {
 const listenPort: number = await Promise.resolve(1080);
 """
     if naive is not None:
@@ -92,8 +95,7 @@ const listenPort: number = await Promise.resolve(1080);
         if kind == "direct":
             config = "{}"
         else:
-            # Resolve at startup so the generated policy also exercises top-level await.
-            source += f"const address{index} = (await k.lookup('{server}'))[0];\n"
+            source += f"const address{index} = (await lookup('{server}'))[0];\n"
             config = f"{{server: k.ip_endpoint(address{index}, {port})"
             if kind == "shadowsocks2022":
                 config += f", password: '{KEY}'"
@@ -106,8 +108,7 @@ const listenPort: number = await Promise.resolve(1080);
             )
             config += "}"
         source += (
-            f"const d{index} = await k.outbound({{via: {previous}, "
-            "resolve_server: resolver, "
+            f"const d{index} = await daemon.outbound({{via: {previous}, "
             f"protocol: k.{kind}_outbound({config})}});\n"
         )
         previous = f"d{index}"
@@ -123,19 +124,22 @@ const listenPort: number = await Promise.resolve(1080);
     return flow.protocol === 'udp'
         ? k.route_udp({previous}) : k.route({previous}, target);
 }};
-await k.inbound({{
+await daemon.inbound({{
     implementation: k.{inbound}_inbound({{
         listen: {{address: k.ip('0.0.0.0'), port: listenPort}}{extra}
     }}),
-    route: routing, udp_idle_timeout: k.timeout(30000)
+    route: routing, udp_idle_timeout: {{ seconds: 30 }}
 }});
+await daemon.serve();
+}}
 """
     # The TypeScript suite changes the TCP destination. UDP cannot rewrite targets.
-    routing = """import { kotoconn as k } from '@kotoconn/bindings';
+    routing = """import * as k from '@kotoconn/bindings';
+import { lookup } from 'node:dns/promises';
 export async function destination(target: {ip: ReturnType<typeof k.ip>, port: number}) {
     if (target.port === 9003) throw new Error('e2e handler failure');
     const port: number = REWRITE ? 9001 : target.port;
-    const address = REWRITE ? (await k.lookup('echo'))[0] : target.ip;
+    const address = REWRITE ? k.ip((await lookup('echo')).address) : target.ip;
     return await Promise.resolve(k.ip_endpoint(address, port));
 }
 """.replace("REWRITE", "true" if rewrite else "false")

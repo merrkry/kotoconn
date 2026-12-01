@@ -254,6 +254,7 @@ impl Manager {
         }
         // The reservation becomes the entry's use of the resource it was created on.
         reservation.id = None;
+        let label = config.label().map(str::to_owned);
         registry.entries.insert(
             id,
             Entry {
@@ -279,7 +280,11 @@ impl Manager {
         if let Some(run) = built.run {
             self.run(id, &lifetime.scope, run)?;
         }
-        tracing::debug!(resource_id = id.0.get(), "resource created");
+        tracing::debug!(
+            resource_id = id.0.get(),
+            label = label.as_deref(),
+            "resource created"
+        );
         Ok(id)
     }
 
@@ -345,7 +350,12 @@ impl Manager {
             },
         )
         .await?;
-        tracing::info!(inbound_id = id.0.get(), address = ?bound.address, "inbound bound");
+        tracing::info!(
+            inbound_id = id.0.get(),
+            label = config.label.as_deref(),
+            address = ?bound.address,
+            "inbound bound"
+        );
 
         let scope = lifetime.scope.clone();
         Ok(Built {
@@ -373,7 +383,12 @@ impl Manager {
             lifetime.scope.clone(),
         )
         .await?;
-        tracing::info!(inbound_id = id.0.get(), address = %bound.address, "DNS listener bound");
+        tracing::info!(
+            inbound_id = id.0.get(),
+            label = config.label.as_deref(),
+            address = %bound.address,
+            "DNS listener bound"
+        );
 
         let scope = lifetime.scope.clone();
         Ok(Built {
@@ -410,10 +425,21 @@ impl Manager {
             }
         };
 
-        let resolver = Arc::new(PolicyResolver {
-            policy: self.policy.clone(),
-            handler: config.resolve_server.clone(),
-        });
+        let needs_resolver = matches!(config.protocol.server(), Some(Endpoint::Domain { .. }))
+            && !carrier.capabilities().domain_targets;
+        let resolver: Arc<dyn kotoconn_protocol::Resolver> = match &config.resolve_server {
+            Some(handler) => Arc::new(PolicyResolver {
+                policy: self.policy.clone(),
+                handler: handler.clone(),
+            }),
+            None if needs_resolver => {
+                if let Some(scope) = scope {
+                    scope.close();
+                }
+                bail!("resolve_server is required when the outbound server is a domain");
+            }
+            None => Arc::new(network::NoResolver),
+        };
         let outbound = Outbound::new(config.protocol.clone(), carrier, resolver);
         let outbound = match outbound {
             Ok(outbound) => Arc::new(outbound),
@@ -548,7 +574,7 @@ impl Manager {
                         failure.get_or_insert_with(|| format!("{error:#}"));
                         true
                     });
-                    // A full shutdown runs the policy hooks, which may need to
+                    // A full shutdown unwinds the policy entry function, which may need to
                     // undo host configuration that depended on this inbound.
                     shutdown.cancel();
                 }
@@ -739,16 +765,28 @@ impl kotoconn_script::Resources for Manager {
             .map_err(|error| format!("{error:#}"))
     }
 
-    fn drain(&self, id: ResourceId, timeout: Duration) -> std::result::Result<(), String> {
-        let deadline = Instant::now()
-            .checked_add(timeout)
-            .ok_or_else(|| "drain timeout is out of range".to_owned())?;
-        self.terminate(id, Ending::Drain(Some(deadline)))
+    fn drain(&self, id: ResourceId, timeout: Option<Duration>) -> std::result::Result<(), String> {
+        let deadline = timeout
+            .map(|timeout| {
+                Instant::now()
+                    .checked_add(timeout)
+                    .ok_or_else(|| "drain timeout is out of range".to_owned())
+            })
+            .transpose()?;
+        self.terminate(id, Ending::Drain(deadline))
             .map_err(|error| format!("{error:#}"))
     }
 
     fn released(&self, id: ResourceId) -> kotoconn_script::NativeFuture<()> {
         Manager::released(self, id)
+    }
+
+    fn label(&self, id: ResourceId) -> Option<String> {
+        self.registry()
+            .entries
+            .get(&id)
+            .and_then(|entry| entry.live.as_ref()?.config.label())
+            .map(str::to_owned)
     }
 
     fn probe(
@@ -795,9 +833,9 @@ mod tests {
     use super::*;
 
     fn manager() -> Arc<Manager> {
-        let (commands, _) = tokio::sync::mpsc::channel(1);
         let policy = Policy {
-            commands,
+            script: Arc::default(),
+            calls: tokio_util::task::TaskTracker::new(),
             stopping: CancellationToken::new(),
         };
         Manager::new(policy, CancellationToken::new())
@@ -827,9 +865,10 @@ mod tests {
         }));
         let id = manager
             .create(ResourceConfig::Outbound(OutboundConfig {
+                label: None,
                 via: OutboundVia::Host(Default::default()),
                 protocol: OutboundProtocol::Direct(DirectOutboundConfig {}),
-                resolve_server: ResolvePolicy::new(std::num::NonZeroU64::MIN, registration),
+                resolve_server: Some(ResolvePolicy::new(std::num::NonZeroU64::MIN, registration)),
             }))
             .await
             .unwrap();
@@ -854,6 +893,7 @@ mod tests {
         manager.abort();
 
         let config = ResourceConfig::Inbound(InboundConfig {
+            label: None,
             implementation: InboundImpl::Socks5(Socks5InboundConfig {
                 listen: "127.0.0.1:0".parse().unwrap(),
             }),

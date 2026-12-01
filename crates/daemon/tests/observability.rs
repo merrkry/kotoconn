@@ -1,7 +1,9 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use kotoconn_daemon::Daemon;
 use kotoconn_protocol::Scope;
 use std::{
-    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -36,14 +38,14 @@ async fn concurrent_calls_and_spawned_work_keep_their_parent_spans() {
     let events = Events::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(events.clone()))
         .unwrap();
-    let daemon = Daemon::start_with_sources(
-        "main.ts".into(),
-        HashMap::from([(
-            "main.ts".into(),
-            "import { kotoconn as k } from '@kotoconn/bindings';
-            await k.outbound({via: k.host_network({}), resolve_server: async () => [], protocol: k.direct_outbound({}),});"
-                .into(),
-        )]),
+    let daemon = Daemon::start(
+        policy::entry(
+            "import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {
+                await daemon.outbound({via: k.host_network({}), resolve_server: async () => [], protocol: k.direct_outbound({})});
+                await daemon.serve();
+            }",
+        ),
         Duration::from_secs(3),
     )
     .await
@@ -100,7 +102,7 @@ fn resolve_server(daemon: &Daemon) -> kotoconn_config::ResolvePolicy {
         .resources()
         .into_iter()
         .find_map(|(_, config)| match config {
-            kotoconn_config::ResourceConfig::Outbound(outbound) => Some(outbound.resolve_server),
+            kotoconn_config::ResourceConfig::Outbound(outbound) => outbound.resolve_server,
             _ => None,
         })
         .unwrap()

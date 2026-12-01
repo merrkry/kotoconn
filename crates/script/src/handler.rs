@@ -1,81 +1,57 @@
-use rquickjs::{Ctx, FromJs, Function, Result, Value};
+//! JavaScript functions that native code keeps and calls later.
+
+use crate::convert::{FromJs, Result, invalid};
+use napi::{
+    Env, JsValue, ValueType,
+    bindgen_prelude::{FromNapiValue, Function, FunctionRef, JsValuesTupleIntoVec, Unknown},
+};
 use std::marker::PhantomData;
 use ts_rs::TS;
 
+/// A function kept alive for later calls. Drop it on the JavaScript thread.
+pub(crate) struct Callback(FunctionRef<(), ()>);
+
+impl FromJs for Callback {
+    fn from_js(_: &Env, value: Unknown<'_>) -> Result<Self> {
+        if value.get_type()? != ValueType::Function {
+            return Err(invalid("expected a function"));
+        }
+        let function = Function::<(), ()>::from_unknown(value)?;
+        Ok(Self(function.create_ref()?))
+    }
+}
+
+impl Callback {
+    pub fn unknown<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
+        Ok(self.0.borrow_back(env)?.to_unknown())
+    }
+
+    /// The function with a call signature of the caller's choice.
+    pub fn function<'env, Args: JsValuesTupleIntoVec, Return: FromNapiValue>(
+        &self,
+        env: &'env Env,
+    ) -> Result<Function<'env, Args, Return>> {
+        Function::from_unknown(self.unknown(env)?)
+    }
+}
+
+/// A policy function that native code calls with `Input` and that returns `Output`,
+/// directly or through a promise.
 #[derive(TS)]
 #[ts(
     type = "(input: Input) => Output | Promise<Output>",
     bound = "Input: TS, Output: TS"
 )]
-pub(crate) struct Handler<'js, Input, Output> {
-    pub function: Function<'js>,
+pub(crate) struct Handler<Input, Output> {
+    pub callback: Callback,
     marker: PhantomData<fn(Input) -> Output>,
 }
 
-impl<'js, Input, Output> FromJs<'js> for Handler<'js, Input, Output> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
+impl<Input, Output> FromJs for Handler<Input, Output> {
+    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
         Ok(Self {
-            function: Function::from_js(ctx, value)?,
+            callback: Callback::from_js(env, value)?,
             marker: PhantomData,
         })
-    }
-}
-
-impl<'js, Input: rquickjs::IntoJs<'js>, Output: FromJs<'js>> Handler<'js, Input, Output> {
-    pub fn new(function: Function<'js>) -> Self {
-        Self {
-            function,
-            marker: PhantomData,
-        }
-    }
-
-    pub async fn call(self, input: Input) -> Result<Output> {
-        self.function
-            .call::<_, rquickjs::promise::MaybePromise>((input,))?
-            .into_future()
-            .await
-    }
-}
-
-/// A callback without input or result, such as a shutdown hook.
-pub(crate) struct Hook<'js> {
-    pub function: Function<'js>,
-}
-
-// Named only inline, so declarations show the callback signature itself.
-impl TS for Hook<'_> {
-    type WithoutGenerics = Self;
-    type OptionInnerType = Self;
-
-    fn name(_: &ts_rs::Config) -> String {
-        "() => void | Promise<void>".into()
-    }
-
-    fn inline(cfg: &ts_rs::Config) -> String {
-        Self::name(cfg)
-    }
-}
-
-impl<'js> FromJs<'js> for Hook<'js> {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        Ok(Self {
-            function: Function::from_js(ctx, value)?,
-        })
-    }
-}
-
-impl<'js> Hook<'js> {
-    pub fn new(function: Function<'js>) -> Self {
-        Self { function }
-    }
-
-    /// Resolves after the returned promise, if any, settles.
-    pub async fn call(self) -> Result<()> {
-        self.function
-            .call::<_, rquickjs::promise::MaybePromise>(())?
-            .into_future::<Value>()
-            .await?;
-
-        Ok(())
     }
 }

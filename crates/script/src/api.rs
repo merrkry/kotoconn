@@ -1,76 +1,126 @@
-// rquickjs binds methods; ts-rs supplies their types. Keep names and signatures in one place.
+//! Declares the native API object: JavaScript bindings and TypeScript declarations
+//! from one list, so names and signatures cannot drift apart.
+
+use crate::convert::{FromJs, IntoJs, Result, within};
+use napi::{
+    Env, JsValue,
+    bindgen_prelude::{FunctionCallContext, ToNapiValue, Unknown},
+    sys,
+};
+use std::marker::PhantomData;
+use ts_rs::TS;
+
+/// Each listed function receives the environment's host and `Env`, then its
+/// arguments, converted in order. A missing argument converts from `undefined`.
 macro_rules! api {
     (
-        $class:ident as $interface:ident {
-            $(fn $name:ident($this:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
+        exports ($install:ident, $declaration:ident) {
+            $(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
         }
-        $(async {
-            $(fn $async_name:ident($async_this:ident $(, $async_arg:ident: $async_ty:ty)*) -> $async_ret:ty $async_body:block)*
-        })?
     ) => {
-        #[rquickjs::methods]
-        impl<'js> $class<'js> {
-            $(
-                fn $name(&$this, $($arg: $ty),*) -> Result<$ret> $body
-            )*
-            $($(
-                async fn $async_name(&$async_this, $($async_arg: $async_ty),*) -> Result<$async_ret> $async_body
-            )*)?
-        }
+        crate::api::api_install!($install {
+            $(fn $name($host, $env $(, $arg: $ty)*) -> $ret $body)*
+        });
 
-        impl<'js> $class<'js> {
-            pub(crate) fn declaration(cfg: &ts_rs::Config) -> String {
-                let methods = vec![$({
-                    let args: Vec<String> = vec![$(
-                        <$ty as Parameter>::declaration(stringify!($arg), cfg)
-                    ),*];
-
-                    format!(
-                        "{}({}): {};",
-                        stringify!($name),
-                        args.join(", "),
-                        <$ret as TS>::name(cfg)
-                    )
-                }),* $(, $({
-                    let args: Vec<String> = vec![$(
-                        <$async_ty as Parameter>::declaration(stringify!($async_arg), cfg)
-                    ),*];
-                    format!(
-                        "{}({}): Promise<{}>;",
-                        stringify!($async_name), args.join(", "), <$async_ret as TS>::name(cfg)
-                    )
-                }),*)?];
-
+        pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
+            let functions: Vec<String> = vec![$({
+                let args: Vec<String> = vec![$(
+                    format!("{}: {}", stringify!($arg), <$ty as ts_rs::TS>::name(cfg))
+                ),*];
                 format!(
-                    "export interface {} {{ {} }}\n",
-                    stringify!($interface),
-                    methods.join("\n")
+                    "export declare function {}({}): {};",
+                    stringify!($name),
+                    args.join(", "),
+                    <$ret as ts_rs::TS>::name(cfg),
                 )
-            }
+            }),*];
+
+            format!("{}\n", functions.join("\n"))
+        }
+    };
+    (
+        interface $interface:ident ($install:ident, $declaration:ident) {
+            $(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
+        }
+    ) => {
+        crate::api::api_install!($install {
+            $(fn $name($host, $env $(, $arg: $ty)*) -> $ret $body)*
+        });
+
+        pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
+            let methods: Vec<String> = vec![$({
+                let args: Vec<String> = vec![$(
+                    format!("{}: {}", stringify!($arg), <$ty as ts_rs::TS>::name(cfg))
+                ),*];
+                format!(
+                    "{}({}): {};",
+                    stringify!($name),
+                    args.join(", "),
+                    <$ret as ts_rs::TS>::name(cfg),
+                )
+            }),*];
+
+            format!("export interface {} {{\n  {}\n}}\n", stringify!($interface), methods.join("\n  "))
+        }
+    };
+}
+
+macro_rules! api_install {
+    (
+        $install:ident {
+            $(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
+        }
+    ) => {
+        /// Adds the functions to `object`, bound to `host`.
+        pub(crate) fn $install(
+            env: &napi::Env,
+            object: &mut napi::bindgen_prelude::Object<'_>,
+            host: &std::rc::Rc<Host>,
+        ) -> crate::convert::Result<()> {
+            $({
+                let host = host.clone();
+                let function = env.create_function_from_closure::<(), napi::sys::napi_value, _>(
+                    stringify!($name),
+                    move |context| {
+                        #[allow(unused_variables)]
+                        fn $name($host: &Host, $env: &napi::Env $(, $arg: $ty)*) -> crate::convert::Result<$ret> $body
+
+                        let mut _index = 0;
+                        $(
+                            let $arg: $ty = crate::api::argument(&context, _index, stringify!($arg))?;
+                            _index += 1;
+                        )*
+                        let env: &napi::Env = &*context.env;
+                        let result = $name(&host, env $(, $arg)*)?;
+                        crate::api::returned(env, result)
+                    },
+                )?;
+                napi::bindgen_prelude::JsObjectValue::set_named_property(object, stringify!($name), function)?;
+            })*
+            Ok(())
         }
     };
 }
 
 pub(crate) use api;
+pub(crate) use api_install;
 
-use rquickjs::{
-    function::{FromParam, Opt, ParamRequirement, ParamsAccessor},
-    promise::Promised,
-};
-use std::{future::Future, pin::Pin};
-use ts_rs::TS;
+pub(crate) fn argument<T: FromJs>(
+    context: &FunctionCallContext<'_>,
+    index: usize,
+    name: &str,
+) -> Result<T> {
+    let env: &Env = &*context.env;
+    let value = if index < context.length() {
+        context.get::<Unknown>(index)?
+    } else {
+        ().into_unknown(env)?
+    };
+    T::from_js(env, value).map_err(|error| within(name, error))
+}
 
-/// A trailing argument that JS callers may omit.
-pub(crate) struct Optional<T>(pub Option<T>);
-
-impl<'js, T: rquickjs::FromJs<'js>> FromParam<'js> for Optional<T> {
-    fn param_requirement() -> ParamRequirement {
-        Opt::<T>::param_requirement()
-    }
-
-    fn from_param<'a>(params: &mut ParamsAccessor<'a, 'js>) -> rquickjs::Result<Self> {
-        Opt::from_param(params).map(|Opt(value)| Self(value))
-    }
+pub(crate) fn returned(env: &Env, value: impl IntoJs) -> Result<sys::napi_value> {
+    Ok(value.into_js(env)?.raw())
 }
 
 /// The result of a method that returns no value.
@@ -90,41 +140,30 @@ impl TS for Void {
     }
 }
 
-impl<'js> rquickjs::IntoJs<'js> for Void {
-    fn into_js(self, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<rquickjs::Value<'js>> {
-        Ok(rquickjs::Value::new_undefined(ctx.clone()))
+impl IntoJs for Void {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        crate::convert::Undefined.into_js(env)
     }
 }
 
-/// Declares one method parameter; omittable arguments become optional parameters.
-pub(crate) trait Parameter {
-    fn declaration(name: &str, cfg: &ts_rs::Config) -> String;
+/// A promise for native work that started when the method was called.
+pub(crate) struct Started<T> {
+    promise: sys::napi_value,
+    marker: PhantomData<fn() -> T>,
 }
 
-impl<T: TS> Parameter for T {
-    fn declaration(name: &str, cfg: &ts_rs::Config) -> String {
-        format!("{name}: {}", T::name(cfg))
-    }
-}
-
-impl<T: TS> Parameter for Optional<T> {
-    fn declaration(name: &str, cfg: &ts_rs::Config) -> String {
-        format!("{name}?: {}", T::name(cfg))
-    }
-}
-
-/// A promise for native work that starts when the method is called. An async
-/// method only starts its work once the runtime first polls it.
-pub(crate) struct Started<'js, T>(Pin<Box<dyn Future<Output = rquickjs::Result<T>> + 'js>>);
-
-impl<'js, T> Started<'js, T> {
-    pub fn new(work: impl Future<Output = rquickjs::Result<T>> + 'js) -> Self {
-        Self(Box::pin(work))
+impl<T> Started<T> {
+    /// `promise` must belong to the current handle scope, and resolve to a `T`.
+    pub fn new(promise: Unknown<'_>) -> Self {
+        Self {
+            promise: promise.raw(),
+            marker: PhantomData,
+        }
     }
 }
 
 // Named only inline: a declared alias would export a `Started` type.
-impl<T: TS> TS for Started<'_, T> {
+impl<T: TS> TS for Started<T> {
     type WithoutGenerics = Self;
     type OptionInnerType = Self;
 
@@ -137,8 +176,10 @@ impl<T: TS> TS for Started<'_, T> {
     }
 }
 
-impl<'js, T: rquickjs::IntoJs<'js> + 'js> rquickjs::IntoJs<'js> for Started<'js, T> {
-    fn into_js(self, ctx: &rquickjs::Ctx<'js>) -> rquickjs::Result<rquickjs::Value<'js>> {
-        Promised(self.0).into_js(ctx)
+impl<T> IntoJs for Started<T> {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        // SAFETY: `new` requires the promise to live in the current handle scope, which
+        // outlives the native call that returns it.
+        Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), self.promise) })
     }
 }

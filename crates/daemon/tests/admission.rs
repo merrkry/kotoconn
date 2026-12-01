@@ -1,3 +1,6 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use anyhow::Result;
 use futures_util::future::BoxFuture;
 use kotoconn_config::HttpInboundConfig;
@@ -87,7 +90,6 @@ async fn inbound_admission_allows_inspection_and_preserves_domain_target() -> Re
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sniff_metadata_reaches_policy_and_tcp_routing_preserves_payload() -> Result<()> {
     use kotoconn_daemon::Daemon;
-    use std::collections::HashMap;
     use tokio::net::TcpListener;
 
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -105,26 +107,28 @@ async fn sniff_metadata_reaches_policy_and_tcp_routing_preserves_payload() -> Re
         });
 
         let source = format!(r#"
-            import {{ kotoconn as k }} from '@kotoconn/bindings';
-            const resolve = () => [];
-            const direct = await k.outbound({{ via: k.host_network({{}}), resolve_server: resolve, protocol: k.direct_outbound({{}}) }});
-            const routing = flow => {{
-                if (flow.destination.domain !== 'original.invalid' || flow.destination.port !== 443) {{
-                    throw Error('sniff changed the original destination');
-                }}
-                if (flow.sniff?.protocol !== 'http' || flow.sniff.domain !== 'sniff.example') {{
-                    throw Error('missing sniff metadata');
-                }}
-                return k.route(direct, k.ip_endpoint(k.ip('127.0.0.1'), {port}));
-            }};
-            await k.inbound({{
-                route: routing, udp_idle_timeout: k.timeout(10000),
-                sniff: {{ timeout: k.timeout(300) }},
-                implementation: k.http_inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: 0 }} }})
-            }});
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {{
+                const resolve = () => [];
+                const direct = await daemon.outbound({{ via: k.host_network({{}}), resolve_server: resolve, protocol: k.direct_outbound({{}}) }});
+                const routing = flow => {{
+                    if (flow.destination.domain !== 'original.invalid' || flow.destination.port !== 443) {{
+                        throw Error('sniff changed the original destination');
+                    }}
+                    if (flow.sniff?.protocol !== 'http' || flow.sniff.domain !== 'sniff.example') {{
+                        throw Error('missing sniff metadata');
+                    }}
+                    return k.route(direct, k.ip_endpoint(k.ip('127.0.0.1'), {port}));
+                }};
+                await daemon.inbound({{
+                    route: routing, udp_idle_timeout: {{ seconds: 10 }},
+                    sniff: {{ timeout: {{ milliseconds: 300 }} }},
+                    implementation: k.http_inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: 0 }} }})
+                }});
+                await daemon.serve();
+            }}
         "#);
-        let daemon = Daemon::start_with_sources(
-            "main.ts".into(), HashMap::from([("main.ts".into(), source)]), Duration::from_secs(1),
+        let daemon = Daemon::start(policy::entry(source), Duration::from_secs(1),
         ).await?;
         let scope = Scope::new();
         let address = *daemon.listen_addresses().values().next().unwrap();

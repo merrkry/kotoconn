@@ -6,11 +6,11 @@ use std::{process::Stdio, time::Duration};
 use tokio::{io::AsyncBufReadExt, process::Command, time::timeout};
 
 #[tokio::test]
-async fn signals_run_shutdown_hooks_before_daemon_ready() {
+async fn signals_unwind_policy_before_daemon_ready() {
     let directory = tempfile::tempdir().unwrap();
     let policy = directory.path().join("main.ts");
 
-    for (signal, hook_wait, shutdown_timeout, success) in [
+    for (signal, cleanup_wait, shutdown_timeout, success) in [
         (Signal::TERM, "", "30", true),
         (Signal::INT, "await new Promise(() => {});", "3", false),
     ] {
@@ -18,13 +18,17 @@ async fn signals_run_shutdown_hooks_before_daemon_ready() {
             &policy,
             format!(
                 r#"
-                import {{ kotoconn as k }} from '@kotoconn/bindings';
-                k.on_shutdown(async () => {{
-                    k.log('info', 'shutdown hook ran');
-                    {hook_wait}
-                }});
-                k.log('info', 'shutdown hook registered');
-                await new Promise(() => {{}});
+                import {{ log }} from '@kotoconn/bindings';
+                export default async function (daemon) {{
+                    await using _ = {{
+                        async [Symbol.asyncDispose]() {{
+                            log('info', 'cleanup ran');
+                            {cleanup_wait}
+                        }},
+                    }};
+                    log('info', 'cleanup registered');
+                    await daemon.stopped;
+                }}
                 "#
             ),
         )
@@ -45,7 +49,7 @@ async fn signals_run_shutdown_hooks_before_daemon_ready() {
             let mut events = Vec::new();
             while let Some(line) = logs.next_line().await.unwrap() {
                 let event: Value = serde_json::from_str(&line).unwrap();
-                if event["fields"]["message"] == "shutdown hook registered" {
+                if event["fields"]["message"] == "cleanup registered" {
                     let pid = Pid::from_raw(child.id().unwrap().try_into().unwrap()).unwrap();
                     kill_process(pid, signal).unwrap();
                 }
@@ -59,7 +63,7 @@ async fn signals_run_shutdown_hooks_before_daemon_ready() {
         assert!(
             events
                 .iter()
-                .any(|event| event["fields"]["message"] == "shutdown hook ran"),
+                .any(|event| event["fields"]["message"] == "cleanup ran"),
             "{signal:?}: {events:?}"
         );
         assert!(

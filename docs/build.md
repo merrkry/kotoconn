@@ -15,9 +15,12 @@ Use `mise exec -- moon tasks` to find tasks. Pass runner arguments after
 `mise exec -- uv run --locked python tools/rust.py <command>` to get the
 workspace's target and native dependencies.
 
-Linux builds fetch a prebuilt Cronet library for NaiveProxy. Install
-`libcronet.so` on the runtime's library search path when distributing the
-CLI. See [the supported targets](../tools/cronet.py).
+Linux builds fetch a prebuilt Cronet library for NaiveProxy, and the
+Node.js shared library with its embedding shim for the policy runtime.
+Install `libcronet.so`, `libnode.so.*` and `libkotoconn_node.so` on the
+runtime's library search path when distributing the CLI. See the supported
+targets in [Cronet](../tools/cronet.py) and [libnode](../tools/libnode.py),
+which also explains how to rebuild libnode.
 
 See [end-to-end tests](../e2e/README.md) for isolated network tests and
 [benchmarks](../benchmarks/README.md) for performance measurements.

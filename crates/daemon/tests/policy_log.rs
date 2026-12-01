@@ -1,33 +1,44 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use kotoconn_daemon::{Daemon, Shutdown};
 use std::{
-    collections::HashMap,
     fmt::Write,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tracing::{Level, Subscriber, field::Field};
-use tracing_subscriber::{Layer, layer::Context, prelude::*};
+use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::LookupSpan};
 
 const TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Level and formatted fields of each `policy` event.
-#[derive(Clone, Default)]
-struct Events(Arc<Mutex<Vec<(Level, String)>>>);
+/// Level, active span name, and formatted fields of one `policy` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Event {
+    level: Level,
+    span: Option<&'static str>,
+    fields: String,
+}
 
-impl<S: Subscriber> Layer<S> for Events {
-    fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+#[derive(Clone, Default)]
+struct Events(Arc<Mutex<Vec<Event>>>);
+
+impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for Events {
+    fn on_event(&self, event: &tracing::Event<'_>, ctx: Context<'_, S>) {
         if event.metadata().target() != "policy" {
             return;
         }
 
+        let span = ctx.event_span(event).map(|span| span.name());
         let mut fields = String::new();
         event.record(&mut |field: &Field, value: &dyn std::fmt::Debug| {
             let _ = write!(fields, "{}={value:?} ", field.name());
         });
-        self.0
-            .lock()
-            .unwrap()
-            .push((*event.metadata().level(), fields));
+        self.0.lock().unwrap().push(Event {
+            level: *event.metadata().level(),
+            span,
+            fields,
+        });
     }
 }
 
@@ -39,26 +50,21 @@ async fn policy_logs_and_reports_rejections_left_unhandled_after_queued_jobs() {
 
     let daemon = tokio::time::timeout(
         TIMEOUT,
-        Daemon::start_with_sources(
-            "main.ts".into(),
-            HashMap::from([(
-                "main.ts".into(),
-                r#"
-                import { kotoconn as k } from '@kotoconn/bindings';
-                await k.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: async () => {
-                    k.log('info', 'resolving');
-                    Promise.reject(Error('lost'));
-                    // A handler attached by a later job still observes the rejection.
-                    const late = Promise.reject(Error('late'));
-                    await null;
-                    late.catch(() => {});
-                    return [];
-                }});
-            "#
-                .into(),
-            )]),
-            TIMEOUT,
-        ),
+        Daemon::start(policy::entry(r#"
+                import * as k from '@kotoconn/bindings';
+                export default async function (daemon) {
+                    await daemon.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: async () => {
+                        k.log('info', 'resolving');
+                        Promise.reject(Error('lost'));
+                        // A handler attached by a later job still observes the rejection.
+                        const late = Promise.reject(Error('late'));
+                        await null;
+                        late.catch(() => {});
+                        return [];
+                    }});
+                    await daemon.serve();
+                }
+            "#), TIMEOUT),
     )
     .await
     .unwrap()
@@ -75,64 +81,83 @@ async fn policy_logs_and_reports_rejections_left_unhandled_after_queued_jobs() {
 
     let events = events.0.lock().unwrap().clone();
     assert_eq!(events.len(), 2, "{events:?}");
-    assert_eq!(events[0], (Level::INFO, "message=resolving ".into()));
-    assert_eq!(events[1].0, Level::WARN);
+    assert_eq!(
+        events[0],
+        Event {
+            level: Level::INFO,
+            span: Some("resolve"),
+            fields: "message=resolving ".into(),
+        }
+    );
+    assert_eq!(events[1].level, Level::WARN);
     assert!(
-        events[1].1.contains("unhandled promise rejection"),
+        events[1].fields.contains("unhandled promise rejection"),
         "{events:?}"
     );
-    assert!(events[1].1.contains("lost"), "{events:?}");
+    assert!(events[1].fields.contains("lost"), "{events:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn describing_a_reason_can_reject_or_handle_promises() {
+async fn shutdown_ignores_signal_aborts_and_logs_disposal_errors() {
     let events = Events::default();
     let _subscriber =
         tracing::subscriber::set_default(tracing_subscriber::registry().with(events.clone()));
-    let daemon = Daemon::start_with_sources(
-        "main.ts".into(),
-        HashMap::from([(
-            "main.ts".into(),
-            r#"
-            import { kotoconn as k } from '@kotoconn/bindings';
-            await k.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: () => {
-                Promise.reject({
-                    toString() {
-                        Promise.reject('nested rejection');
-                        return 'outer rejection';
-                    },
-                });
 
-                let reject;
-                const handled = new Promise((_, fail) => reject = fail);
-                reject({
-                    toString() {
-                        handled.catch(() => {});
-                        return 'handled rejection';
-                    },
-                });
-                return [];
-            }});
-            "#
-            .into(),
-        )]),
+    // Clean shutdown of signal-aware Node APIs (AbortError with cause === shutdownReason) logs nothing.
+    let daemon = Daemon::start(
+        policy::entry(
+            r#"
+            import { setInterval } from 'node:timers/promises';
+            export default async function (daemon) {
+                daemon.ready();
+                for await (const _ of setInterval(3_600_000, undefined, { signal: daemon.signal })) {}
+            }
+            "#,
+        ),
         TIMEOUT,
     )
     .await
     .unwrap();
-    let id = resolve_server(&daemon);
-    daemon
-        .policy()
-        .resolve(&id, "example".into())
-        .await
-        .unwrap();
-    daemon.shutdown().await.unwrap();
+    assert_eq!(daemon.shutdown().await.unwrap(), Shutdown::Drained);
+    assert!(
+        events.0.lock().unwrap().is_empty(),
+        "{:?}",
+        events.0.lock().unwrap()
+    );
 
-    let events = events.0.lock().unwrap();
-    let reported = |reason| events.iter().any(|(_, fields)| fields.contains(reason));
-    assert!(reported("nested rejection"), "{events:?}");
-    assert!(reported("outer rejection"), "{events:?}");
-    assert!(!reported("handled rejection"), "{events:?}");
+    // When unwinding throws alongside a shutdown abort (SuppressedError), only the real error is logged.
+    let daemon = Daemon::start(
+        policy::entry(
+            r#"
+            export default async function (daemon) {
+                await using _r = {
+                    async [Symbol.asyncDispose]() {
+                        throw new Error('dispose failed');
+                    },
+                };
+                daemon.ready();
+                await daemon.stopped;
+                daemon.signal.throwIfAborted();
+            }
+            "#,
+        ),
+        TIMEOUT,
+    )
+    .await
+    .unwrap();
+    assert_eq!(daemon.shutdown().await.unwrap(), Shutdown::Drained);
+
+    let recorded = events.0.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "{recorded:?}");
+    assert_eq!(recorded[0].level, Level::ERROR);
+    assert!(
+        recorded[0].fields.contains("dispose failed"),
+        "{recorded:?}"
+    );
+    assert!(
+        !recorded[0].fields.contains("policy is shutting down"),
+        "{recorded:?}"
+    );
 }
 
 fn resolve_server(daemon: &Daemon) -> kotoconn_config::ResolvePolicy {
@@ -140,7 +165,7 @@ fn resolve_server(daemon: &Daemon) -> kotoconn_config::ResolvePolicy {
         .resources()
         .into_iter()
         .find_map(|(_, config)| match config {
-            kotoconn_config::ResourceConfig::Outbound(outbound) => Some(outbound.resolve_server),
+            kotoconn_config::ResourceConfig::Outbound(outbound) => outbound.resolve_server,
             _ => None,
         })
         .unwrap()

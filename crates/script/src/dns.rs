@@ -1,13 +1,19 @@
 //! DNS messages exchanged with policy: request construction and read-only message views.
 
-use crate::native::{Bytes, Inbound, IpAddr, TypeCode, invalid};
+use crate::convert::{FromJs, IntoJs, Result, invalid};
+use crate::native::{Bytes, Inbound, IpAddr, TypeCode, js_class};
 use hickory_proto::{
     op::{Message, Query},
     rr::{self, Name, RData, rdata},
     serialize::binary::{BinEncodable, BinEncoder, NameEncoding},
 };
 use kotoconn_config as config;
-use rquickjs::{Ctx, FromJs, IntoJs, Object, Result, Value};
+use napi::{
+    Env, JsValue, ValueType,
+    bindgen_prelude::{JsObjectValue, Object, ToNapiValue, Unknown},
+    sys,
+};
+use napi_derive::napi;
 use ts_rs::TS;
 
 /// Record types whose data is a normalized domain name.
@@ -98,13 +104,13 @@ declared!(RecordType, _cfg => RecordType::names()
     .collect::<Vec<_>>()
     .join(" | "));
 
-impl<'js> FromJs<'js> for RecordType {
-    fn from_js(ctx: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        if !value.is_string() {
-            return Ok(Self(TypeCode::from_js(ctx, value)?.0.into()));
+impl FromJs for RecordType {
+    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        if value.get_type()? != ValueType::String {
+            return Ok(Self(TypeCode::from_js(env, value)?.0.into()));
         }
 
-        let name = String::from_js(ctx, value)?;
+        let name = String::from_js(env, value)?;
         name.parse::<rr::RecordType>()
             .ok()
             .map(Self)
@@ -113,11 +119,11 @@ impl<'js> FromJs<'js> for RecordType {
     }
 }
 
-impl<'js> IntoJs<'js> for RecordType {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+impl IntoJs for RecordType {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
         match self.known_name() {
-            Some(name) => name.into_js(ctx),
-            None => u16::from(self.0).into_js(ctx),
+            Some(name) => name.into_js(env),
+            None => u16::from(self.0).into_js(env),
         }
     }
 }
@@ -132,12 +138,12 @@ declared!(ResponseCode, _cfg => RESPONSE_CODE_NAMES
     .collect::<Vec<_>>()
     .join(" | "));
 
-impl<'js> IntoJs<'js> for ResponseCode {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
+impl IntoJs for ResponseCode {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
         let code = u16::from(self.0);
         match RESPONSE_CODE_NAMES.get(usize::from(code)) {
-            Some(name) => name.into_js(ctx),
-            None => code.into_js(ctx),
+            Some(name) => (*name).into_js(env),
+            None => code.into_js(env),
         }
     }
 }
@@ -177,7 +183,7 @@ declared!(DnsRecord, cfg => {
 });
 
 impl TryFrom<&rr::Record> for DnsRecord {
-    type Error = rquickjs::Error;
+    type Error = napi::Error;
 
     fn try_from(record: &rr::Record) -> Result<Self> {
         let record_type = record.record_type();
@@ -221,33 +227,37 @@ impl TryFrom<&rr::Record> for DnsRecord {
     }
 }
 
-impl<'js> IntoJs<'js> for DnsRecord {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        let view = Object::new(ctx.clone())?;
-        view.prop("name", self.name)?;
-        view.prop("type", self.record_type)?;
-        view.prop("class", self.class)?;
-        view.prop("ttl", self.ttl)?;
-
-        match self.data {
-            RecordData::Address(address) => view.prop("data", address)?,
-            RecordData::Name(name) => view.prop("data", name)?,
-            RecordData::Bytes(bytes) => view.prop("data", bytes)?,
+impl IntoJs for DnsRecord {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        let mut view = Object::new(env)?;
+        view.set_named_property("name", self.name.into_js(env)?)?;
+        view.set_named_property("type", self.record_type.into_js(env)?)?;
+        view.set_named_property("class", self.class.into_js(env)?)?;
+        view.set_named_property("ttl", self.ttl.into_js(env)?)?;
+        let data = match self.data {
+            RecordData::Address(address) => address.into_js(env)?,
+            RecordData::Name(name) => name.into_js(env)?,
+            RecordData::Bytes(bytes) => bytes.into_js(env)?,
         };
-        Ok(view.into_value())
+        view.set_named_property("data", data)?;
+        frozen(env, view)
     }
 }
 
-#[derive(Clone, rquickjs::class::Trace, rquickjs::JsLifetime, TS)]
-#[rquickjs::class]
+/// Views are read-only, like the native values they describe.
+fn frozen<'env>(env: &'env Env, mut view: Object<'_>) -> Result<Unknown<'env>> {
+    view.freeze()?;
+    view.into_unknown(env)
+}
+
+#[napi]
+#[derive(Clone, TS)]
 #[ts(
     type = "{ readonly query: { readonly name: string; readonly type: RecordType; readonly class: number }; readonly inbound: Inbound | undefined; readonly source: SocketAddr | undefined; readonly protocol: TransportProtocol | undefined; readonly __brand: unique symbol }"
 )]
-pub(crate) struct Request {
-    #[qjs(skip_trace)]
-    pub value: config::DnsRequest,
-    #[qjs(skip_trace)]
-    pub info: Option<config::DnsRequestInfo>,
+pub struct Request {
+    pub(crate) value: config::DnsRequest,
+    pub(crate) info: Option<config::DnsRequestInfo>,
 }
 
 impl From<config::DnsRequest> for Request {
@@ -256,190 +266,77 @@ impl From<config::DnsRequest> for Request {
     }
 }
 
-#[rquickjs::methods]
+#[napi]
 impl Request {
-    #[qjs(get)]
-    pub fn query<'js>(&self, ctx: Ctx<'js>) -> Result<Object<'js>> {
+    #[napi(getter)]
+    pub fn query(&self, env: Env) -> Result<sys::napi_value> {
         let [query] = self.value.queries.as_slice() else {
             return Err(invalid("expected exactly one DNS question"));
         };
 
-        let view = Object::new(ctx.clone())?;
-        view.prop("name", view_name(&query.name))?;
-        view.prop("type", RecordType(query.query_type))?;
-        view.prop("class", u16::from(query.query_class))?;
-        Ok(view)
+        let mut view = Object::new(&env)?;
+        view.set_named_property("name", view_name(&query.name).into_js(&env)?)?;
+        view.set_named_property("type", RecordType(query.query_type).into_js(&env)?)?;
+        view.set_named_property("class", u16::from(query.query_class).into_js(&env)?)?;
+        Ok(frozen(&env, view)?.raw())
     }
 
-    #[qjs(get)]
-    pub fn inbound(&self) -> Option<Inbound> {
-        self.info.map(|info| info.inbound.into())
+    #[napi(getter)]
+    pub fn inbound(&self, env: Env) -> Result<sys::napi_value> {
+        let inbound: Option<Inbound> = match self.info {
+            Some(info) => {
+                let label = crate::host::Host::get(&env)?
+                    .resources
+                    .label(info.inbound.into());
+                Some(Inbound::new(info.inbound, label))
+            }
+            None => None,
+        };
+        Ok(inbound.into_js(&env)?.raw())
     }
 
-    #[qjs(get)]
-    pub fn source(&self) -> Option<crate::data::SocketAddr> {
-        self.info.map(|info| info.source.into())
+    #[napi(getter)]
+    pub fn source(&self, env: Env) -> Result<sys::napi_value> {
+        let source: Option<crate::data::SocketAddr> = self.info.map(|info| info.source.into());
+        Ok(source.into_js(&env)?.raw())
     }
 
-    #[qjs(get)]
-    pub fn protocol(&self) -> Option<crate::data::TransportProtocol> {
-        self.info.map(|info| info.protocol.into())
+    #[napi(getter)]
+    pub fn protocol(&self, env: Env) -> Result<sys::napi_value> {
+        let protocol: Option<crate::data::TransportProtocol> =
+            self.info.map(|info| info.protocol.into());
+        Ok(protocol.into_js(&env)?.raw())
     }
 }
 
-#[derive(
-    Clone, rquickjs::class::Trace, rquickjs::JsLifetime, derive_more::From, derive_more::Into, TS,
-)]
-#[rquickjs::class]
+#[napi]
+#[derive(Clone, derive_more::From, derive_more::Into, TS)]
 #[ts(
     type = "{ readonly code: ResponseCode; readonly answers: readonly DnsRecord[]; readonly __brand: unique symbol }"
 )]
-pub(crate) struct Response {
-    #[qjs(skip_trace)]
-    pub value: config::DnsResponse,
+pub struct Response {
+    pub(crate) value: config::DnsResponse,
 }
 
-#[rquickjs::methods]
+#[napi]
 impl Response {
-    #[qjs(get)]
-    pub fn code(&self) -> ResponseCode {
-        ResponseCode(self.value.metadata.response_code)
+    #[napi(getter)]
+    pub fn code(&self, env: Env) -> Result<sys::napi_value> {
+        Ok(ResponseCode(self.value.metadata.response_code)
+            .into_js(&env)?
+            .raw())
     }
 
-    #[qjs(get)]
-    pub fn answers(&self) -> Result<Vec<DnsRecord>> {
-        self.value.answers.iter().map(DnsRecord::try_from).collect()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use hickory_proto::{
-        op::{OpCode, ResponseCode},
-        rr::{
-            Record,
-            rdata::{MX, SOA},
-        },
-    };
-    use rquickjs::{Context, Runtime};
-
-    fn name(text: &str) -> Name {
-        Name::from_ascii(text).unwrap()
-    }
-
-    fn response(answers: Vec<Record>) -> Response {
-        let mut message = Message::response(7, OpCode::Query);
-        message.metadata.response_code = ResponseCode::NXDomain;
-        message.answers = answers;
-        config::DnsResponse::from_message(message).unwrap().into()
-    }
-
-    #[test]
-    fn policy_requests_are_recursive_internet_queries() {
-        let runtime = Runtime::new().unwrap();
-        let context = Context::full(&runtime).unwrap();
-        context.with(|ctx| {
-            let parsed = |source: &str| ctx.eval::<RecordType, _>(source).map(|t| t.0);
-            assert_eq!(parsed("'AAAA'").unwrap(), rr::RecordType::AAAA);
-            assert_eq!(parsed("28").unwrap(), rr::RecordType::AAAA);
-            assert_eq!(parsed("65280").unwrap(), rr::RecordType::Unknown(65280));
-            for source in ["'aaaa'", "'*'", "'IXFR'", "65536", "1.5"] {
-                assert!(parsed(source).is_err(), "{source}");
-            }
-
-            let wire = request("WWW.Example.com", RecordType(rr::RecordType::AAAA)).unwrap();
-            let [query] = wire.queries.as_slice() else {
-                panic!("one question")
-            };
-            assert!(wire.metadata.recursion_desired);
-            assert!(query.name.is_fqdn());
-            assert_eq!(query.query_class, rr::DNSClass::IN);
-            assert!(Message::from_vec(&wire.to_vec().unwrap()).is_ok());
-            assert!(request("", RecordType(rr::RecordType::A)).is_err());
-
-            let unknown = request(".", RecordType(rr::RecordType::Unknown(65280))).unwrap();
-            ctx.globals().set("named", Request::from(wire)).unwrap();
-            ctx.globals().set("unknown", Request::from(unknown)).unwrap();
-            ctx.eval::<(), _>(
-                r#"
-                'use strict';
-                const {query} = named;
-                if (query.name !== 'www.example.com' || query.type !== 'AAAA' || query.class !== 1) throw Error('named query');
-                if (named.inbound !== undefined || named.source !== undefined || named.protocol !== undefined) throw Error('listener context');
-                if (unknown.query.name !== '.' || unknown.query.type !== 65280) throw Error('unknown query');
-            "#,
-            )
-            .unwrap();
-        });
-    }
-
-    #[test]
-    fn answer_views_expose_addresses_names_and_uncompressed_data() {
-        let runtime = Runtime::new().unwrap();
-        let context = Context::full(&runtime).unwrap();
-        context.with(|ctx| {
-            let answers = vec![
-                Record::from_rdata(
-                    name("WWW.Example.com."),
-                    300,
-                    RData::CNAME(rdata::CNAME(name("Edge.Example.NET."))),
-                ),
-                Record::from_rdata(
-                    name("edge.example.net."),
-                    60,
-                    RData::A(rdata::A([192, 0, 2, 1].into())),
-                ),
-                Record::from_rdata(
-                    name("edge.example.net."),
-                    60,
-                    RData::AAAA(rdata::AAAA("2001:db8::1".parse().unwrap())),
-                ),
-                Record::from_rdata(
-                    name("example.com."),
-                    60,
-                    RData::MX(MX::new(10, name("mail.example.com."))),
-                ),
-                // A compressing encoder would replace the shared suffix with a pointer.
-                Record::from_rdata(
-                    name("example."),
-                    60,
-                    RData::SOA(SOA::new(name("ns.example."), name("h.example."), 1, 2, 3, 4, 5)),
-                ),
-            ];
-            ctx.globals().set("response", response(answers)).unwrap();
-            ctx.eval::<(), _>(
-                r#"
-                'use strict';
-                if (response.code !== 'NXDOMAIN') throw Error('code');
-                const [alias, v4, v6, mx, soa] = response.answers;
-                if (alias.name !== 'www.example.com' || alias.type !== 'CNAME' || alias.data !== 'edge.example.net') throw Error('cname');
-                if (alias.ttl !== 300 || alias.class !== 1) throw Error('cname metadata');
-                if (v4.type !== 'A' || v4.data.version !== 4 || v4.data.toString() !== '192.0.2.1') throw Error('a');
-                if (v6.type !== 'AAAA' || v6.data.version !== 6 || v6.data.toString() !== '2001:db8::1') throw Error('aaaa');
-                const bytes = (record) => record.data instanceof Uint8Array && JSON.stringify(Array.from(record.data));
-                const mail = [4, 109, 97, 105, 108, 7, 101, 120, 97, 109, 112, 108, 101, 3, 99, 111, 109, 0];
-                if (mx.type !== 'MX' || bytes(mx) !== JSON.stringify([0, 10, ...mail])) throw Error('mx');
-                const names = [2, 110, 115, 7, 101, 120, 97, 109, 112, 108, 101, 0, 1, 104, 7, 101, 120, 97, 109, 112, 108, 101, 0];
-                const counters = [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5];
-                if (bytes(soa) !== JSON.stringify([...names, ...counters])) throw Error('soa');
-            "#,
-            )
-            .unwrap();
-        });
-    }
-
-    #[test]
-    fn empty_address_data_is_rejected_instead_of_mistyped() {
-        let runtime = Runtime::new().unwrap();
-        let context = Context::full(&runtime).unwrap();
-        context.with(|ctx| {
-            // hickory decodes a zero-length RDATA of any type into this variant.
-            let empty = Record::from_rdata(name("example."), 60, RData::Update0(rr::RecordType::A));
-            ctx.globals()
-                .set("response", response(vec![empty]))
-                .unwrap();
-            assert!(ctx.eval::<(), _>("response.answers").is_err());
-        });
+    #[napi(getter)]
+    pub fn answers(&self, env: Env) -> Result<sys::napi_value> {
+        let answers = self
+            .value
+            .answers
+            .iter()
+            .map(DnsRecord::try_from)
+            .collect::<Result<Vec<_>>>()?;
+        Ok(answers.into_js(&env)?.raw())
     }
 }
+
+js_class!(Request, Response);

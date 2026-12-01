@@ -1,3 +1,6 @@
+#[path = "support/policy.rs"]
+mod policy;
+
 use anyhow::Result;
 use kotoconn_config::{
     InboundId, InboundImpl, OutboundProtocol, ResourceConfig, Socks5OutboundConfig,
@@ -5,19 +8,14 @@ use kotoconn_config::{
 use kotoconn_daemon::Daemon;
 use kotoconn_outbounds::{Outbound, System, SystemResolver};
 use kotoconn_protocol::*;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
 };
 
 async fn start(source: String) -> Result<Daemon> {
-    Ok(Daemon::start_with_sources(
-        "main.ts".into(),
-        HashMap::from([("main.ts".into(), source)]),
-        Duration::from_secs(1),
-    )
-    .await?)
+    Ok(Daemon::start(policy::entry(source), Duration::from_secs(1)).await?)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -27,15 +25,17 @@ async fn typescript_anytls_routes_tcp_and_udp_over_an_http_carrier() -> Result<(
         let pem = certificate.cert.pem();
         let key = certificate.signing_key.serialize_pem();
         let server = start(format!(r#"
-            import {{ kotoconn as k }} from '@kotoconn/bindings';
-            const resolver = name => k.lookup(name);
-            const direct = await k.outbound({{ via: k.host_network({{}}), resolve_server: resolver, protocol: k.direct_outbound({{}}) }});
-            const routing = flow => flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, flow.destination);
-            const listen = {{address: k.ip('127.0.0.1'), port: 0}};
-            for (const implementation of [
-                k.http_inbound({{listen}}),
-                k.anytls_inbound({{listen, password: 'secret', tls: {{certificate: {pem:?}, private_key: {key:?}}}, padding_scheme: 'stop=2\n0=32-32\n1=256-256'}}),
-            ]) await k.inbound({{implementation, route: routing, udp_idle_timeout: k.timeout(30000)}});
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {{
+                const direct = await daemon.outbound({{ via: k.host_network({{}}), protocol: k.direct_outbound({{}}) }});
+                const routing = flow => flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, flow.destination);
+                const listen = {{address: k.ip('127.0.0.1'), port: 0}};
+                for (const implementation of [
+                    k.http_inbound({{listen}}),
+                    k.anytls_inbound({{listen, password: 'secret', tls: {{certificate: {pem:?}, private_key: {key:?}}}, padding_scheme: 'stop=2\n0=32-32\n1=256-256'}}),
+                ]) await daemon.inbound({{implementation, route: routing, udp_idle_timeout: {{ seconds: 30 }}}});
+                await daemon.serve();
+            }}
         "#)).await?;
         let addresses = server.listen_addresses();
         let inbound = |anytls| {
@@ -46,15 +46,17 @@ async fn typescript_anytls_routes_tcp_and_udp_over_an_http_carrier() -> Result<(
             addresses[&id]
         };
         let client = start(format!(r#"
-            import {{ kotoconn as k }} from '@kotoconn/bindings';
-            const resolver = name => k.lookup(name);
-            const lower = await k.outbound({{via: k.host_network({{}}), resolve_server: resolver, protocol: k.http_outbound({{server: k.ip_endpoint(k.ip('127.0.0.1'), {})}})}});
-            const anytls = await k.outbound({{via: lower, resolve_server: resolver, protocol: k.anytls_outbound({{
-                server: k.ip_endpoint(k.ip('127.0.0.1'), {}), password: 'secret',
-                tls: {{server_name: 'localhost', certificate: {pem:?}}}, idle_session_timeout: k.timeout(60000),
-            }})}});
-            const routing = flow => flow.protocol === 'udp' ? k.route_udp(anytls) : k.route(anytls, flow.destination);
-            await k.inbound({{implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: 0}}}}), route: routing, udp_idle_timeout: k.timeout(30000)}});
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {{
+                const lower = await daemon.outbound({{via: k.host_network({{}}), protocol: k.http_outbound({{server: k.ip_endpoint(k.ip('127.0.0.1'), {})}})}});
+                const anytls = await daemon.outbound({{via: lower, protocol: k.anytls_outbound({{
+                    server: k.ip_endpoint(k.ip('127.0.0.1'), {}), password: 'secret',
+                    tls: {{server_name: 'localhost', certificate: {pem:?}}}, idle_session_timeout: {{ seconds: 60 }},
+                }})}});
+                const routing = flow => flow.protocol === 'udp' ? k.route_udp(anytls) : k.route(anytls, flow.destination);
+                await daemon.inbound({{implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: 0}}}}), route: routing, udp_idle_timeout: {{ seconds: 30 }}}});
+                await daemon.serve();
+            }}
         "#, inbound(false).port(), inbound(true).port())).await?;
 
         let scope = Scope::new();

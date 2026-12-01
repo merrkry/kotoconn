@@ -137,10 +137,16 @@ def lifecycle(args: argparse.Namespace):
     directory.mkdir()
     path = directory / "main.ts"
     policy(path, 1500)
-    path.write_text(
-        path.read_text() + "\nawait k.inbound({implementation: k.tun_inbound({"
+    duplicate = (
+        "await daemon.inbound({implementation: k.tun_inbound({"
         "name: 'ktest0', mtu: 1500, addresses: []}), "
-        "route: routing, udp_idle_timeout: k.timeout(30000)});\n"
+        "route: routing, udp_idle_timeout: { seconds: 30 }});\n"
+    )
+    path.write_text(
+        path.read_text().replace(
+            "await daemon.serve();\n",
+            duplicate + "await daemon.serve();\n",
+        )
     )
     result = subprocess.run(
         [str(args.binary), "run", "--config", str(path)],
@@ -185,7 +191,7 @@ def auto_route(args: argparse.Namespace):
         {family: [("default", NAME)] for family in ("-4", "-6")},
     )
 
-    # A killed daemon skips its shutdown hooks and leaves the rules behind.
+    # A killed daemon skips policy unwinding and leaves the rules behind.
     daemon = Daemon(
         args.binary, args.output / "auto-route-killed", 1500, auto_route=True
     )

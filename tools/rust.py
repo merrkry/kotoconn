@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 
 import cronet
+import libnode
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -23,6 +24,20 @@ def host_target():
 def zig_target(target: str):
     # Pin the Linux glibc baseline for both C dependencies and the final linker.
     return target + ".2.28" if target.endswith("-linux-gnu") else target
+
+
+def environment(target: str) -> dict[str, str]:
+    return libnode.environment(target, cronet.environment(target))
+
+
+def native_libraries(target: str) -> list[Path]:
+    """Shared libraries that the binaries load at run time."""
+    directory = Path(environment(target)["KOTOCONN_LIBNODE_DIR"])
+    libraries = [directory / libnode.SONAME, directory / libnode.SHIM]
+    cronet_library = cronet.library(target)
+    if cronet_library is not None:
+        libraries.append(cronet_library)
+    return libraries
 
 
 def run(args: list[str], env: dict[str, str] | None = None):
@@ -57,7 +72,7 @@ def stage_anytls_interop(target: str):
             "--message-format=json-render-diagnostics",
         ],
         cwd=ROOT,
-        env=cronet.environment(target),
+        env=environment(target),
         check=True,
         text=True,
         stdout=subprocess.PIPE,
@@ -105,7 +120,7 @@ def main():
         ]
         if options.profile == "release":
             command.append("--release")
-        run(command, env=cronet.environment(target))
+        run(command, env=environment(target))
 
         destination = ROOT / "target/tun" / options.profile
         destination.mkdir(parents=True, exist_ok=True)
@@ -114,8 +129,7 @@ def main():
                 ROOT / "target" / target / options.profile / binary,
                 destination / binary,
             )
-        native = cronet.library(target)
-        if native is not None:
+        for native in native_libraries(target):
             shutil.copy2(native, destination / native.name)
     elif args.command == "stage-anytls-interop":
         if extra:
@@ -124,7 +138,7 @@ def main():
     else:
         run(
             ["cargo-zigbuild", args.command, "--target", zig_target(target), *extra],
-            env=cronet.environment(target),
+            env=environment(target),
         )
 
 

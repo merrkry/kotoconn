@@ -1,35 +1,160 @@
 //! Native values remain native; TypeScript cannot manufacture resource references.
 
+use crate::convert::{FromJs, IntoJs, Result, invalid, js_object};
+use crate::host::Host;
 use kotoconn_config as config;
-use rquickjs::{Ctx, FromJs, IntoJs, Result, Value};
+use napi::{
+    Either, Env, JsValue,
+    bindgen_prelude::{FromNapiValue, ToNapiValue, Uint8Array, Unknown},
+    sys,
+};
+use napi_derive::napi;
 use ts_rs::TS;
+
+/// Converts a class instance by cloning its native value; other values are rejected.
+macro_rules! js_class {
+    ($($class:ident),* $(,)?) => {
+        $(
+            impl FromJs for $class {
+                fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+                    let expected = || invalid(concat!("expected ", stringify!($class)));
+                    let tag = <$class as napi::bindgen_prelude::TypeTag>::type_tag();
+                    // SAFETY: `value` belongs to `env` and lives for this call.
+                    unsafe {
+                        napi::bindgen_prelude::validate_type_tag(
+                            env.raw(),
+                            value.raw(),
+                            &tag,
+                            stringify!($class),
+                        )
+                    }
+                    .map_err(|_| expected())?;
+
+                    let mut wrapped = std::ptr::null_mut();
+                    // SAFETY: as above; `wrapped` is a valid output location.
+                    let status = unsafe { sys::napi_unwrap(env.raw(), value.raw(), &mut wrapped) };
+                    if status != sys::Status::napi_ok || wrapped.is_null() {
+                        return Err(expected());
+                    }
+                    // SAFETY: only instances of this class carry its type tag, and their
+                    // wrapped pointer is the instance's native value, which lives as long
+                    // as the object. It is cloned before any JavaScript can run.
+                    Ok(unsafe { &*wrapped.cast::<$class>() }.clone())
+                }
+            }
+
+            impl IntoJs for $class {
+                fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+                    ToNapiValue::into_unknown(self, env)
+                }
+            }
+        )*
+    };
+}
+
+pub(crate) use js_class;
 
 #[duplicate::duplicate_item(
     Wrapper Native TypeScript;
     [Outbound] [config::OutboundId] [ts(as = "config::OutboundId")];
     [Inbound] [config::InboundId] [ts(as = "config::InboundId")];
     [DnsServiceRef] [config::DnsServiceId] [ts(as = "config::DnsServiceId")];
-    [Timeout] [std::time::Duration] [ts(type = "{ readonly __brand: unique symbol }")];
+)]
+#[napi]
+#[derive(Clone, TS)]
+#[TypeScript]
+pub struct Wrapper {
+    pub(crate) value: Native,
+    pub(crate) label: Option<String>,
+}
+
+#[duplicate::duplicate_item(
+    Wrapper Native;
+    [Outbound] [config::OutboundId];
+    [Inbound] [config::InboundId];
+    [DnsServiceRef] [config::DnsServiceId];
+)]
+impl Wrapper {
+    pub(crate) fn new(value: Native, label: Option<String>) -> Self {
+        Self { value, label }
+    }
+}
+
+#[duplicate::duplicate_item(
+    Wrapper Native;
+    [Outbound] [config::OutboundId];
+    [Inbound] [config::InboundId];
+    [DnsServiceRef] [config::DnsServiceId];
+)]
+impl From<Native> for Wrapper {
+    fn from(value: Native) -> Self {
+        Self { value, label: None }
+    }
+}
+
+#[duplicate::duplicate_item(
+    Wrapper Native;
+    [Outbound] [config::OutboundId];
+    [Inbound] [config::InboundId];
+    [DnsServiceRef] [config::DnsServiceId];
+)]
+impl From<Wrapper> for Native {
+    fn from(wrapper: Wrapper) -> Self {
+        wrapper.value
+    }
+}
+
+#[duplicate::duplicate_item(
+    Wrapper Native TypeScript;
     [InboundImpl] [config::InboundImpl] [ts(as = "config::InboundImpl")];
     [OutboundProtocol] [config::OutboundProtocol] [ts(as = "config::OutboundProtocol")];
     [HostNetwork] [config::HostNetworkConfig] [ts(type = "{ readonly __brand: unique symbol }")];
     [Decision] [config::RouteDecision] [ts(as = "config::RouteDecision")];
     [DnsResult] [config::DnsHandlerResult] [ts(as = "config::DnsHandlerResult")];
 )]
-#[derive(
-    Clone, rquickjs::class::Trace, rquickjs::JsLifetime, derive_more::From, derive_more::Into, TS,
-)]
-#[rquickjs::class]
+#[napi]
+#[derive(Clone, derive_more::From, derive_more::Into, TS)]
 #[TypeScript]
-pub(crate) struct Wrapper {
-    #[qjs(skip_trace)]
-    pub value: Native,
+pub struct Wrapper {
+    pub(crate) value: Native,
 }
 
-#[derive(
-    Clone, rquickjs::class::Trace, rquickjs::JsLifetime, derive_more::From, derive_more::Into, TS,
-)]
-#[rquickjs::class]
+js_class!(
+    Outbound,
+    Inbound,
+    DnsServiceRef,
+    InboundImpl,
+    OutboundProtocol,
+    HostNetwork,
+    Decision,
+    DnsResult,
+    IpAddr,
+    Cidr,
+    Endpoint,
+);
+
+/// Accepts any `Temporal.DurationLike` (a `Temporal.Duration`, duration object, or ISO 8601 string).
+#[derive(Clone, Copy, derive_more::From, derive_more::Into)]
+pub(crate) struct DurationLike(pub std::time::Duration);
+
+impl FromJs for DurationLike {
+    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        Host::get(env)?.parse_duration(env, value).map(Self)
+    }
+}
+
+/// Returned to JavaScript as a `Temporal.Duration`.
+#[derive(Clone, Copy, derive_more::From, derive_more::Into)]
+pub(crate) struct Duration(pub std::time::Duration);
+
+impl IntoJs for Duration {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        Host::get(env)?.make_duration(env, self.0)
+    }
+}
+
+#[napi]
+#[derive(Clone, derive_more::From, derive_more::Into, TS)]
 #[ts(type = "({ readonly version: 4 } | { readonly version: 6 }) & {
         equals(other: IpAddr): boolean;
         is_private(): boolean;
@@ -40,22 +165,23 @@ pub(crate) struct Wrapper {
         toString(): string;
         readonly __brand: unique symbol;
     }")]
-pub(crate) struct IpAddr {
-    #[qjs(skip_trace)]
-    pub value: config::IpAddr,
+pub struct IpAddr {
+    pub(crate) value: config::IpAddr,
 }
 
-#[rquickjs::methods]
+#[napi]
 impl IpAddr {
-    #[qjs(get)]
+    #[napi(getter)]
     pub fn version(&self) -> u8 {
         if self.value.is_ipv4() { 4 } else { 6 }
     }
 
-    pub fn equals(&self, other: Self) -> bool {
+    #[napi]
+    pub fn equals(&self, other: &IpAddr) -> bool {
         self.value == other.value
     }
 
+    #[napi(js_name = "is_private")]
     pub fn is_private(&self) -> bool {
         match self.value {
             config::IpAddr::V4(address) => address.is_private(),
@@ -63,10 +189,12 @@ impl IpAddr {
         }
     }
 
+    #[napi(js_name = "is_loopback")]
     pub fn is_loopback(&self) -> bool {
         self.value.is_loopback()
     }
 
+    #[napi(js_name = "is_link_local")]
     pub fn is_link_local(&self) -> bool {
         match self.value {
             config::IpAddr::V4(address) => address.is_link_local(),
@@ -74,80 +202,77 @@ impl IpAddr {
         }
     }
 
+    #[napi(js_name = "is_multicast")]
     pub fn is_multicast(&self) -> bool {
         self.value.is_multicast()
     }
 
+    #[napi(js_name = "is_unspecified")]
     pub fn is_unspecified(&self) -> bool {
         self.value.is_unspecified()
     }
 
-    #[qjs(rename = "toString")]
+    #[napi(js_name = "toString")]
     pub fn display(&self) -> String {
         self.value.to_string()
     }
 }
 
-#[derive(
-    Clone, rquickjs::class::Trace, rquickjs::JsLifetime, derive_more::From, derive_more::Into, TS,
-)]
-#[rquickjs::class]
+#[napi]
+#[derive(Clone, derive_more::From, derive_more::Into, TS)]
 #[ts(
     type = "{ contains(address: IpAddr): boolean; toString(): string; readonly __brand: unique symbol }"
 )]
-pub(crate) struct Cidr {
-    #[qjs(skip_trace)]
-    pub value: ipnet::IpNet,
+pub struct Cidr {
+    pub(crate) value: ipnet::IpNet,
 }
 
-#[rquickjs::methods]
+#[napi]
 impl Cidr {
-    pub fn contains(&self, address: IpAddr) -> bool {
+    #[napi]
+    pub fn contains(&self, address: &IpAddr) -> bool {
         self.value.contains(&address.value)
     }
 
-    #[qjs(rename = "toString")]
+    #[napi(js_name = "toString")]
     pub fn display(&self) -> String {
         self.value.to_string()
     }
 }
 
-#[derive(
-    Clone, rquickjs::class::Trace, rquickjs::JsLifetime, derive_more::From, derive_more::Into, TS,
-)]
-#[rquickjs::class]
+#[napi]
+#[derive(Clone, derive_more::From, derive_more::Into, TS)]
 #[ts(as = "config::Endpoint")]
-pub(crate) struct Endpoint {
-    #[qjs(skip_trace)]
-    pub value: config::Endpoint,
+pub struct Endpoint {
+    pub(crate) value: config::Endpoint,
 }
 
-#[rquickjs::methods]
+#[napi]
 impl Endpoint {
-    #[qjs(get)]
+    #[napi(getter)]
     pub fn port(&self) -> u16 {
         self.value.port()
     }
 
-    #[qjs(get)]
-    pub fn domain(&self) -> Option<String> {
+    #[napi(getter)]
+    pub fn domain(&self) -> Either<String, ()> {
         match &self.value {
-            config::Endpoint::Domain { name, .. } => Some(name.clone()),
-            config::Endpoint::Ip { .. } => None,
+            config::Endpoint::Domain { name, .. } => Either::A(name.clone()),
+            config::Endpoint::Ip { .. } => Either::B(()),
         }
     }
 
-    #[qjs(get)]
-    pub fn ip(&self) -> Option<IpAddr> {
+    #[napi(getter)]
+    pub fn ip(&self) -> Either<IpAddr, ()> {
         match self.value {
-            config::Endpoint::Ip { address, .. } => Some(address.into()),
-            config::Endpoint::Domain { .. } => None,
+            config::Endpoint::Ip { address, .. } => Either::A(address.into()),
+            config::Endpoint::Domain { .. } => Either::B(()),
         }
     }
 }
 
-// QuickJS integer conversions truncate, so validate configuration numbers first.
-#[duplicate::duplicate_item(Wrapper Native; [Port] [u16]; [Milliseconds] [u32]; [Byte] [u8]; [Mtu] [u16]; [Length] [u16]; [Capacity] [u32]; [Mark] [u32]; [TypeCode] [u16];)]
+// JavaScript numbers are doubles, so validate configuration numbers before narrowing.
+#[duplicate::duplicate_item(Wrapper Native; [Port] [u16]; [Byte] [u8]; [Mtu] [u16]; [Length] [u16]; [Capacity] [u32]; [Mark] [u32]; [TypeCode] [u16];)]
 mod checked_number {
     use super::*;
 
@@ -155,11 +280,9 @@ mod checked_number {
     #[ts(type = "number")]
     pub(crate) struct Wrapper(pub Native);
 
-    impl<'js> FromJs<'js> for Wrapper {
-        fn from_js(_: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-            let number = value
-                .as_number()
-                .ok_or_else(|| invalid("expected a number"))?;
+    impl FromJs for Wrapper {
+        fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+            let number = f64::from_js(env, value).map_err(|_| invalid("expected a number"))?;
 
             if !number.is_finite()
                 || number.fract() != 0.0
@@ -171,13 +294,18 @@ mod checked_number {
             Ok(Self(number as Native))
         }
     }
+
+    impl IntoJs for Wrapper {
+        fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+            self.0.into_js(env)
+        }
+    }
 }
 
 pub(crate) use checked_number_byte::Byte;
 pub(crate) use checked_number_capacity::Capacity;
 pub(crate) use checked_number_length::Length;
 pub(crate) use checked_number_mark::Mark;
-pub(crate) use checked_number_milliseconds::Milliseconds;
 pub(crate) use checked_number_mtu::Mtu;
 pub(crate) use checked_number_port::Port;
 pub(crate) use checked_number_type_code::TypeCode;
@@ -187,142 +315,115 @@ pub(crate) use checked_number_type_code::TypeCode;
 #[ts(type = "Uint8Array")]
 pub(crate) struct Bytes(pub Vec<u8>);
 
-impl<'js> FromJs<'js> for Bytes {
-    fn from_js(_: &Ctx<'js>, value: Value<'js>) -> Result<Self> {
-        let array = rquickjs::TypedArray::<u8>::from_value(value)
-            .map_err(|_| invalid("expected a Uint8Array"))?;
-
-        // SAFETY: the slice is copied before any JS can run and change the buffer.
-        let bytes = unsafe { array.as_bytes() }
-            .ok_or_else(|| invalid("Uint8Array buffer is detached"))?
-            .to_vec();
-        Ok(Self(bytes))
+impl FromJs for Bytes {
+    fn from_js(_: &Env, value: Unknown<'_>) -> Result<Self> {
+        if !value.is_typedarray()? {
+            return Err(invalid("expected a Uint8Array"));
+        }
+        let array =
+            Uint8Array::from_unknown(value).map_err(|_| invalid("expected a Uint8Array"))?;
+        Ok(Self(array.to_vec()))
     }
 }
 
-impl<'js> IntoJs<'js> for Bytes {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        rquickjs::TypedArray::<u8>::new(ctx.clone(), self.0)?.into_js(ctx)
+impl IntoJs for Bytes {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        Uint8Array::new(self.0).into_unknown(env)
     }
 }
 
 /// Options for draining a resource.
-#[derive(rquickjs::FromJs, TS)]
+#[derive(TS)]
 pub(crate) struct DrainOptions {
     /// Accepted work that has not finished by then is aborted.
-    pub timeout: Timeout,
+    #[ts(optional, type = "Temporal.DurationLike")]
+    pub timeout: Option<DurationLike>,
 }
+
+js_object!(from; DrainOptions { timeout });
 
 /// A health check through an outbound: connect to `target`, send `request` and read
 /// `length` response bytes, 1 unless given. Latency is measured at the first byte.
-#[derive(rquickjs::FromJs, TS)]
+#[derive(TS)]
 pub(crate) struct ProbeOptions {
     pub target: Endpoint,
     #[ts(optional)]
     pub request: Option<Bytes>,
     #[ts(optional)]
     pub length: Option<Length>,
-    pub timeout: Timeout,
+    #[ts(type = "Temporal.DurationLike")]
+    pub timeout: DurationLike,
 }
 
-#[derive(rquickjs::IntoJs, TS)]
+js_object!(from; ProbeOptions { target, request, length, timeout });
+
+#[derive(TS)]
 pub(crate) struct ProbeResult {
-    /// Milliseconds from the start of the probe to the first response bytes.
-    pub latency: f64,
+    /// Elapsed time from the start of the probe to the first response bytes.
+    #[ts(type = "Temporal.Duration")]
+    pub latency: Duration,
     pub response: Bytes,
 }
 
+js_object!(into; ProbeResult { latency, response });
+
 #[duplicate::duplicate_item(Kind; [Outbound]; [Inbound]; [DnsServiceRef];)]
-#[rquickjs::methods]
+#[napi]
 impl Kind {
-    pub fn equals(&self, other: Self) -> bool {
+    #[napi(getter)]
+    pub fn id(&self) -> f64 {
+        self.value.0.get() as f64
+    }
+
+    #[napi(getter)]
+    pub fn label(&self) -> Either<String, ()> {
+        match &self.label {
+            Some(label) => Either::A(label.clone()),
+            None => Either::B(()),
+        }
+    }
+
+    #[napi]
+    pub fn equals(&self, other: &Kind) -> bool {
         self.value == other.value
     }
 
-    pub fn close<'js>(&self, ctx: Ctx<'js>) -> Result<()> {
-        let resources = crate::loader::host(&ctx)?.borrow().resources.clone();
-        resources.close(self.value.into()).map_err(invalid)
-    }
-
-    pub fn drain<'js>(&self, ctx: Ctx<'js>, options: DrainOptions) -> Result<()> {
-        let resources = crate::loader::host(&ctx)?.borrow().resources.clone();
-        resources
-            .drain(self.value.into(), options.timeout.value)
+    #[napi]
+    pub fn close(&self, env: Env) -> Result<()> {
+        Host::get(&env)?
+            .resources
+            .close(self.value.into())
             .map_err(invalid)
     }
 
-    pub fn wait<'js>(&self, ctx: Ctx<'js>) -> Result<rquickjs::Promise<'js>> {
-        let resources = crate::loader::host(&ctx)?.borrow().resources.clone();
-        let released = resources.released(self.value.into());
-        rquickjs::Promise::wrap_future(&ctx, crate::task::run(released))
-    }
-}
-
-impl<'js> IntoJs<'js> for Port {
-    fn into_js(self, ctx: &Ctx<'js>) -> Result<Value<'js>> {
-        self.0.into_js(ctx)
-    }
-}
-
-pub(crate) fn invalid(message: impl Into<String>) -> rquickjs::Error {
-    rquickjs::Error::new_from_js_message("value", "native value", message.into())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rquickjs::{Context, Runtime};
-
-    #[test]
-    fn unsigned_numbers_reject_coercion_truncation_and_overflow() {
-        let runtime = Runtime::new().unwrap();
-        let context = Context::full(&runtime).unwrap();
-        context.with(|ctx| {
-            assert_eq!(ctx.eval::<Port, _>("65535").unwrap().0, u16::MAX);
-            assert_eq!(ctx.eval::<Byte, _>("255").unwrap().0, u8::MAX);
-            assert_eq!(
-                ctx.eval::<Milliseconds, _>("4294967295").unwrap().0,
-                u32::MAX
-            );
-            assert!(ctx.eval::<Byte, _>("256").is_err());
-            assert!(ctx.eval::<Milliseconds, _>("4294967296").is_err());
-            for source in ["-1", "1.5", "65536", "NaN", "Infinity", "'80'", "null"] {
-                assert!(ctx.eval::<Port, _>(source).is_err(), "{source}");
+    #[napi]
+    pub fn drain(&self, env: Env, options: Option<Unknown<'_>>) -> Result<()> {
+        let timeout = match options {
+            Some(value) if value.get_type()? != napi::ValueType::Undefined => {
+                DrainOptions::from_js(&env, value)?
+                    .timeout
+                    .map(|timeout| timeout.0)
             }
-        });
+            _ => None,
+        };
+        Host::get(&env)?
+            .resources
+            .drain(self.value.into(), timeout)
+            .map_err(invalid)
     }
 
-    #[test]
-    fn native_ip_and_target_views_preserve_identity_and_readonly_properties() {
-        let runtime = Runtime::new().unwrap();
-        let context = Context::full(&runtime).unwrap();
-        context.with(|ctx| {
-            let ipv4: config::IpAddr = "127.0.0.1".parse().unwrap();
-            let ipv6: config::IpAddr = "::ffff:127.0.0.1".parse().unwrap();
-            ctx.globals().set("ipv4", IpAddr::from(ipv4)).unwrap();
-            ctx.globals().set("same", IpAddr::from(ipv4)).unwrap();
-            ctx.globals().set("ipv6", IpAddr::from(ipv6)).unwrap();
-
-            ctx.globals().set("domain", Endpoint::from(config::Endpoint::Domain {
-                name: "test.invalid".into(), port: 443,
-            })).unwrap();
-            ctx.globals().set("target", Endpoint::from(config::Endpoint::Ip {
-                address: ipv6, port: 53,
-            })).unwrap();
-
-            ctx.eval::<(), _>(r#"
-                'use strict';
-                if (ipv4.version !== 4 || ipv6.version !== 6) throw Error('family');
-                if (!ipv4.equals(same) || ipv4.equals(ipv6)) throw Error('identity');
-                if (ipv4.toString() !== '127.0.0.1') throw Error('display');
-                if (domain.domain !== 'test.invalid' || domain.ip !== undefined || domain.port !== 443) throw Error('domain');
-                if (target.domain !== undefined || !target.ip.equals(ipv6) || target.port !== 53) throw Error('target');
-                for (const [value, key] of [[ipv4, 'version'], [target, 'port']]) {
-                    let rejected = false;
-                    try { value[key] = 0; } catch { rejected = true; }
-                    if (!rejected) throw Error('writable native property');
-                }
-            "#).unwrap();
-        });
+    #[napi]
+    pub fn wait(&self, env: Env) -> Result<sys::napi_value> {
+        let host = Host::get(&env)?;
+        let released = host.resources.released(self.value.into());
+        let promise = host.spawn(
+            &env,
+            async move {
+                released.await;
+                Ok::<_, String>(())
+            },
+            |_, _| Ok(crate::convert::Undefined),
+        )?;
+        crate::api::returned(&env, promise)
     }
 }
