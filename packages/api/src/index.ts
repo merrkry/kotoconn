@@ -1,154 +1,51 @@
-import { kotoconn as k } from "@kotoconn/bindings";
-import { spawn } from "node:child_process";
-import { lookup as resolveHost } from "node:dns/promises";
+import {
+  direct_outbound,
+  dns_request,
+  host_network,
+  ip,
+  ip_endpoint,
+  log,
+  reject,
+  respond,
+  route,
+  route_udp,
+  timeout,
+} from "@kotoconn/bindings";
+import { execFile } from "node:child_process";
+import { lookup } from "node:dns/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
-  Outbound,
-  OutboundConfig,
+  Daemon,
   DnsPolicy,
   DnsUpstreamConfig,
+  DrainOptions,
+  Endpoint,
+  HostNetworkConfig,
   Inbound,
   IpAddr,
+  Outbound,
+  OutboundConfig,
   Request,
+  ResolvePolicy,
   Resource,
   Response,
-  Endpoint,
+  RoutePolicy,
   Timeout,
 } from "@kotoconn/bindings";
 
-/** Waits for `timeout`. Rejects once shutdown starts, including when it already has. */
-export function sleep(timeout: Timeout): Promise<void> {
-  return delay(timeout.milliseconds, undefined, { signal: k.shutdown_signal });
-}
+/** A function that answers one DNS request through Kotoconn's DNS pipeline. */
+export type DnsQuery = (request: Request) => Promise<Response>;
 
 /**
- * Addresses of a host name from the operating system's resolver, which also reads
- * `/etc/hosts`, without duplicates. Usable directly as a resolve handler.
+ * Builds a resolve handler that queries A and AAAA records through `query`,
+ * following CNAME chains and ignoring records for other owners. NXDOMAIN and
+ * NODATA give no addresses; other response codes and query errors fail that
+ * query. When one query fails and the other gives addresses, they are returned
+ * and the failure is logged as a warning; otherwise a failure rejects.
  */
-export async function lookup(name: string): Promise<IpAddr[]> {
-  const results = await resolveHost(name, { all: true });
-  const addresses = [...new Set(results.map((result) => result.address))];
-  return addresses.map((address) => k.ip(address));
-}
-
-export interface ExecOptions {
-  /** Kills the program and the processes it started once it runs this long. */
-  timeout?: Timeout;
-  /** Written to the program's standard input, which is empty otherwise. */
-  input?: string;
-}
-
-export interface ExecResult {
-  /** The exit status, unless a signal ended the program. */
-  status: number | undefined;
-  /** The name of the signal that ended the program, such as `SIGKILL`. */
-  signal: string | undefined;
-  stdout: string;
-  stderr: string;
-}
-
-/**
- * Runs a program without a shell until it exits and its output closes. The program
- * gets its own process group, so terminal signals for the daemon do not reach it.
- * A timeout, or the daemon stopping, before the program exits kills its group;
- * processes that a program leaves behind after it exits are its own business.
- */
-export function exec(argv: readonly string[], options: ExecOptions = {}): Promise<ExecResult> {
-  const [program, ...args] = argv;
-  if (program === undefined) return Promise.reject(new Error("exec needs a program"));
-
-  return new Promise((resolve, reject) => {
-    const child = spawn(program, args, { detached: true, stdio: "pipe" });
-    let exited = false;
-    const stdout: Buffer[] = [];
-    const stderr: Buffer[] = [];
-    child.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
-    // A program may exit without reading its input; its result still counts.
-    child.stdin.on("error", () => {});
-    child.stdin.end(options.input);
-
-    const timer =
-      options.timeout &&
-      setTimeout(() => {
-        if (!exited) processes.kill(child.pid);
-        reject(new Error(`${program} timed out after ${options.timeout?.milliseconds} ms`));
-      }, options.timeout.milliseconds);
-
-    child.on("spawn", () => processes.started(child.pid));
-    child.on("error", (error) => {
-      clearTimeout(timer);
-      reject(new Error(`spawn ${program}: ${error.message}`));
-    });
-    child.on("exit", () => {
-      exited = true;
-      processes.exited(child.pid);
-    });
-    child.on("close", (status, signal) => {
-      clearTimeout(timer);
-      resolve({
-        status: status ?? undefined,
-        signal: signal ?? undefined,
-        stdout: Buffer.concat(stdout).toString(),
-        stderr: Buffer.concat(stderr).toString(),
-      });
-    });
-  });
-}
-
-/** Process groups of running programs, which the runtime kills when it stops. */
-const processes: {
-  started(pid: number | undefined): void;
-  exited(pid: number | undefined): void;
-  kill(pid: number | undefined): void;
-} = (
-  process as unknown as { _linkedBinding(name: string): { processes: typeof processes } }
-)._linkedBinding("kotoconn").processes;
-
-export interface DnsServiceOptions {
-  upstream: DnsUpstreamConfig;
-  outbound: Outbound;
-  /** TTL cache capacity in responses. Defaults to 4096; false disables caching. */
-  cache?: false | { capacity: number };
-  /** Total upstream query deadline. Defaults to 5000 milliseconds. */
-  timeout?: Timeout;
-}
-
-/** A native DNS service; closing it ends its queries and cached state. */
-export interface DnsService extends Resource {
-  readonly query: (request: Request) => Promise<Response>;
-  readonly handler: DnsPolicy;
-  /**
-   * A and AAAA addresses of a name and the aliases its CNAME chain reaches; records for
-   * other owners are ignored. NXDOMAIN and NODATA give no addresses; other response
-   * codes and query errors fail that query. When one query fails and the other gives
-   * addresses, they are returned and the failure is logged as a warning; otherwise a failure
-   * rejects. Usable directly as a resolve handler.
-   */
-  readonly resolve: (name: string) => Promise<IpAddr[]>;
-}
-
-/** Create one upstream service. */
-export async function dns_service(options: DnsServiceOptions): Promise<DnsService> {
-  if (options.cache !== undefined && options.cache !== false) {
-    const capacity = options.cache.capacity;
-    if (!Number.isInteger(capacity) || capacity <= 0 || capacity > 0xffff_ffff) {
-      throw new RangeError("DNS cache capacity must be a positive 32-bit integer");
-    }
-  }
-
-  const service = await k.dns_service({
-    upstream: options.upstream,
-    outbound: options.outbound,
-    cache_capacity: options.cache === false ? 0 : (options.cache?.capacity ?? 4096),
-    timeout: options.timeout ?? k.timeout(5000),
-  });
-
-  const query = (request: Request) => k.dns_query(service, request);
-  const handler: DnsPolicy = async (request) => k.respond(await query(request));
-
+export function dns_resolver(query: DnsQuery): (name: string) => Promise<IpAddr[]> {
   const lookup = async (name: string, type: "A" | "AAAA") => {
-    const request = k.dns_request(name, type);
+    const request = dns_request(name, type);
     const response = await query(request);
     if (response.code !== "NOERROR" && response.code !== "NXDOMAIN") {
       throw new Error(`${type} query for ${name} returned ${response.code}`);
@@ -178,7 +75,7 @@ export async function dns_service(options: DnsServiceOptions): Promise<DnsServic
     );
   };
 
-  const resolve = async (name: string) => {
+  return async (name: string) => {
     const results = await Promise.allSettled([lookup(name, "A"), lookup(name, "AAAA")]);
     const addresses = results.flatMap((result) =>
       result.status === "fulfilled" ? result.value : [],
@@ -194,19 +91,257 @@ export async function dns_service(options: DnsServiceOptions): Promise<DnsServic
     }
 
     for (const failure of failures) {
-      k.log("warn", `DNS resolution of ${name} ignored a failure: ${failure}`);
+      log("warn", `DNS resolution of ${name} ignored a failure: ${failure}`);
     }
     return addresses;
   };
+}
+
+export interface DnsServiceOptions {
+  label?: string;
+  upstream: DnsUpstreamConfig;
+  outbound: Outbound;
+  /** TTL cache capacity in responses. Defaults to 4096; false disables caching. */
+  cache?: false | { capacity: number };
+  /** Total upstream query deadline. Defaults to 5000 milliseconds. */
+  timeout?: Timeout;
+}
+
+/** A native DNS service; disposing drains its queries and releases cached state. */
+export interface DnsService extends Resource {
+  readonly query: DnsQuery;
+  readonly handler: DnsPolicy;
+  /** Resolves a host name through this service; usable directly as a resolve handler. */
+  readonly resolve: (name: string) => Promise<IpAddr[]>;
+}
+
+/** Create one upstream DNS service. */
+export async function dns_service(daemon: Daemon, options: DnsServiceOptions): Promise<DnsService> {
+  if (options.cache !== undefined && options.cache !== false) {
+    const capacity = options.cache.capacity;
+    if (!Number.isInteger(capacity) || capacity <= 0 || capacity > 0xffff_ffff) {
+      throw new RangeError("DNS cache capacity must be a positive 32-bit integer");
+    }
+  }
+
+  const service = await daemon.dns_service({
+    ...(options.label !== undefined ? { label: options.label } : {}),
+    upstream: options.upstream,
+    outbound: options.outbound,
+    cache_capacity: options.cache === false ? 0 : (options.cache?.capacity ?? 4096),
+    timeout: options.timeout ?? timeout(5000),
+  });
+
+  const query: DnsQuery = (request) => daemon.dns_query(service, request);
+  const handler: DnsPolicy = async (request) => respond(await query(request));
+  const resolve = dns_resolver(query);
 
   return Object.freeze({
+    get id() {
+      return service.id;
+    },
+    get label() {
+      return service.label;
+    },
     query,
     handler,
     resolve,
     close: () => service.close(),
-    drain: (options: { timeout: Timeout }) => service.drain(options),
+    drain: (drainOptions?: DrainOptions) => service.drain(drainOptions),
     wait: () => service.wait(),
+    [Symbol.asyncDispose]: () => service[Symbol.asyncDispose](),
   });
+}
+
+export interface HostDirectOptions extends HostNetworkConfig {
+  label?: string;
+}
+
+/** Creates a direct outbound over the host network. */
+export function host_direct_outbound(
+  daemon: Daemon,
+  options?: HostDirectOptions,
+): Promise<Outbound> {
+  const { label, ...host } = options ?? {};
+  return daemon.outbound({
+    ...(label !== undefined ? { label } : {}),
+    via: host_network(host),
+    protocol: direct_outbound({}),
+  });
+}
+
+export interface DirectPassthroughOptions extends HostDirectOptions {
+  /**
+   * Resolves domain destinations for TCP flows. Defaults to the host's resolver
+   * (`node:dns/promises` `lookup`).
+   */
+  resolve?: ResolvePolicy;
+}
+
+/**
+ * A `CellBuilder<RoutePolicy>` that forwards TCP and IP-addressed UDP traffic directly
+ * over the host network. Domain TCP destinations are resolved to IP endpoints because
+ * the host direct carrier requires IP targets; domain UDP destinations are rejected
+ * because UDP routing cannot rewrite targets.
+ */
+export function direct_passthrough(
+  daemon: Daemon,
+  options?: DirectPassthroughOptions,
+): CellBuilder<RoutePolicy> {
+  const { resolve, ...directOptions } = options ?? {};
+  const resolveDomain: ResolvePolicy =
+    resolve ?? (async (name) => [ip((await lookup(name)).address)]);
+  return async (scope) => {
+    const outbound = scope.use(await host_direct_outbound(daemon, directOptions));
+    return async (flow) => {
+      if (flow.protocol === "udp") {
+        // The host direct carrier needs an IP, and UDP routing cannot rewrite targets.
+        return flow.destination.ip ? route_udp(outbound) : reject();
+      }
+      if (flow.destination.domain) {
+        const addresses = await resolveDomain(flow.destination.domain);
+        const address = addresses[0];
+        return address ? route(outbound, ip_endpoint(address, flow.destination.port)) : reject();
+      }
+      return route(outbound, flow.destination);
+    };
+  };
+}
+
+export type DisposableResource = AsyncDisposable | Disposable;
+
+/**
+ * Tracks resources owned by one generation of a `Cell`. Registering an already-managed
+ * resource increments its reference count so it survives the previous generation's
+ * disposal without draining or recreating it.
+ */
+export interface CellScope {
+  use<R extends DisposableResource>(resource: R): R;
+  adopt<R>(value: R, onDispose: (value: R) => void | PromiseLike<void>): R;
+  defer(onDispose: () => void | PromiseLike<void>): void;
+}
+
+export type CellBuilder<T> = (scope: CellScope, prev: T | undefined) => T | PromiseLike<T>;
+
+/**
+ * Holds a live value whose underlying resources can be swapped with make-before-break
+ * replacement. New generations are built before `current` switches, and replaced
+ * generations dispose in reverse dependency order in the background.
+ */
+export interface Cell<T> extends AsyncDisposable {
+  readonly current: T;
+  replace(build: CellBuilder<T>): Promise<void>;
+}
+
+async function disposeResource(resource: DisposableResource): Promise<void> {
+  if (Symbol.asyncDispose in resource && typeof resource[Symbol.asyncDispose] === "function") {
+    await resource[Symbol.asyncDispose]();
+    return;
+  }
+  if (Symbol.dispose in resource && typeof resource[Symbol.dispose] === "function") {
+    resource[Symbol.dispose]();
+  }
+}
+
+/**
+ * Builds the initial generation and returns a `Cell` managing its lifetime.
+ * Resources shared across generations can be passed through `prev` and retained with
+ * `scope.use(existing)`; bundle interdependent resources into one `AsyncDisposable`
+ * when reusing them together.
+ */
+export async function cell<T>(build: CellBuilder<T>): Promise<Cell<T>> {
+  const refs = new Map<DisposableResource, number>();
+  const retiring = new Set<Promise<void>>();
+  let disposed = false;
+  let queue = Promise.resolve();
+
+  const createGeneration = () => {
+    const claimed = new Set<DisposableResource>();
+    const stack = new AsyncDisposableStack();
+
+    const scope: CellScope = {
+      use<R extends DisposableResource>(resource: R): R {
+        if (claimed.has(resource)) return resource;
+        claimed.add(resource);
+        refs.set(resource, (refs.get(resource) ?? 0) + 1);
+        stack.defer(async () => {
+          const remaining = (refs.get(resource) ?? 1) - 1;
+          if (remaining <= 0) {
+            refs.delete(resource);
+            await disposeResource(resource);
+          } else {
+            refs.set(resource, remaining);
+          }
+        });
+        return resource;
+      },
+      adopt<R>(value: R, onDispose: (value: R) => void | PromiseLike<void>): R {
+        return stack.adopt(value, onDispose);
+      },
+      defer(onDispose: () => void | PromiseLike<void>): void {
+        stack.defer(onDispose);
+      },
+    };
+    return { scope, stack };
+  };
+
+  const initial = createGeneration();
+  let current: T;
+  try {
+    current = await build(initial.scope, undefined);
+  } catch (error) {
+    await initial.stack.disposeAsync();
+    throw error;
+  }
+  let currentStack = initial.stack;
+
+  const replace = (nextBuild: CellBuilder<T>): Promise<void> => {
+    const applied = queue.then(async () => {
+      if (disposed) throw new Error("cell has been disposed");
+      const next = createGeneration();
+      let value: T;
+      try {
+        value = await nextBuild(next.scope, current);
+      } catch (error) {
+        await next.stack.disposeAsync();
+        throw error;
+      }
+      const previous = currentStack;
+      current = value;
+      currentStack = next.stack;
+      const retirement = previous.disposeAsync().catch((error) => {
+        log("warn", `cell previous generation disposal failed: ${String(error)}`);
+      });
+      retiring.add(retirement);
+      void retirement.finally(() => retiring.delete(retirement));
+    });
+    queue = applied.catch(() => {});
+    return applied;
+  };
+
+  let disposal: Promise<void> | undefined;
+  const dispose = (): Promise<void> => {
+    disposed = true;
+    disposal ??= (async () => {
+      await queue;
+      try {
+        await currentStack.disposeAsync();
+      } finally {
+        while (retiring.size > 0) {
+          await Promise.all([...retiring]);
+        }
+      }
+    })();
+    return disposal;
+  };
+
+  return {
+    get current() {
+      return current;
+    },
+    replace,
+    [Symbol.asyncDispose]: dispose,
+  };
 }
 
 /** Measures one outbound, resolving to a latency in milliseconds or rejecting when unhealthy. */
@@ -220,20 +355,22 @@ export interface HttpCheckOptions {
   timeout: Timeout;
 }
 
+const encoder = new TextEncoder();
+
 /**
  * A plain HTTP health check: a HEAD request through the outbound, healthy when the
  * status is 2xx or 3xx. The latency includes connecting through the carrier chain.
  */
-export function http_check(options: HttpCheckOptions): HealthCheck {
+export function http_check(daemon: Daemon, options: HttpCheckOptions): HealthCheck {
   const { domain, ip, port } = options.target;
   const name = domain ?? (ip?.version === 6 ? `[${ip.toString()}]` : String(ip));
   const host = port === 80 ? name : `${name}:${port}`;
-  const request = ascii(
+  const request = encoder.encode(
     `HEAD ${options.path ?? "/generate_204"} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
   );
 
   return async (outbound) => {
-    const result = await k.probe(outbound, {
+    const result = await daemon.probe(outbound, {
       target: options.target,
       request,
       // "HTTP/1.1 204", which can arrive in several reads.
@@ -251,12 +388,8 @@ export function http_check(options: HttpCheckOptions): HealthCheck {
   };
 }
 
-function ascii(text: string): Uint8Array {
-  return Uint8Array.from(text, (character) => character.charCodeAt(0));
-}
-
 /** Chooses the outbound that routing uses for a set of members. */
-export interface Group {
+export interface Group extends Disposable {
   /** The outbound routing should use now. */
   readonly current: Outbound;
   /** Replace the members, for example after a subscription update. */
@@ -290,14 +423,17 @@ export function selector(outbounds: readonly Outbound[]): Selector {
       current = outbound;
     },
     close() {},
+    [Symbol.dispose]() {},
   };
 }
 
 export interface CheckedGroupOptions {
   outbounds: readonly Outbound[];
   check: HealthCheck;
-  /** Time between check rounds. Rounds start when the group is created and end at shutdown. */
+  /** Time between check rounds. Rounds stop on disposal or when `signal` aborts. */
   interval: Timeout;
+  /** Optional signal that also stops check rounds, such as `daemon.signal`. */
+  signal?: AbortSignal;
 }
 
 /** A group that picks its member from health checks. */
@@ -344,7 +480,10 @@ function checked(
 ): CheckedGroup {
   let members = nonEmpty(options.outbounds);
   let current = members[0];
-  let closed = false;
+  const stopped = new AbortController();
+  const signal = options.signal
+    ? AbortSignal.any([options.signal, stopped.signal])
+    : stopped.signal;
   let rounds = 0;
 
   const check = async () => {
@@ -364,13 +503,15 @@ function checked(
   };
 
   (async () => {
-    while (!closed) {
+    while (!signal.aborted) {
       await check();
-      await sleep(options.interval);
+      await delay(options.interval.milliseconds, undefined, { signal });
     }
   })().catch(() => {
-    // Shutdown rejects the sleep, which ends the rounds.
+    // Closing the group or aborting `signal` ends the check loop.
   });
+
+  const close = () => stopped.abort();
 
   return {
     get current() {
@@ -379,12 +520,11 @@ function checked(
     update(outbounds) {
       members = nonEmpty(outbounds);
       if (!members.some((member) => member.equals(current))) current = members[0];
-      check().catch((error) => k.log("warn", `group check failed: ${String(error)}`));
+      check().catch((error) => log("warn", `group check failed: ${String(error)}`));
     },
     check,
-    close() {
-      closed = true;
-    },
+    close,
+    [Symbol.dispose]: close,
   };
 }
 
@@ -403,15 +543,15 @@ export interface SubscriptionOptions {
    * whenever its configuration changes.
    */
   load: () => Promise<ReadonlyMap<string, OutboundConfig>>;
-  /** Time between loads. Updates end at shutdown. */
+  /** Time between loads. Updates end on disposal or daemon shutdown. */
   interval: Timeout;
   /** Receives the open outbounds after each change, for example `group.update`. */
   update: (outbounds: readonly Outbound[]) => void;
   /** Deadline for outbounds that left the subscription to finish their sessions. */
-  drain: Timeout;
+  drain?: Timeout;
 }
 
-export interface Subscription {
+export interface Subscription extends Disposable {
   readonly outbounds: readonly Outbound[];
   /** Load and apply the subscription now. */
   refresh(): Promise<void>;
@@ -425,9 +565,13 @@ export interface Subscription {
  * away from them first. The first load must succeed; later failures, including a
  * load without any usable outbound, are logged and keep the current outbounds.
  */
-export async function subscription(options: SubscriptionOptions): Promise<Subscription> {
+export async function subscription(
+  daemon: Daemon,
+  options: SubscriptionOptions,
+): Promise<Subscription> {
   let outbounds = new Map<string, Outbound>();
-  let closed = false;
+  const stopped = new AbortController();
+  const signal = AbortSignal.any([daemon.signal, stopped.signal]);
   // Refreshes run one at a time, so each compares against the outbounds the last one left.
   let previous = Promise.resolve();
 
@@ -447,9 +591,9 @@ export async function subscription(options: SubscriptionOptions): Promise<Subscr
         continue;
       }
       try {
-        next.set(key, await k.outbound(config));
+        next.set(key, await daemon.outbound(config));
       } catch (error) {
-        k.log("warn", `subscription outbound ${key} failed: ${String(error)}`);
+        log("warn", `subscription outbound ${key} failed: ${String(error)}`);
       }
     }
 
@@ -467,41 +611,64 @@ export async function subscription(options: SubscriptionOptions): Promise<Subscr
       throw error;
     }
     outbounds = next;
+    const drainOptions = options.drain ? { timeout: options.drain } : undefined;
     for (const [key, outbound] of removed) {
       try {
-        outbound.drain({ timeout: options.drain });
+        outbound.drain(drainOptions);
       } catch (error) {
-        k.log("warn", `subscription outbound ${key} could not drain: ${String(error)}`);
+        log("warn", `subscription outbound ${key} could not drain: ${String(error)}`);
       }
     }
   };
 
   await refresh();
   (async () => {
-    while (!closed) {
-      await sleep(options.interval);
-      if (closed) return;
-      await refresh().catch((error) =>
-        k.log("warn", `subscription update failed: ${String(error)}`),
-      );
+    while (!signal.aborted) {
+      await delay(options.interval.milliseconds, undefined, { signal });
+      await refresh().catch((error) => log("warn", `subscription update failed: ${String(error)}`));
     }
   })().catch(() => {
-    // Shutdown rejects the sleep, which ends the updates.
+    // Closing the subscription or stopping the daemon aborts the delay, which ends updates.
   });
+
+  const close = () => stopped.abort();
 
   return {
     get outbounds() {
       return [...outbounds.values()];
     },
     refresh,
-    close() {
-      closed = true;
-    },
+    close,
+    [Symbol.dispose]: close,
   };
 }
 
+export interface CommandResult {
+  /** The exit status, unless a signal ended the command. */
+  status: number | undefined;
+  stderr: string;
+}
+
+function runCommand(argv: readonly string[]): Promise<CommandResult> {
+  const [program, ...args] = argv;
+  if (program === undefined) return Promise.reject(new Error("command needs a program"));
+  return new Promise((resolve, reject) => {
+    execFile(program, args, { encoding: "utf8" }, (error, _stdout, stderr) => {
+      if (error && typeof error.code === "string") {
+        reject(new Error(`spawn ${program}: ${error.message}`));
+        return;
+      }
+      let status: number | undefined = 0;
+      if (error) {
+        status = typeof error.code === "number" ? error.code : undefined;
+      }
+      resolve({ status, stderr });
+    });
+  });
+}
+
 export interface AutoRouteOptions {
-  /** The TUN interface name given to `k.tun_inbound`. */
+  /** The TUN interface name given to `tun_inbound`. */
   interface: string;
   /** The TUN inbound to route traffic through. */
   inbound: Inbound;
@@ -523,8 +690,16 @@ export interface AutoRouteOptions {
    * the proxy during the drain.
    */
   drain_first?: boolean;
-  /** Runs the `ip` commands. Defaults to `exec`. */
-  exec?: (argv: readonly string[]) => Promise<ExecResult>;
+  /** Aborts installation if triggered while routes are being installed, cleaning up partial rules. */
+  signal?: AbortSignal;
+  /** Runs the `ip` commands. Defaults to `node:child_process`'s `execFile`. */
+  exec?: (argv: readonly string[]) => Promise<CommandResult>;
+}
+
+/** Host routing rules installed by `auto_route`; closing drains the TUN and removes them. */
+export interface AutoRoute extends AsyncDisposable {
+  /** Drains the TUN (when `drain_first` is enabled) and removes the routes and rules. Idempotent. */
+  close(): Promise<void>;
 }
 
 /**
@@ -534,13 +709,11 @@ export interface AutoRouteOptions {
  * specific than a default route, such as local network routes, stay in use.
  *
  * Reserve the routing table and all three rule priorities exclusively for this
- * instance in both IPv4 and IPv6. Startup and graceful shutdown clear every
- * route in the table and every rule at those priorities, regardless of who
- * created them. A crash or forced stop can leave entries that affect routing.
- * Restart with the same table and priorities to clear them, or remove the old
- * entries manually before switching to different values.
+ * instance in both IPv4 and IPv6. Startup and disposal clear every route in the
+ * table and every rule at those priorities, regardless of who created them.
+ * Manage the returned handle with `await using` or call `close()`.
  */
-export async function auto_route(options: AutoRouteOptions): Promise<void> {
+export async function auto_route(options: AutoRouteOptions): Promise<AutoRoute> {
   const table = String(options.table ?? 2022);
   const priority = options.priority ?? 9000;
   const rules: [priority: string, selector: string[]][] = [
@@ -548,7 +721,7 @@ export async function auto_route(options: AutoRouteOptions): Promise<void> {
     [String(priority + 1), ["lookup", "main", "suppress_prefixlength", "0"]],
     [String(priority + 2), ["lookup", table]],
   ];
-  const run = options.exec ?? exec;
+  const run = options.exec ?? runCommand;
   const ip = async (argv: string[]) => {
     const result = await run(["ip", ...argv]);
     if (result.status !== 0) {
@@ -567,30 +740,41 @@ export async function auto_route(options: AutoRouteOptions): Promise<void> {
     }
   };
 
-  // Registered first, so a startup that fails later still removes the routes.
-  let stopping = false;
-  k.on_shutdown(async () => {
-    stopping = true;
-    if (options.drain_first ?? true) {
-      options.inbound.drain({ timeout: options.drain ?? k.timeout(5000) });
-      await options.inbound.wait();
-    }
-    await remove();
-  });
+  let closed: Promise<void> | undefined;
+  const close = () => {
+    closed ??= (async () => {
+      if (options.drain_first ?? true) {
+        options.inbound.drain({ timeout: options.drain ?? timeout(5000) });
+        await options.inbound.wait();
+      }
+      await remove();
+    })();
+    return closed;
+  };
+
+  if (options.signal?.aborted) {
+    throw options.signal.reason;
+  }
 
   await remove();
   try {
     for (const family of ["-4", "-6"]) {
       await ip([family, "route", "replace", "default", "dev", options.interface, "table", table]);
+      if (options.signal?.aborted) throw options.signal.reason;
       for (const [priority, selector] of rules) {
         await ip([family, "rule", "add", "priority", priority, ...selector]);
+        if (options.signal?.aborted) throw options.signal.reason;
       }
     }
   } catch (error) {
     // Partial routes could send traffic into the TUN without the bypass rules.
     await remove();
+    closed = Promise.resolve();
     throw error;
   }
-  // Shutdown may have removed the routes while these commands still ran.
-  if (stopping) await remove();
+
+  return Object.freeze({
+    close,
+    [Symbol.asyncDispose]: close,
+  });
 }

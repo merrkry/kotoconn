@@ -55,26 +55,3 @@ impl<Input, Output> FromJs for Handler<Input, Output> {
         })
     }
 }
-
-/// A callback without input or result, such as a shutdown hook.
-pub(crate) struct Hook(pub Callback);
-
-// Named only inline, so declarations show the callback signature itself.
-impl TS for Hook {
-    type WithoutGenerics = Self;
-    type OptionInnerType = Self;
-
-    fn name(_: &ts_rs::Config) -> String {
-        "() => void | Promise<void>".into()
-    }
-
-    fn inline(cfg: &ts_rs::Config) -> String {
-        Self::name(cfg)
-    }
-}
-
-impl FromJs for Hook {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
-        Callback::from_js(env, value).map(Self)
-    }
-}

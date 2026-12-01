@@ -1,10 +1,10 @@
-//! The per-environment state behind the `kotoconn` object.
+//! The per-environment state behind `@kotoconn/bindings` and `Daemon`.
 
 use crate::Resources;
 use crate::api::{Started, Void, api};
 use crate::convert::{IntoJs, Result, Undefined, invalid};
 use crate::executor::{Deferred, Executor};
-use crate::handler::{Callback, Handler, Hook};
+use crate::handler::{Callback, Handler};
 use crate::log::LogLevel;
 use crate::{data::*, dns::*, native::*};
 use kotoconn_config as config;
@@ -14,7 +14,7 @@ use napi::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     future::Future,
     num::NonZeroU64,
     rc::Rc,
@@ -39,10 +39,8 @@ pub(crate) struct Bootstrap {
     /// `(function, input, call)`: calls `function(input)` and reports its settled
     /// result to `settle(call, ...)`.
     pub invoke: Callback,
-    /// Starts shutdown and runs the shutdown hooks; resolves once they have run.
+    /// Starts shutdown: aborts `daemon.signal` and waits for the policy function to return.
     pub shutdown: Callback,
-    /// Resolves once the unhandled errors seen so far have been reported.
-    pub finish: Callback,
 }
 
 /// Lives on the environment's JavaScript thread for as long as the environment.
@@ -60,22 +58,6 @@ pub(crate) struct Host {
     /// Calls waiting for `settle`.
     calls: RefCell<HashMap<u64, Settled>>,
     next_call: Cell<u64>,
-    creations: Cell<usize>,
-    /// Called once no creation is pending.
-    settled: RefCell<Vec<Callback>>,
-    /// Shutdown hooks in registration order; `None` once they have all run.
-    shutdown_hooks: RefCell<Option<Vec<Callback>>>,
-    /// Programs started by `exec` that have not exited, by process group.
-    programs: RefCell<HashSet<i32>>,
-}
-
-impl Drop for Host {
-    /// Programs still running when the environment stops die with it.
-    fn drop(&mut self) {
-        for group in self.programs.take() {
-            kill_group(group);
-        }
-    }
 }
 
 /// Keeps a handler registered until the last native reference drops.
@@ -115,10 +97,6 @@ impl Host {
             next_handler: Cell::new(0),
             calls: RefCell::default(),
             next_call: Cell::new(0),
-            creations: Cell::new(0),
-            settled: RefCell::default(),
-            shutdown_hooks: RefCell::new(Some(Vec::new())),
-            programs: RefCell::default(),
         }
     }
 
@@ -165,18 +143,11 @@ impl Host {
         }
     }
 
-    /// Runs shutdown: pending and later sleeps reject, then shutdown hooks run.
+    /// Runs shutdown: aborts `daemon.signal` and waits for the entry function to finish unwinding.
     pub fn shutdown(&self, env: &Env, done: Settled) {
-        self.call_bootstrap(env, &self.bootstrap.shutdown, done);
-    }
-
-    /// Reports the unhandled errors seen so far.
-    pub fn finish(&self, env: &Env, done: Settled) {
-        self.call_bootstrap(env, &self.bootstrap.finish, done);
-    }
-
-    fn call_bootstrap(&self, env: &Env, function: &Callback, done: Settled) {
-        match function
+        match self
+            .bootstrap
+            .shutdown
             .unknown(env)
             .and_then(|function| Ok((function, Undefined.into_js(env)?)))
         {
@@ -240,97 +211,18 @@ impl Host {
         Ok(Started::new(promise))
     }
 
-    /// Starts creation immediately, so startup counts it before the promise is awaited.
     fn create<T: IntoJs + 'static>(
         &self,
         env: &Env,
         config: config::ResourceConfig,
-        reference: fn(config::ResourceId) -> T,
+        reference: impl FnOnce(config::ResourceId, Option<String>) -> T + Send + 'static,
     ) -> Result<Started<T>> {
-        self.creations.set(self.creations.get() + 1);
-        self.spawn(env, self.resources.create(config), move |env, created| {
-            if let Ok(host) = Host::get(env) {
-                host.creation_settled(env);
-            }
-            created.map(reference).map_err(invalid)
+        let label = config.label().map(str::to_owned);
+        self.spawn(env, self.resources.create(config), move |_, created| {
+            created.map(|id| reference(id, label)).map_err(invalid)
         })
     }
-
-    fn creation_settled(&self, env: &Env) {
-        let pending = self.creations.get();
-        debug_assert!(pending > 0, "each creation is counted once");
-        self.creations.set(pending - 1);
-        if pending > 1 {
-            return;
-        }
-
-        for callback in self.settled.take() {
-            let called = callback
-                .function::<(), Unknown>(env)
-                .and_then(|function| function.call(()));
-            if let Err(error) = called {
-                tracing::error!(error = %error.reason, "startup callback failed");
-            }
-        }
-    }
-
-    pub fn creations_pending(&self) -> usize {
-        self.creations.get()
-    }
-
-    /// Calls `callback` once no creation is pending.
-    pub fn on_creations_settled(&self, env: &Env, callback: Callback) -> Result<()> {
-        if self.creations.get() > 0 {
-            self.settled.borrow_mut().push(callback);
-            return Ok(());
-        }
-        callback.function::<(), Unknown>(env)?.call(())?;
-        Ok(())
-    }
-
-    /// Takes the most recently registered hook that has not run yet. Once none
-    /// remain, later registrations fail instead of being silently skipped.
-    pub fn next_shutdown_hook<'env>(&self, env: &'env Env) -> Result<Unknown<'env>> {
-        let mut hooks = self.shutdown_hooks.borrow_mut();
-        let Some(next) = hooks.as_mut().and_then(Vec::pop) else {
-            *hooks = None;
-            return Undefined.into_js(env);
-        };
-        drop(hooks);
-        next.unknown(env)
-    }
 }
-
-impl Host {
-    /// Tracks a program that leads its own process group until it exits.
-    pub fn program_started(&self, group: i32) {
-        self.programs.borrow_mut().insert(group);
-    }
-
-    /// Once reaped, its process ID can name another group, so stop tracking it.
-    pub fn program_exited(&self, group: i32) {
-        self.programs.borrow_mut().remove(&group);
-    }
-
-    /// Kills the group of a program that has not exited.
-    pub fn kill_program(&self, group: i32) {
-        if self.programs.borrow().contains(&group) {
-            kill_group(group);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn kill_group(group: i32) {
-    use rustix::process::{Pid, Signal, kill_process_group};
-    if let Some(group) = Pid::from_raw(group) {
-        // A group that has already ended has nothing left to kill.
-        let _ = kill_process_group(group, Signal::KILL);
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_group(_: i32) {}
 
 fn matches_domain_suffix(name: &str, suffix: &str, include_self: bool) -> Result<bool> {
     if name.is_empty() || suffix.is_empty() {
@@ -351,7 +243,7 @@ fn matches_domain_suffix(name: &str, suffix: &str, include_self: bool) -> Result
 }
 
 api! {
-    Kotoconn {
+    exports (install_exports, exports_declaration) {
         fn ip(host, env, text: String) -> IpAddr {
             text.parse::<config::IpAddr>()
                 .map(Into::into)
@@ -501,24 +393,33 @@ api! {
             response.value.to_vec().map(Bytes).map_err(|e| invalid(e.to_string()))
         }
 
+        fn log(host, env, level: LogLevel, message: String) -> Void {
+            crate::log::log(level, &message);
+            Ok(Void)
+        }
+    }
+}
+
+api! {
+    interface Daemon (install_daemon, daemon_declaration) {
         fn outbound(host, env, options: OutboundConfig) -> Started<Outbound> {
             let config = config::ResourceConfig::Outbound(options.register(host)?);
-            host.create(env, config, |id| config::OutboundId(id.0).into())
+            host.create(env, config, |id, label| Outbound::new(config::OutboundId(id.0), label))
         }
 
         fn inbound(host, env, options: InboundConfig) -> Started<Inbound> {
             let config = config::ResourceConfig::Inbound(options.register(host)?);
-            host.create(env, config, |id| config::InboundId(id.0).into())
+            host.create(env, config, |id, label| Inbound::new(config::InboundId(id.0), label))
         }
 
         fn dns_service(host, env, options: DnsServiceConfig) -> Started<DnsServiceRef> {
             let config = config::ResourceConfig::DnsService(options.into());
-            host.create(env, config, |id| config::DnsServiceId(id.0).into())
+            host.create(env, config, |id, label| DnsServiceRef::new(config::DnsServiceId(id.0), label))
         }
 
         fn dns_listener(host, env, options: DnsListenerConfig) -> Started<Inbound> {
             let config = config::ResourceConfig::DnsListener(options.register(host)?);
-            host.create(env, config, |id| config::InboundId(id.0).into())
+            host.create(env, config, |id, label| Inbound::new(config::InboundId(id.0), label))
         }
 
         fn dns_query(host, env, service: DnsServiceRef, request: Request) -> Started<Response> {
@@ -542,29 +443,23 @@ api! {
                 })
             })
         }
-
-        fn log(host, env, level: LogLevel, message: String) -> Void {
-            crate::log::log(level, &message);
-            Ok(Void)
-        }
-
-        fn on_shutdown(host, env, handler: Hook) -> Void {
-            host.shutdown_hooks
-                .borrow_mut()
-                .as_mut()
-                .ok_or_else(|| invalid("shutdown hooks have already run"))?
-                .push(handler.0);
-
-            Ok(Void)
-        }
     }
 }
 
-/// `shutdown_signal` is set by the bootstrap rather than listed above.
-pub(crate) const SHUTDOWN_SIGNAL: &str = "shutdown_signal";
-
-pub(crate) fn shutdown_signal_declaration() -> String {
-    format!(
-        "export interface Kotoconn {{ /** Aborted once shutdown starts, before shutdown hooks run. */ readonly {SHUTDOWN_SIGNAL}: AbortSignal; }}\n"
+/// Lifecycle members added to `Daemon` by the bootstrap script.
+pub(crate) fn daemon_lifecycle_declaration() -> String {
+    concat!(
+        "export interface Daemon {\n",
+        "  /** Aborted once daemon shutdown starts. */\n",
+        "  readonly signal: AbortSignal;\n",
+        "  /** Resolves once daemon shutdown starts. */\n",
+        "  readonly stopped: Promise<void>;\n",
+        "  /** Marks policy startup complete while keeping the policy function running. */\n",
+        "  ready(): void;\n",
+        "  /** Marks policy startup complete and waits until daemon shutdown starts. */\n",
+        "  serve(): Promise<void>;\n",
+        "}\n",
+        "export type Policy = (daemon: Daemon) => void | Promise<void>;\n",
     )
+    .into()
 }

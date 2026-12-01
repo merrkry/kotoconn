@@ -24,7 +24,7 @@ fn hook(daemon: &Daemon) -> ResolvePolicy {
         .resources()
         .into_iter()
         .find_map(|(_, config)| match config {
-            ResourceConfig::Outbound(outbound) => Some(outbound.resolve_server),
+            ResourceConfig::Outbound(outbound) => outbound.resolve_server,
             _ => None,
         })
         .unwrap()
@@ -84,39 +84,42 @@ async fn policy_creates_and_closes_resources_while_running() -> Result<()> {
         let destination = greeter(&scope).await?;
         let daemon = start(
             r#"
-            import { kotoconn as k } from '@kotoconn/bindings';
-            const direct = k.direct_outbound({});
-            let carrier, upper, inbound, service;
-            const hook = async name => {
-                switch (name) {
-                    case 'create':
-                        carrier = await k.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
-                        upper = await k.outbound({via: carrier, resolve_server: hook, protocol: direct});
-                        service = await k.dns_service({
-                            outbound: carrier, cache_capacity: 0, timeout: k.timeout(1000),
-                            upstream: {protocol: 'udp', server: {address: k.ip('127.0.0.1'), port: 53}},
-                        });
-                        inbound = await k.inbound({
-                            implementation: k.socks5_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
-                            route: flow => k.route(upper, flow.destination),
-                            udp_idle_timeout: k.timeout(1000),
-                        });
-                        break;
-                    case 'close carrier': carrier.close(); break;
-                    case 'close upper': upper.close(); await upper.wait(); break;
-                    case 'close service': service.drain({timeout: k.timeout(60000)}); await service.wait(); break;
-                    // References to the closed outbound never reach a later one.
-                    case 'replace upper':
-                        await k.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
-                        break;
-                    case 'reuse carrier':
-                        await k.outbound({via: carrier, resolve_server: hook, protocol: direct});
-                        break;
-                    case 'drain inbound': inbound.drain({timeout: k.timeout(60000)}); await inbound.wait(); break;
-                }
-                return [];
-            };
-            await k.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {
+                const direct = k.direct_outbound({});
+                let carrier, upper, inbound, service;
+                const hook = async name => {
+                    switch (name) {
+                        case 'create':
+                            carrier = await daemon.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
+                            upper = await daemon.outbound({via: carrier, resolve_server: hook, protocol: direct});
+                            service = await daemon.dns_service({
+                                outbound: carrier, cache_capacity: 0, timeout: k.timeout(1000),
+                                upstream: {protocol: 'udp', server: {address: k.ip('127.0.0.1'), port: 53}},
+                            });
+                            inbound = await daemon.inbound({
+                                implementation: k.socks5_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
+                                route: flow => k.route(upper, flow.destination),
+                                udp_idle_timeout: k.timeout(1000),
+                            });
+                            break;
+                        case 'close carrier': carrier.close(); break;
+                        case 'close upper': upper.close(); await upper.wait(); break;
+                        case 'close service': service.drain({timeout: k.timeout(60000)}); await service.wait(); break;
+                        // References to the closed outbound never reach a later one.
+                        case 'replace upper':
+                            await daemon.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
+                            break;
+                        case 'reuse carrier':
+                            await daemon.outbound({via: carrier, resolve_server: hook, protocol: direct});
+                            break;
+                        case 'drain inbound': inbound.drain({timeout: k.timeout(60000)}); await inbound.wait(); break;
+                    }
+                    return [];
+                };
+                await daemon.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
+                await daemon.serve();
+            }
         "#
             .into(),
         )
@@ -159,19 +162,22 @@ async fn a_dialer_drain_keeps_accepted_sessions_until_they_finish() -> Result<()
         let destination = target(echo.local_addr()?);
         let daemon = start(
             r#"
-            import { kotoconn as k } from '@kotoconn/bindings';
-            const direct = k.direct_outbound({});
-            const hook = async name => {
-                if (name === 'drain') outbound.drain({timeout: k.timeout(60000)});
-                if (name === 'wait') await outbound.wait();
-                return [];
-            };
-            const outbound = await k.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
-            await k.inbound({
-                implementation: k.socks5_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
-                route: flow => k.route(outbound, flow.destination),
-                udp_idle_timeout: k.timeout(1000),
-            });
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {
+                const direct = k.direct_outbound({});
+                const hook = async name => {
+                    if (name === 'drain') outbound.drain({timeout: k.timeout(60000)});
+                    if (name === 'wait') await outbound.wait();
+                    return [];
+                };
+                const outbound = await daemon.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
+                await daemon.inbound({
+                    implementation: k.socks5_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
+                    route: flow => k.route(outbound, flow.destination),
+                    udp_idle_timeout: k.timeout(1000),
+                });
+                await daemon.serve();
+            }
         "#
             .into(),
         )
@@ -218,18 +224,20 @@ async fn a_dialer_drain_keeps_accepted_sessions_until_they_finish() -> Result<()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn startup_failure_releases_the_resources_that_evaluation_created() -> Result<()> {
+async fn startup_failure_releases_the_resources_created_before_failure() -> Result<()> {
     let port = TcpListener::bind("127.0.0.1:0").await?.local_addr()?.port();
     let source = format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        const outbound = await k.outbound({{via: k.host_network({{}}), resolve_server: () => [], protocol: k.direct_outbound({{}}),}});
-        await k.inbound({{
-            implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: {port}}}}}),
-            route: flow => k.route(outbound, flow.destination),
-            udp_idle_timeout: k.timeout(1000),
-        }});
-        throw Error('later failure');
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            const outbound = await daemon.outbound({{via: k.host_network({{}}), resolve_server: () => [], protocol: k.direct_outbound({{}})}});
+            await daemon.inbound({{
+                implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: {port}}}}}),
+                route: flow => k.route(outbound, flow.destination),
+                udp_idle_timeout: k.timeout(1000),
+            }});
+            throw Error('later failure');
+        }}
     "#
     );
 
@@ -247,31 +255,34 @@ async fn a_dns_listener_drain_answers_accepted_queries_and_admits_no_new_ones() 
     tokio::time::timeout(LIMIT, async {
         let daemon = start(
             r#"
-            import { kotoconn as k } from '@kotoconn/bindings';
-            let calls = 0, markEntered, release;
-            const entered = new Promise(resolve => markEntered = resolve);
-            const gate = new Promise(resolve => release = resolve);
-            let listener;
-            const hook = async name => {
-                if (name === 'entered') await entered;
-                if (name === 'drain') listener.drain({timeout: k.timeout(60000)});
-                if (name === 'release') release();
-                if (name === 'wait') await listener.wait();
-                if (name === 'calls' && calls !== 1) throw Error(`${calls} DNS handler calls`);
-                return [];
-            };
-            await k.outbound({via: k.host_network({}), resolve_server: hook, protocol: k.direct_outbound({}),});
-            listener = await k.dns_listener({
-                listen: {address: k.ip('127.0.0.1'), port: 0}, protocols: ['udp'],
-                answer: async request => {
-                    calls++;
-                    markEntered();
-                    await gate;
-                    const bytes = k.request_bytes(request);
-                    bytes[2] |= 0x80;
-                    return k.respond(k.dns_response(bytes));
-                },
-            });
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {
+                let calls = 0, markEntered, release;
+                const entered = new Promise(resolve => markEntered = resolve);
+                const gate = new Promise(resolve => release = resolve);
+                let listener;
+                const hook = async name => {
+                    if (name === 'entered') await entered;
+                    if (name === 'drain') listener.drain({timeout: k.timeout(60000)});
+                    if (name === 'release') release();
+                    if (name === 'wait') await listener.wait();
+                    if (name === 'calls' && calls !== 1) throw Error(`${calls} DNS handler calls`);
+                    return [];
+                };
+                await daemon.outbound({via: k.host_network({}), resolve_server: hook, protocol: k.direct_outbound({})});
+                listener = await daemon.dns_listener({
+                    listen: {address: k.ip('127.0.0.1'), port: 0}, protocols: ['udp'],
+                    answer: async request => {
+                        calls++;
+                        markEntered();
+                        await gate;
+                        const bytes = k.request_bytes(request);
+                        bytes[2] |= 0x80;
+                        return k.respond(k.dns_response(bytes));
+                    },
+                });
+                await daemon.serve();
+            }
         "#
             .into(),
         )
@@ -322,27 +333,30 @@ async fn probes_measure_a_response_through_an_open_dialer() -> Result<()> {
 
         let daemon = start(format!(
             r#"
-            import {{ kotoconn as k }} from '@kotoconn/bindings';
-            let outbound;
-            const target = k.ip_endpoint(k.ip('127.0.0.1'), {port});
-            const probe = () => k.probe(outbound, {{
-                // The server closes after four bytes, which ends the read early.
-                target, request: new Uint8Array([112, 105, 110, 103]), length: 8, timeout: k.timeout(10000),
-            }});
-            const hook = async name => {{
-                if (name === 'probe') {{
-                    const result = await probe();
-                    if (String.fromCharCode(...result.response) !== 'pong' || !(result.latency >= 0)) {{
-                        throw Error('unexpected probe result');
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {{
+                let outbound;
+                const target = k.ip_endpoint(k.ip('127.0.0.1'), {port});
+                const probe = () => daemon.probe(outbound, {{
+                    // The server closes after four bytes, which ends the read early.
+                    target, request: new Uint8Array([112, 105, 110, 103]), length: 8, timeout: k.timeout(10000),
+                }});
+                const hook = async name => {{
+                    if (name === 'probe') {{
+                        const result = await probe();
+                        if (String.fromCharCode(...result.response) !== 'pong' || !(result.latency >= 0)) {{
+                            throw Error('unexpected probe result');
+                        }}
                     }}
-                }}
-                if (name === 'closed') {{
-                    outbound.close();
-                    await probe();
-                }}
-                return [];
-            }};
-            outbound = await k.outbound({{via: k.host_network({{}}), resolve_server: hook, protocol: k.direct_outbound({{}}),}});
+                    if (name === 'closed') {{
+                        outbound.close();
+                        await probe();
+                    }}
+                    return [];
+                }};
+                outbound = await daemon.outbound({{via: k.host_network({{}}), resolve_server: hook, protocol: k.direct_outbound({{}})}});
+                await daemon.serve();
+            }}
         "#,
             port = address.port(),
         ))
@@ -352,6 +366,49 @@ async fn probes_measure_a_response_through_an_open_dialer() -> Result<()> {
         serving.await??;
         let error = command(&daemon, "closed").await.unwrap_err();
         assert!(error.to_string().contains("outbound is closed"), "{error}");
+        assert_eq!(daemon.shutdown().await?, Shutdown::Drained);
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolve_server_is_optional_unless_a_domain_server_needs_ip_resolution() -> Result<()> {
+    tokio::time::timeout(LIMIT, async {
+        let daemon = start(
+            r#"
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {
+                const direct = await daemon.outbound({
+                    via: k.host_network({}),
+                    protocol: k.direct_outbound({}),
+                });
+                const socks = await daemon.outbound({
+                    via: k.host_network({}),
+                    protocol: k.socks5_outbound({ server: k.ip_endpoint(k.ip('127.0.0.1'), 1080) }),
+                });
+                // Chaining over SOCKS5 accepts domain targets, so resolve_server is not needed.
+                await daemon.outbound({
+                    via: socks,
+                    protocol: k.http_outbound({ server: k.domain('upstream.invalid', 8080) }),
+                });
+                let rejected = false;
+                try {
+                    await daemon.outbound({
+                        via: k.host_network({}),
+                        protocol: k.http_outbound({ server: k.domain('upstream.invalid', 8080) }),
+                    });
+                } catch (error) {
+                    rejected = String(error).includes('resolve_server is required');
+                }
+                if (!rejected) throw Error('accepted domain server without resolve_server');
+                direct.close();
+                await daemon.serve();
+            }
+            "#
+            .into(),
+        )
+        .await?;
         assert_eq!(daemon.shutdown().await?, Shutdown::Drained);
         Ok(())
     })

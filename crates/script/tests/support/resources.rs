@@ -13,7 +13,7 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ending {
     Abort,
-    Drain(Duration),
+    Drain(Option<Duration>),
 }
 
 #[derive(Default)]
@@ -32,15 +32,15 @@ impl Recorder {
         self.ended.lock().unwrap().get(&id).copied()
     }
 
-    /// The resolve handler of the first outbound.
+    /// The resolve handler of the first outbound that registered one.
     pub fn resolve_server(&self) -> ResolvePolicy {
         self.created()
             .into_iter()
             .find_map(|(_, config)| match config {
-                ResourceConfig::Outbound(outbound) => Some(outbound.resolve_server),
+                ResourceConfig::Outbound(outbound) => outbound.resolve_server,
                 _ => None,
             })
-            .expect("an outbound was created")
+            .expect("an outbound with resolve_server was created")
     }
 
     /// The result of later probes through `outbound`; probes fail without one.
@@ -88,7 +88,7 @@ impl Resources for Recorder {
         Ok(())
     }
 
-    fn drain(&self, id: ResourceId, timeout: Duration) -> Result<(), String> {
+    fn drain(&self, id: ResourceId, timeout: Option<Duration>) -> Result<(), String> {
         self.ended
             .lock()
             .unwrap()
@@ -99,6 +99,15 @@ impl Resources for Recorder {
 
     fn released(&self, _: ResourceId) -> NativeFuture<()> {
         Box::pin(async {})
+    }
+
+    fn label(&self, id: ResourceId) -> Option<String> {
+        self.created
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(created, _)| *created == id)
+            .and_then(|(_, config)| config.label().map(str::to_owned))
     }
 
     fn probe(&self, outbound: OutboundId, _: Probe) -> NativeFuture<Result<ProbeResult, String>> {
@@ -161,6 +170,6 @@ pub async fn load(source: &str) -> (Script, Arc<Recorder>) {
 /// Registers `handler` as the resolve handler of an outbound, so tests can call it.
 pub fn with_resolver(handler: &str) -> String {
     format!(
-        "await k.outbound({{via: k.host_network({{}}), resolve_server: {handler}, protocol: k.direct_outbound({{}})}});"
+        "await daemon.outbound({{via: k.host_network({{}}), resolve_server: {handler}, protocol: k.direct_outbound({{}})}});"
     )
 }

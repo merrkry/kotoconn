@@ -1,7 +1,7 @@
 "use strict";
 // The main script of a policy environment. It serves the kotoconn modules and
-// TypeScript, loads the entry module, and reports startup, unhandled errors and
-// shutdown to native code.
+// TypeScript, runs the entry module's default export with `daemon`, and reports
+// readiness, completion, unhandled errors and shutdown to native code.
 
 const { createRequire, registerHooks } = require("node:module");
 const { readFileSync } = require("node:fs");
@@ -18,12 +18,110 @@ const API = "kotoconn:api";
 const LOADER = "file:///kotoconn/loader.cjs";
 
 const binding = process._linkedBinding("kotoconn");
+for (const Resource of [binding.Outbound, binding.Inbound, binding.DnsServiceRef]) {
+  Resource.prototype[Symbol.asyncDispose] = async function () {
+    this.drain();
+    await this.wait();
+  };
+}
+
 const controller = new AbortController();
-const { kotoconn, internal } = binding.start(id, { invoke, shutdown, finish });
-kotoconn.shutdown_signal = controller.signal;
+const shutdownReason = new Error("policy is shutting down");
+let resolveStopped;
+const stopped = new Promise((resolve) => {
+  resolveStopped = resolve;
+});
+controller.signal.addEventListener("abort", () => resolveStopped(), { once: true });
+
+const { exports: bindings, daemon, internal } = binding.start(id, {
+  invoke,
+  shutdown,
+});
 // For the modules that the bootstrap serves.
-binding.kotoconn = kotoconn;
-binding.processes = internal.processes;
+binding.exports = Object.freeze(bindings);
+
+let shuttingDown = false;
+let readyCalled = false;
+let readySettled = false;
+let doneSettled = false;
+
+function abortShutdown() {
+  shuttingDown = true;
+  if (!controller.signal.aborted) controller.abort(shutdownReason);
+}
+
+function reportReady(failure) {
+  if (readySettled) return;
+  readySettled = true;
+  internal.ready(failure);
+}
+
+async function reportDone(failure) {
+  if (doneSettled) return;
+  doneSettled = true;
+  if (!controller.signal.aborted) {
+    abortShutdown();
+    // Let `daemon.stopped` continuations run before signaling completion to Rust.
+    await nextImmediate();
+  }
+  internal.done(failure);
+}
+
+// Reasons that fail startup; `undefined` once readiness has been settled.
+let failures = [];
+
+function formatFailure({ kind, reason }) {
+  const label = kind === "rejection" ? "unhandled promise rejection" : "uncaught exception";
+  return `${label} during startup: ${reason}`;
+}
+
+function takeFailures() {
+  const entries = failures ?? [];
+  failures = undefined;
+  return entries;
+}
+
+function flushStartupFailures() {
+  for (const { kind, reason } of takeFailures()) internal.report(kind, reason);
+}
+
+function report(kind, reason) {
+  if (failures === undefined) {
+    internal.report(kind, reason);
+  } else {
+    failures.push({ kind, reason });
+  }
+}
+
+process.on("unhandledRejection", (reason) => report("rejection", describe(reason)));
+process.on("uncaughtException", (error) => report("exception", describe(error)));
+
+const nextImmediate = () => new Promise((resolve) => setImmediate(resolve));
+
+Object.defineProperties(daemon, {
+  signal: { value: controller.signal, enumerable: true },
+  stopped: { value: stopped, enumerable: true },
+  ready: {
+    value() {
+      if (readyCalled) return;
+      readyCalled = true;
+      nextImmediate().then(() => {
+        if (readySettled) return;
+        const entries = takeFailures();
+        reportReady(entries.length > 0 ? entries.map(formatFailure).join("; ") : undefined);
+      });
+    },
+    enumerable: true,
+  },
+  serve: {
+    value() {
+      daemon.ready();
+      return stopped;
+    },
+    enumerable: true,
+  },
+});
+Object.freeze(daemon);
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -34,7 +132,11 @@ registerHooks({
   },
   load(url, context, next) {
     if (url === BINDINGS) {
-      const source = 'export const kotoconn = process._linkedBinding("kotoconn").kotoconn;';
+      const names = Object.keys(binding.exports);
+      const source = [
+        'const b = process._linkedBinding("kotoconn").exports;',
+        ...names.map((name) => `export const ${name} = b.${name};`),
+      ].join("\n");
       return { format: "module", source, shortCircuit: true };
     }
     if (url === API) return { format: "module", source: internal.api, shortCircuit: true };
@@ -76,80 +178,78 @@ function invoke(fn, input, call) {
   );
 }
 
-async function shutdown() {
-  controller.abort(new Error("policy is shutting down"));
-  for (let hook; (hook = internal.next_shutdown_hook()) !== undefined; ) {
-    try {
-      await hook();
-    } catch (error) {
-      internal.report("hook", describe(error));
-    }
+function isShutdownAbort(error) {
+  const seen = new Set();
+  for (let current = error; current && typeof current === "object"; current = current.cause) {
+    if (current === shutdownReason) return true;
+    if (seen.has(current)) return false;
+    seen.add(current);
   }
+  return false;
 }
 
-// Reasons that fail startup; `undefined` once startup has finished.
-let failures = [];
-
-function report(kind, reason) {
-  if (failures === undefined) {
-    internal.report(kind, reason);
-  } else {
-    const label = kind === "rejection" ? "unhandled promise rejection" : "uncaught exception";
-    failures.push(`${label} during startup: ${reason}`);
+function reportShutdownFailure(error) {
+  if (isShutdownAbort(error)) return;
+  if (error instanceof SuppressedError) {
+    reportShutdownFailure(error.suppressed);
+    reportShutdownFailure(error.error);
+    return;
   }
+  internal.report("shutdown", describe(error));
 }
 
-// A rejection counts as unhandled only if no handler is attached by the time
-// the event loop next checks for immediates, so reporting waits until then.
-const unhandled = new Map();
-let flushing = false;
-
-function flush() {
-  flushing = false;
-  const reasons = [...unhandled.values()];
-  unhandled.clear();
-  for (const reason of reasons) report("rejection", reason);
-}
-
-process.on("unhandledRejection", (reason, promise) => {
-  unhandled.set(promise, describe(reason));
-  if (!flushing) {
-    flushing = true;
-    setImmediate(flush);
-  }
-});
-process.on("rejectionHandled", (promise) => unhandled.delete(promise));
-process.on("uncaughtException", (error) => report("exception", describe(error)));
-
-const nextImmediate = () => new Promise((resolve) => setImmediate(resolve));
-
-// Reporting a reason can reject another promise, which schedules another report.
-async function finish() {
-  while (flushing) await nextImmediate();
-}
-
-async function startup() {
+async function run() {
   const load = createRequire(entry)(LOADER);
-  await load(pathToFileURL(entry).href);
-  // A creation's handlers can start another creation.
-  while (internal.creations_pending() > 0) {
-    await new Promise((resolve) => internal.on_creations_settled(resolve));
-    await nextImmediate();
+  const mod = await load(pathToFileURL(entry).href);
+  if (typeof mod?.default !== "function") {
+    throw new TypeError("policy entry module must export a default function");
   }
-  await nextImmediate();
-  flush();
+  await mod.default(daemon);
 }
 
-startup().then(
-  () => {
-    const reasons = failures;
-    failures = undefined;
-    internal.ready(reasons.length > 0 ? reasons.join("; ") : undefined);
+const mainDone = run().then(
+  async () => {
+    await nextImmediate();
+    if (!readySettled) {
+      if (readyCalled) {
+        const entries = takeFailures();
+        reportReady(entries.length > 0 ? entries.map(formatFailure).join("; ") : undefined);
+      } else if (shuttingDown) {
+        flushStartupFailures();
+        reportReady("policy stopped during startup");
+      } else {
+        const entries = takeFailures();
+        const suffix = entries.length > 0 ? `; ${entries.map(formatFailure).join("; ")}` : "";
+        reportReady(`policy exited without calling daemon.ready() or daemon.serve()${suffix}`);
+        await reportDone(undefined);
+        return;
+      }
+    }
+    await reportDone(undefined);
   },
-  (error) => {
-    const reasons = failures;
-    failures = undefined;
-    for (const reason of reasons) internal.report("rejection", reason);
-    internal.ready(describe(error));
+  async (error) => {
+    await nextImmediate();
+    if (!readySettled) {
+      flushStartupFailures();
+      if (shuttingDown) {
+        reportShutdownFailure(error);
+        reportReady("policy stopped during startup");
+      } else {
+        reportReady(describe(error));
+      }
+      await reportDone(undefined);
+      return;
+    }
+    if (shuttingDown) {
+      reportShutdownFailure(error);
+      await reportDone(undefined);
+    } else {
+      await reportDone(describe(error));
+    }
   },
 );
+
+async function shutdown() {
+  abortShutdown();
+  await mainDone;
+}

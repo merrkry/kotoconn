@@ -23,10 +23,13 @@ async fn imports_files_packages_and_builtins_and_evaluates_shared_modules_once()
             import { state } from './lib/entry.ts';
             import { double } from 'typed';
             import { isIP } from 'node:net';
-            const again = await import('./lib/../lib/value.ts');
-            state.count++;
-            if (again.state !== state || again.state.count !== 1) throw Error('module cache');
-            if (double(21) !== 42 || isIP('::1') !== 6) throw Error('imports');
+            export default async function (daemon) {
+                const again = await import('./lib/../lib/value.ts');
+                state.count++;
+                if (again.state !== state || again.state.count !== 1) throw Error('module cache');
+                if (double(21) !== 42 || isIP('::1') !== 6) throw Error('imports');
+                await daemon.serve();
+            }
         "#,
         ),
     ])
@@ -40,28 +43,31 @@ async fn typescript_semantics_survive_transpilation() {
         r#"
         import type { Missing } from './types-only.ts';
         enum Stage { Ready = 42 }
-        const events: string[] = [];
-        class Service {
-            constructor(readonly value: number) {}
-            async run<T>(input: T): Promise<T> {
-                events.push('start');
-                try {
-                    if (await Promise.resolve(this.value) !== Stage.Ready) throw Error('constructor');
-                    events.push('resume');
-                    await Promise.reject(new Error('expected'));
-                } catch (error: unknown) {
-                    if (!(error instanceof Error) || error.message !== 'expected') throw error;
-                    events.push('catch');
-                    return input;
-                } finally {
-                    events.push('finally');
+        export default async function (daemon) {
+            const events: string[] = [];
+            class Service {
+                constructor(readonly value: number) {}
+                async run<T>(input: T): Promise<T> {
+                    events.push('start');
+                    try {
+                        if (await Promise.resolve(this.value) !== Stage.Ready) throw Error('constructor');
+                        events.push('resume');
+                        await Promise.reject(new Error('expected'));
+                    } catch (error: unknown) {
+                        if (!(error instanceof Error) || error.message !== 'expected') throw error;
+                        events.push('catch');
+                        return input;
+                    } finally {
+                        events.push('finally');
+                    }
                 }
             }
+            const pending = new Service(Stage.Ready).run<string>('result' as Missing & string);
+            events.push('caller');
+            if (await pending !== 'result') throw Error('wrong return value');
+            if (events.join(',') !== 'start,caller,resume,catch,finally') throw Error(events.join(','));
+            await daemon.serve();
         }
-        const pending = new Service(Stage.Ready).run<string>('result' as Missing & string);
-        events.push('caller');
-        if (await pending !== 'result') throw Error('wrong return value');
-        if (events.join(',') !== 'start,caller,resume,catch,finally') throw Error(events.join(','));
     "#,
     )
     .await;
@@ -78,7 +84,7 @@ async fn propagates_module_resolution_syntax_and_execution_errors() {
             "job failed",
         ),
         (
-            "queueMicrotask(() => { throw new Error('task failed'); });",
+            "export default async function (daemon) { queueMicrotask(() => { throw new Error('task failed'); }); await daemon.serve(); }",
             "uncaught exception during startup",
         ),
     ] {

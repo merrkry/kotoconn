@@ -41,11 +41,16 @@ pub trait Resources: Send + Sync + 'static {
     /// Abort the resource. Closing a closed resource does nothing.
     fn close(&self, id: ResourceId) -> Result<(), String>;
 
-    /// Stop admission and abort the remaining work after `timeout`.
-    fn drain(&self, id: ResourceId, timeout: std::time::Duration) -> Result<(), String>;
+    /// Stop admission and abort remaining work after `timeout`, if given.
+    fn drain(&self, id: ResourceId, timeout: Option<std::time::Duration>) -> Result<(), String>;
 
     /// Completes once the resource has closed and released its native state.
     fn released(&self, id: ResourceId) -> NativeFuture<()>;
+
+    /// Non-unique label for a live resource, if one was configured.
+    fn label(&self, _id: ResourceId) -> Option<String> {
+        None
+    }
 
     /// Ends early when the outbound closes or drains.
     fn probe(
@@ -77,15 +82,16 @@ impl From<napi::Error> for Error {
 pub struct Script {
     executor: watch::Receiver<Option<Executor>>,
     ready: watch::Receiver<Option<Result<(), Error>>>,
+    done: watch::Receiver<Option<Result<(), Error>>>,
     finished: watch::Receiver<Option<Result<(), Error>>>,
     stop: Arc<kotoconn_node::Stop>,
     stopping: Arc<AtomicBool>,
 }
 
 impl Script {
-    /// Starts the environment and evaluates the entry module, a file that may import
-    /// other files, packages and Node.js built-in modules. Native work started by the
-    /// policy runs on the current Tokio runtime.
+    /// Starts the environment and runs the entry module's default export, a file that
+    /// may import other files, packages and Node.js built-in modules. Native work
+    /// started by the policy runs on the current Tokio runtime.
     pub fn start(entry: &Path, resources: Arc<dyn Resources>) -> Result<Self, Error> {
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(|error| Error(format!("policy needs a Tokio runtime: {error}")))?;
@@ -106,17 +112,24 @@ impl Script {
         Ok(Self {
             executor: started.executor,
             ready: started.ready,
+            done: started.done,
             finished: started.finished,
             stop,
             stopping,
         })
     }
 
-    /// Completes once the entry module, including top-level await, and every resource
-    /// creation started until then have settled. An unhandled rejection or uncaught
-    /// exception before then fails startup. Handler calls may run meanwhile.
+    /// Completes once the entry function calls `daemon.ready()` or `daemon.serve()`.
+    /// Failing or returning before then, or an unhandled rejection or uncaught exception
+    /// before readiness, fails startup. Handler calls may run meanwhile.
     pub async fn ready(&self) -> Result<(), Error> {
         settled(&self.ready).await
+    }
+
+    /// Completes once the entry function settles. Fails if it rejects during normal
+    /// execution (outside shutdown).
+    pub async fn done(&self) -> Result<(), Error> {
+        settled(&self.done).await
     }
 
     pub async fn route(
@@ -127,7 +140,11 @@ impl Script {
         let protocol = flow.protocol;
         let decision: native::Decision = self
             .call_handler(handler.id(), move |env| {
-                data::SessionInfo::from(flow).into_js(env)
+                let mut session = data::SessionInfo::from(flow);
+                session.inbound.label = Host::get(env)?
+                    .resources
+                    .label(session.inbound.value.into());
+                session.into_js(env)
             })
             .await?;
 
@@ -168,26 +185,11 @@ impl Script {
         Ok(result.value)
     }
 
-    /// Starts policy shutdown: abort `shutdown_signal`, then run shutdown hooks one at
-    /// a time, newest first. A failed hook is logged and the next one still runs.
-    /// Handler calls may run concurrently, and hooks they register meanwhile run too.
+    /// Starts policy shutdown: aborts `daemon.signal` (resolving `daemon.stopped`) and
+    /// waits for the entry function to finish unwinding. Handler calls may run concurrently.
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.call(|env, host, reply| {
             host.shutdown(
-                env,
-                Box::new(move |_, result| {
-                    let _ = reply.send(result.map(drop).map_err(Error));
-                }),
-            );
-        })
-        .await
-    }
-
-    /// Reports the unhandled rejections and exceptions seen so far, which policy
-    /// can still handle until the event loop checks for immediates.
-    pub async fn finish(&self) -> Result<(), Error> {
-        self.call(|env, host, reply| {
-            host.finish(
                 env,
                 Box::new(move |_, result| {
                     let _ = reply.send(result.map(drop).map_err(Error));

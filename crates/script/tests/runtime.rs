@@ -16,8 +16,11 @@ const TIMEOUT: Duration = Duration::from_secs(3);
 async fn handler_results_convert_whether_returned_awaited_or_thrown() {
     let (script, recorder) = load(&format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        {}
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            {}
+            await daemon.serve();
+        }}
         "#,
         with_resolver(
             r#"async name => {
@@ -66,21 +69,24 @@ async fn handler_results_convert_whether_returned_awaited_or_thrown() {
 async fn native_references_cannot_be_manufactured() {
     let (script, recorder) = load(&format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        const outbound = await k.outbound({{via: k.host_network({{}}), resolve_server: () => [], protocol: k.direct_outbound({{}})}});
-        const rejects = (create, message) => {{
-            try {{ create(); }} catch (error) {{
-                if (String(error).includes(message)) return;
-                throw error;
-            }}
-            throw Error(`accepted: ${{message}}`);
-        }};
-        rejects(() => k.route({{ value: 1 }}, k.domain('example.com', 80)), 'outbound: expected Outbound');
-        rejects(() => k.route(k.ip('192.0.2.1'), k.domain('example.com', 80)), 'outbound: expected Outbound');
-        rejects(() => k.route(outbound, Object.create(k.domain('a.example', 80))), 'to: expected Endpoint');
-        rejects(() => k.timeout(-1), 'milliseconds: integer out of range');
-        rejects(() => k.http_inbound({{}}), 'options: listen: expected an object');
-        {}
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            const outbound = await daemon.outbound({{via: k.host_network({{}}), resolve_server: () => [], protocol: k.direct_outbound({{}})}});
+            const rejects = (create, message) => {{
+                try {{ create(); }} catch (error) {{
+                    if (String(error).includes(message)) return;
+                    throw error;
+                }}
+                throw Error(`accepted: ${{message}}`);
+            }};
+            rejects(() => k.route({{ value: 1 }}, k.domain('example.com', 80)), 'outbound: expected Outbound');
+            rejects(() => k.route(k.ip('192.0.2.1'), k.domain('example.com', 80)), 'outbound: expected Outbound');
+            rejects(() => k.route(outbound, Object.create(k.domain('a.example', 80))), 'to: expected Endpoint');
+            rejects(() => k.timeout(-1), 'milliseconds: integer out of range');
+            rejects(() => k.http_inbound({{}}), 'options: listen: expected an object');
+            {}
+            await daemon.serve();
+        }}
         "#,
         with_resolver("name => k.route(outbound, k.domain(name, 80))"),
     ))
@@ -89,7 +95,7 @@ async fn native_references_cannot_be_manufactured() {
         .created()
         .into_iter()
         .filter_map(|(_, config)| match config {
-            ResourceConfig::Outbound(outbound) => Some(outbound.resolve_server),
+            ResourceConfig::Outbound(outbound) => outbound.resolve_server,
             _ => None,
         })
         .nth(1)
@@ -106,9 +112,12 @@ async fn stopping_interrupts_running_javascript_and_fails_pending_calls() {
     let entered = directory.path().join("entered");
     let (script, recorder) = load(&format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
+        import * as k from '@kotoconn/bindings';
         import {{ writeFileSync }} from 'node:fs';
-        {}
+        export default async function (daemon) {{
+            {}
+            await daemon.serve();
+        }}
         "#,
         with_resolver(&format!(
             "() => {{ writeFileSync({entered:?}, ''); for (;;) {{}} }}"
@@ -141,8 +150,11 @@ async fn stopping_interrupts_running_javascript_and_fails_pending_calls() {
 async fn process_exit_stops_only_the_policy() {
     let (script, recorder) = load(&format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        {}
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            {}
+            await daemon.serve();
+        }}
         "#,
         with_resolver("() => process.exit(3)")
     ))
@@ -179,7 +191,7 @@ impl Resources for Gated {
         self.recorder.close(id)
     }
 
-    fn drain(&self, id: ResourceId, timeout: Duration) -> Result<(), String> {
+    fn drain(&self, id: ResourceId, timeout: Option<Duration>) -> Result<(), String> {
         self.recorder.drain(id, timeout)
     }
 
@@ -231,9 +243,12 @@ async fn stopping_cancels_native_work_that_policy_started() {
     let directory = resources::write(&[(
         "main.ts",
         r#"
-        import { kotoconn as k } from '@kotoconn/bindings';
-        const outbound = await k.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
-        k.probe(outbound, {target: k.domain('example.com', 80), timeout: k.timeout(1000)}).catch(() => {});
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {
+            const outbound = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
+            daemon.probe(outbound, {target: k.domain('example.com', 80), timeout: k.timeout(1000)}).catch(() => {});
+            await daemon.serve();
+        }
         "#,
     )]);
     let script = Script::start(&directory.join("main.ts"), resources.clone()).unwrap();

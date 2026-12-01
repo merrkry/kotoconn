@@ -35,3 +35,14 @@ pub enum ResourceConfig {
     DnsService(DnsServiceConfig),
     DnsListener(DnsListenerConfig),
 }
+
+impl ResourceConfig {
+    pub fn label(&self) -> Option<&str> {
+        match self {
+            Self::Inbound(config) => config.label.as_deref(),
+            Self::Outbound(config) => config.label.as_deref(),
+            Self::DnsService(config) => config.label.as_deref(),
+            Self::DnsListener(config) => config.label.as_deref(),
+        }
+    }
+}

@@ -1,28 +1,43 @@
-import { kotoconn as k } from "@kotoconn/bindings";
-import { lookup } from "@kotoconn/api";
+import {
+  domain,
+  host_network,
+  ip,
+  naive_inbound,
+  naive_outbound,
+  reject,
+  route,
+  socks5_inbound,
+  timeout,
+  type Daemon,
+} from "@kotoconn/bindings";
+import { lookup } from "node:dns/promises";
 
-const naive = await k.outbound({
-  via: k.host_network({}),
-  resolve_server: lookup,
-  protocol: k.naive_outbound({
-    server: k.domain("proxy.example.com", 443),
-    username: "user",
-    password: "replace-with-your-password",
-  }),
-});
-await k.inbound({
-  implementation: k.socks5_inbound({
-    listen: { address: k.ip("127.0.0.1"), port: 1080 },
-  }),
-  route: (flow) => (flow.protocol === "tcp" ? k.route(naive, flow.destination) : k.reject()),
-  udp_idle_timeout: k.timeout(30_000),
-});
+export default async function (daemon: Daemon) {
+  const naive = await daemon.outbound({
+    via: host_network({}),
+    resolve_server: async (name) => (await lookup(name, { all: true })).map((r) => ip(r.address)),
+    protocol: naive_outbound({
+      server: domain("proxy.example.com", 443),
+      username: "user",
+      password: "replace-with-your-password",
+    }),
+  });
+  await daemon.inbound({
+    implementation: socks5_inbound({
+      listen: { address: ip("127.0.0.1"), port: 1080 },
+    }),
+    route: (flow) => (flow.protocol === "tcp" ? route(naive, flow.destination) : reject()),
+    udp_idle_timeout: timeout(30_000),
+  });
+
+  await daemon.serve();
+}
 
 // For a server policy, supply PEM strings and create an inbound with this
 // implementation and a routing handler that selects your desired outbound.
 export function naiveServer(certificate: string, privateKey: string) {
-  return k.naive_inbound({
-    listen: { address: k.ip("0.0.0.0"), port: 443 },
+  return naive_inbound({
+    listen: { address: ip("0.0.0.0"), port: 443 },
     username: "user",
     password: "replace-with-your-password",
     certificate,

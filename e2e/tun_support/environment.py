@@ -250,53 +250,49 @@ def policy(
     outbound: str = "direct",
     auto_route: bool = False,
 ):
-    path.write_text(f"""import {{ kotoconn as k }} from '@kotoconn/bindings';
-import {{ lookup }} from '@kotoconn/api';
-const resolver = lookup;
-const direct = await k.outbound({{
-    via: k.host_network({{}}),
-    resolve_server: resolver,
-    protocol: k.direct_outbound({{}})
-}});
+    imports = "import * as k from '@kotoconn/bindings';\n"
+    if auto_route:
+        imports += "import { auto_route } from '@kotoconn/api';\n"
+
+    body = """const direct = await daemon.outbound({
+    via: k.host_network({}),
+    protocol: k.direct_outbound({})
+});
 const routing = flow => flow.protocol === 'udp'
     ? k.route_udp(direct) : k.route(direct, flow.destination);
-const tun = await k.inbound({{implementation: k.tun_inbound({{
-    name: '{NAME}', mtu: {mtu}, addresses: [
-    {{address: k.ip('192.0.2.1'), prefix: 30}},
-    {{address: k.ip('fd00::1'), prefix: 126}}
-]}}), route: routing, udp_idle_timeout: k.timeout({idle_ms})}});
-""")
+"""
+    tun_route = "routing"
     if outbound == "socks5":
-        source = path.read_text()
-        point = source.index("const tun = await k.inbound(")
-        relay = """await k.inbound({
+        body += """await daemon.inbound({
     implementation: k.socks5_inbound({listen: {
         address: k.ip('127.0.0.1'), port: 9100
     }}),
     route: routing, udp_idle_timeout: k.timeout(30000)
 });
-const proxy = await k.outbound({
-    via: k.host_network({}), resolve_server: resolver,
+const proxy = await daemon.outbound({
+    via: k.host_network({}),
     protocol: k.socks5_outbound({server: k.ip_endpoint(k.ip('127.0.0.1'), 9100)})
 });
 const tunRouting = flow => flow.protocol === 'udp'
     ? k.route_udp(proxy) : k.route(proxy, flow.destination);
 """
-        path.write_text(
-            source[:point]
-            + relay
-            + source[point:].replace("route: routing", "route: tunRouting")
-        )
+        tun_route = "tunRouting"
+
+    body += f"""const tun = await daemon.inbound({{implementation: k.tun_inbound({{
+    name: '{NAME}', mtu: {mtu}, addresses: [
+    {{address: k.ip('192.0.2.1'), prefix: 30}},
+    {{address: k.ip('fd00::1'), prefix: 126}}
+]}}), route: {tun_route}, udp_idle_timeout: k.timeout({idle_ms})}});
+"""
     if auto_route:
-        path.write_text(
-            path.read_text()
-            + f"""import {{ auto_route }} from '@kotoconn/api';
-await auto_route({{
+        body += f"""await using _routes = await auto_route({{
     interface: '{NAME}', inbound: tun, mark: 0x2022,
     table: {ROUTE_TABLE}, priority: {ROUTE_PRIORITIES[0]},
+    signal: daemon.signal,
 }});
 """
-        )
+    body += "await daemon.serve();\n"
+    path.write_text(f"{imports}export default async function (daemon) {{\n{body}}}\n")
 
 
 class Process:

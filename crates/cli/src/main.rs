@@ -26,7 +26,7 @@ enum Command {
         /// TypeScript or JavaScript entry module.
         #[arg(short, long)]
         config: PathBuf,
-        /// Seconds to run shutdown hooks and drain accepted work.
+        /// Seconds to dispose policy resources and drain accepted work.
         #[arg(long, default_value_t = 30)]
         shutdown_timeout: u64,
     },
@@ -97,8 +97,12 @@ async fn run(Cli { command, .. }: Cli, signals: signals::Blocked) -> Result<()> 
                     "daemon ready"
                 );
 
-                daemon.wait().await?;
-                bail!("policy worker stopped unexpectedly");
+                let shutdown = daemon.wait().await?;
+                if shutdown == Shutdown::TimedOut {
+                    bail!("shutdown deadline exceeded; remaining policy work was cancelled");
+                }
+                tracing::info!(event = "daemon_stopped", "daemon stopped");
+                Ok(())
             };
             tokio::select! {
                 biased;

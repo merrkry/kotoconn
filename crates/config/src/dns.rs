@@ -21,6 +21,9 @@ pub struct DnsUpstreamConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
 pub struct DnsServiceConfig {
+    /// Non-unique human-readable label for logs and diagnostics.
+    #[ts(optional)]
+    pub label: Option<String>,
     pub upstream: DnsUpstreamConfig,
     pub outbound: OutboundId,
     /// Zero disables the service's TTL cache.
@@ -31,6 +34,9 @@ pub struct DnsServiceConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
 pub struct DnsListenerConfig {
+    /// Non-unique human-readable label for logs and diagnostics.
+    #[ts(optional)]
+    pub label: Option<String>,
     #[ts(type = "SocketAddr")]
     pub listen: SocketAddr,
     pub protocols: Vec<TransportProtocol>,

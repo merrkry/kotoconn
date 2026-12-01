@@ -2,7 +2,6 @@
 
 use crate::convert::{FromJs, IntoJs, Result, Undefined, invalid};
 use crate::executor::Executor;
-use crate::handler::Callback;
 use crate::host::{Bootstrap, Host};
 use crate::{Error, Resources};
 use napi::{
@@ -43,6 +42,7 @@ struct Startup {
     runtime: tokio::runtime::Handle,
     executor: watch::Sender<Option<Executor>>,
     ready: Outcome,
+    done: Outcome,
 }
 
 /// Environments that have not called `start` yet, by the ID in their arguments.
@@ -60,6 +60,7 @@ pub(crate) struct Launch {
 pub(crate) struct Started {
     pub executor: watch::Receiver<Option<Executor>>,
     pub ready: watch::Receiver<Option<std::result::Result<(), Error>>>,
+    pub done: watch::Receiver<Option<std::result::Result<(), Error>>>,
     pub finished: watch::Receiver<Option<std::result::Result<(), Error>>>,
 }
 
@@ -69,6 +70,7 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
 
     let (executor, executor_receiver) = watch::channel(None);
     let (ready, ready_receiver) = watch::channel(None);
+    let (done, done_receiver) = watch::channel(None);
     let (finished, finished_receiver) = watch::channel(None);
     starting().insert(
         id,
@@ -77,6 +79,7 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
             runtime: launch.runtime,
             executor,
             ready: ready.clone(),
+            done: done.clone(),
         },
     );
 
@@ -117,6 +120,13 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
                 }
                 unset
             });
+            done.send_if_modified(|done| {
+                let unset = done.is_none();
+                if unset {
+                    *done = Some(result.clone());
+                }
+                unset
+            });
             finished.send_replace(Some(result));
         });
 
@@ -127,6 +137,7 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
     Ok(Started {
         executor: executor_receiver,
         ready: ready_receiver,
+        done: done_receiver,
         finished: finished_receiver,
     })
 }
@@ -177,7 +188,6 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     let bootstrap = Bootstrap {
         invoke: crate::convert::property(env, &options, "invoke")?,
         shutdown: crate::convert::property(env, &options, "shutdown")?,
-        finish: crate::convert::property(env, &options, "finish")?,
     };
     let executor = Executor::new(env)?;
     let host = Rc::new(Host::new(
@@ -188,8 +198,11 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     ));
     env.set_instance_data(host.clone(), (), |_| {})?;
 
-    let mut kotoconn = Object::new(env)?;
-    crate::host::install(env, &mut kotoconn, &host)?;
+    let mut exports = Object::new(env)?;
+    crate::host::install_exports(env, &mut exports, &host)?;
+
+    let mut daemon = Object::new(env)?;
+    crate::host::install_daemon(env, &mut daemon, &host)?;
 
     let mut internal = Object::new(env)?;
     let api = API.clone().map_err(invalid)?;
@@ -209,6 +222,23 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
             let unset = ready.is_none();
             if unset {
                 *ready = Some(
+                    failure
+                        .clone()
+                        .map_or(Ok(()), |failure| Err(Error(failure))),
+                );
+            }
+            unset
+        });
+        Ok(Undefined.into_js(env)?.raw())
+    })?;
+
+    let done = startup.done;
+    add(env, &mut internal, "done", move |env, context| {
+        let failure: Option<String> = crate::api::argument(context, 0, "failure")?;
+        done.send_if_modified(|done| {
+            let unset = done.is_none();
+            if unset {
+                *done = Some(
                     failure
                         .clone()
                         .map_or(Ok(()), |failure| Err(Error(failure))),
@@ -239,55 +269,16 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
         match kind.as_str() {
             "rejection" => tracing::warn!(target: "policy", %reason, "unhandled promise rejection"),
             "exception" => tracing::error!(target: "policy", %reason, "uncaught exception"),
-            _ => tracing::error!(error = %reason, "shutdown hook failed"),
+            _ => {
+                tracing::error!(target: "policy", error = %reason, "policy failed while shutting down")
+            }
         }
         Ok(Undefined.into_js(env)?.raw())
     })?;
 
-    let counting = host.clone();
-    add(env, &mut internal, "creations_pending", move |env, _| {
-        Ok((counting.creations_pending() as f64).into_js(env)?.raw())
-    })?;
-
-    let waiting = host.clone();
-    add(
-        env,
-        &mut internal,
-        "on_creations_settled",
-        move |env, context| {
-            let callback: Callback = crate::api::argument(context, 0, "callback")?;
-            waiting.on_creations_settled(env, callback)?;
-            Ok(Undefined.into_js(env)?.raw())
-        },
-    )?;
-
-    let hooks = host.clone();
-    add(env, &mut internal, "next_shutdown_hook", move |env, _| {
-        Ok(hooks.next_shutdown_hook(env)?.raw())
-    })?;
-
-    let mut processes = Object::new(env)?;
-    for (name, action) in [
-        ("started", Host::program_started as fn(&Host, i32)),
-        ("exited", Host::program_exited),
-        ("kill", Host::kill_program),
-    ] {
-        let host = host.clone();
-        add(env, &mut processes, name, move |env, context| {
-            // A program that failed to spawn has no process ID.
-            let pid: Option<f64> = crate::api::argument(context, 0, "pid")?;
-            if let Some(pid) =
-                pid.filter(|pid| pid.fract() == 0.0 && *pid >= 1.0 && *pid <= f64::from(i32::MAX))
-            {
-                action(&host, pid as i32);
-            }
-            Ok(Undefined.into_js(env)?.raw())
-        })?;
-    }
-    internal.set_named_property("processes", processes)?;
-
     let mut started = Object::new(env)?;
-    started.set_named_property("kotoconn", kotoconn)?;
+    started.set_named_property("exports", exports)?;
+    started.set_named_property("daemon", daemon)?;
     started.set_named_property("internal", internal)?;
 
     startup.executor.send_replace(Some(executor));

@@ -64,18 +64,23 @@ js_string_enum! {
 #[derive(TS)]
 #[ts(as = "config::OutboundConfig")]
 pub(crate) struct OutboundConfig {
+    pub label: Option<String>,
     pub via: OutboundVia,
-    pub resolve_server: ResolvePolicy,
+    pub resolve_server: Option<ResolvePolicy>,
     pub protocol: OutboundProtocol,
 }
 
-js_object!(from; OutboundConfig { via, resolve_server, protocol });
+js_object!(from; OutboundConfig { label, via, resolve_server, protocol });
 
 impl OutboundConfig {
     pub fn register(self, host: &Host) -> Result<config::OutboundConfig> {
         Ok(config::OutboundConfig {
+            label: self.label,
             via: self.via.into(),
-            resolve_server: host.register(self.resolve_server.callback)?,
+            resolve_server: self
+                .resolve_server
+                .map(|handler| host.register(handler.callback))
+                .transpose()?,
             protocol: self.protocol.into(),
         })
     }
@@ -113,17 +118,19 @@ js_object!(from; HostNetworkConfig { mark, interface });
 #[derive(TS)]
 #[ts(as = "config::InboundConfig")]
 pub(crate) struct InboundConfig {
+    pub label: Option<String>,
     pub route: RoutePolicy,
     pub sniff: Option<SniffConfig>,
     pub udp_idle_timeout: Timeout,
     pub implementation: InboundImpl,
 }
 
-js_object!(from; InboundConfig { route, sniff, udp_idle_timeout, implementation });
+js_object!(from; InboundConfig { label, route, sniff, udp_idle_timeout, implementation });
 
 impl InboundConfig {
     pub fn register(self, host: &Host) -> Result<config::InboundConfig> {
         Ok(config::InboundConfig {
+            label: self.label,
             route: host.register(self.route.callback)?,
             sniff: self.sniff.map(Into::into),
             udp_idle_timeout: self.udp_idle_timeout.into(),
@@ -145,17 +152,19 @@ js_object!(from; DnsUpstreamConfig { protocol, server });
 #[derive(TS)]
 #[ts(as = "config::DnsServiceConfig")]
 pub(crate) struct DnsServiceConfig {
+    pub label: Option<String>,
     pub upstream: DnsUpstreamConfig,
     pub outbound: Outbound,
     pub cache_capacity: Capacity,
     pub timeout: Timeout,
 }
 
-js_object!(from; DnsServiceConfig { upstream, outbound, cache_capacity, timeout });
+js_object!(from; DnsServiceConfig { label, upstream, outbound, cache_capacity, timeout });
 
 impl From<DnsServiceConfig> for config::DnsServiceConfig {
     fn from(value: DnsServiceConfig) -> Self {
         Self {
+            label: value.label,
             upstream: value.upstream.into(),
             outbound: value.outbound.value,
             cache_capacity: value.cache_capacity.0,
@@ -167,16 +176,18 @@ impl From<DnsServiceConfig> for config::DnsServiceConfig {
 #[derive(TS)]
 #[ts(as = "config::DnsListenerConfig")]
 pub(crate) struct DnsListenerConfig {
+    pub label: Option<String>,
     pub listen: SocketAddr,
     pub protocols: Vec<TransportProtocol>,
     pub answer: DnsPolicy,
 }
 
-js_object!(from; DnsListenerConfig { listen, protocols, answer });
+js_object!(from; DnsListenerConfig { label, listen, protocols, answer });
 
 impl DnsListenerConfig {
     pub fn register(self, host: &Host) -> Result<config::DnsListenerConfig> {
         Ok(config::DnsListenerConfig {
+            label: self.label,
             listen: self.listen.into(),
             protocols: self.protocols.into_iter().map(Into::into).collect(),
             answer: host.register(self.answer.callback)?,

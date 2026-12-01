@@ -59,6 +59,53 @@ pub(crate) use js_class;
     [Outbound] [config::OutboundId] [ts(as = "config::OutboundId")];
     [Inbound] [config::InboundId] [ts(as = "config::InboundId")];
     [DnsServiceRef] [config::DnsServiceId] [ts(as = "config::DnsServiceId")];
+)]
+#[napi]
+#[derive(Clone, TS)]
+#[TypeScript]
+pub struct Wrapper {
+    pub(crate) value: Native,
+    pub(crate) label: Option<String>,
+}
+
+#[duplicate::duplicate_item(
+    Wrapper Native;
+    [Outbound] [config::OutboundId];
+    [Inbound] [config::InboundId];
+    [DnsServiceRef] [config::DnsServiceId];
+)]
+impl Wrapper {
+    pub(crate) fn new(value: Native, label: Option<String>) -> Self {
+        Self { value, label }
+    }
+}
+
+#[duplicate::duplicate_item(
+    Wrapper Native;
+    [Outbound] [config::OutboundId];
+    [Inbound] [config::InboundId];
+    [DnsServiceRef] [config::DnsServiceId];
+)]
+impl From<Native> for Wrapper {
+    fn from(value: Native) -> Self {
+        Self { value, label: None }
+    }
+}
+
+#[duplicate::duplicate_item(
+    Wrapper Native;
+    [Outbound] [config::OutboundId];
+    [Inbound] [config::InboundId];
+    [DnsServiceRef] [config::DnsServiceId];
+)]
+impl From<Wrapper> for Native {
+    fn from(wrapper: Wrapper) -> Self {
+        wrapper.value
+    }
+}
+
+#[duplicate::duplicate_item(
+    Wrapper Native TypeScript;
     [InboundImpl] [config::InboundImpl] [ts(as = "config::InboundImpl")];
     [OutboundProtocol] [config::OutboundProtocol] [ts(as = "config::OutboundProtocol")];
     [HostNetwork] [config::HostNetworkConfig] [ts(type = "{ readonly __brand: unique symbol }")];
@@ -287,7 +334,8 @@ impl IntoJs for Bytes {
 #[derive(TS)]
 pub(crate) struct DrainOptions {
     /// Accepted work that has not finished by then is aborted.
-    pub timeout: Timeout,
+    #[ts(optional)]
+    pub timeout: Option<Timeout>,
 }
 
 js_object!(from; DrainOptions { timeout });
@@ -318,6 +366,19 @@ js_object!(into; ProbeResult { latency, response });
 #[duplicate::duplicate_item(Kind; [Outbound]; [Inbound]; [DnsServiceRef];)]
 #[napi]
 impl Kind {
+    #[napi(getter)]
+    pub fn id(&self) -> f64 {
+        self.value.0.get() as f64
+    }
+
+    #[napi(getter)]
+    pub fn label(&self) -> Either<String, ()> {
+        match &self.label {
+            Some(label) => Either::A(label.clone()),
+            None => Either::B(()),
+        }
+    }
+
     #[napi]
     pub fn equals(&self, other: &Kind) -> bool {
         self.value == other.value
@@ -332,11 +393,18 @@ impl Kind {
     }
 
     #[napi]
-    pub fn drain(&self, env: Env, options: Unknown<'_>) -> Result<()> {
-        let options = DrainOptions::from_js(&env, options)?;
+    pub fn drain(&self, env: Env, options: Option<Unknown<'_>>) -> Result<()> {
+        let timeout = match options {
+            Some(value) if value.get_type()? != napi::ValueType::Undefined => {
+                DrainOptions::from_js(&env, value)?
+                    .timeout
+                    .map(|timeout| timeout.value)
+            }
+            _ => None,
+        };
         Host::get(&env)?
             .resources
-            .drain(self.value.into(), options.timeout.value)
+            .drain(self.value.into(), timeout)
             .map_err(invalid)
     }
 

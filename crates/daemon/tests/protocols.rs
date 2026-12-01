@@ -50,19 +50,20 @@ async fn daemon() -> Result<Daemon> {
 async fn daemon_with_idle(idle: u32) -> Result<Daemon> {
     let source = format!(
         r#"
-        import {{ kotoconn as k }} from '@kotoconn/bindings';
-        import {{ lookup }} from '@kotoconn/api';
-        const resolver = lookup;
-        const direct = await k.outbound({{ via: k.host_network({{}}), resolve_server: resolver, protocol: k.direct_outbound({{}}) }});
-        const inbounds = [];
-        const routing = flow => {{
-            if (!inbounds.some(inbound => flow.inbound.equals(inbound))) throw Error('unknown inbound');
-            if (!flow.source.address.is_loopback() || flow.source.port === 0) throw Error('missing source');
-            return flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, flow.destination);
-        }};
-        const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
-        for (const implementation of [k.http_inbound({{listen}}), k.socks5_inbound({{listen}}), k.shadowsocks2022_inbound({{listen, password: '{KEY}'}}), k.hysteria2_inbound({{listen, password: '{KEY}', certificate: {certificate:?}, private_key: {private_key:?}, obfs_password: 'salamander-test'}})]) {{
-            inbounds.push(await k.inbound({{ implementation, route: routing, udp_idle_timeout: k.timeout({idle}) }}));
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            const direct = await daemon.outbound({{ via: k.host_network({{}}), protocol: k.direct_outbound({{}}) }});
+            const inbounds = [];
+            const routing = flow => {{
+                if (!inbounds.some(inbound => flow.inbound.equals(inbound))) throw Error('unknown inbound');
+                if (!flow.source.address.is_loopback() || flow.source.port === 0) throw Error('missing source');
+                return flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, flow.destination);
+            }};
+            const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
+            for (const implementation of [k.http_inbound({{listen}}), k.socks5_inbound({{listen}}), k.shadowsocks2022_inbound({{listen, password: '{KEY}'}}), k.hysteria2_inbound({{listen, password: '{KEY}', certificate: {certificate:?}, private_key: {private_key:?}, obfs_password: 'salamander-test'}})]) {{
+                inbounds.push(await daemon.inbound({{ implementation, route: routing, udp_idle_timeout: k.timeout({idle}) }}));
+            }}
+            await daemon.serve();
         }}
     "#,
         certificate = hysteria_certificate().cert.pem(),
@@ -553,20 +554,24 @@ async fn capability_checks_and_udp_policy_contract_reject_invalid_requests() -> 
             .await
             .err()
             .expect("TCP-only carrier must reject UDP");
-        assert!(error.to_string().contains("carrier lacks required capabilities"), "{error:#}");
+        assert!(
+            error
+                .to_string()
+                .contains("carrier lacks required capabilities"),
+            "{error:#}"
+        );
         let source = r#"
-            import { kotoconn as k } from '@kotoconn/bindings';
-            import { lookup } from '@kotoconn/api';
-            const resolver = lookup;
-            const d = await k.outbound({via: k.host_network({}), resolve_server: resolver, protocol: k.direct_outbound({})});
-            await k.inbound({
-                implementation: k.http_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
-                route: flow => k.route(d, flow.destination), udp_idle_timeout: k.timeout(1000),
-            });
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {
+                const d = await daemon.outbound({via: k.host_network({}), protocol: k.direct_outbound({})});
+                await daemon.inbound({
+                    implementation: k.http_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
+                    route: flow => k.route(d, flow.destination), udp_idle_timeout: k.timeout(1000),
+                });
+                await daemon.serve();
+            }
         "#;
-        let daemon = Daemon::start(policy::entry(source), Duration::from_secs(1),
-        )
-        .await?;
+        let daemon = Daemon::start(policy::entry(source), Duration::from_secs(1)).await?;
         let (inbound, handler) = daemon
             .resources()
             .into_iter()
@@ -594,7 +599,8 @@ async fn capability_checks_and_udp_policy_contract_reject_invalid_requests() -> 
         scope.close();
         scope.wait().await;
         Ok::<_, anyhow::Error>(())
-    }).await??;
+    })
+    .await??;
     Ok(())
 }
 
@@ -652,26 +658,29 @@ async fn routing_metadata_identifies_inbound_and_tcp_udp_sources() -> Result<()>
         let udp = UdpSocket::bind("127.0.0.1:0").await?;
         let udp_port = udp.local_addr()?.port();
         let source = format!(r#"
-            import {{ kotoconn as k }} from '@kotoconn/bindings';
-            const resolve = () => [];
-            const direct = await k.outbound({{ via: k.host_network({{}}), resolve_server: resolve, protocol: k.direct_outbound({{}}) }});
-            const routing = flow => {{
-                if (!flow.inbound.equals(inbound) || flow.inbound.equals(other)) throw Error('wrong inbound');
-                const port = flow.protocol === 'tcp' ? {tcp_port} : {udp_port};
-                if (!flow.source.address.equals(k.ip('127.0.0.1')) || flow.source.port !== port) {{
-                    throw Error('wrong source endpoint');
-                }}
-                return flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, flow.destination);
-            }};
-            const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
-            const inbound = await k.inbound({{
-                implementation: k.socks5_inbound({{ listen }}), route: routing,
-                udp_idle_timeout: k.timeout(10000)
-            }});
-            const other = await k.inbound({{
-                implementation: k.http_inbound({{ listen }}), route: routing,
-                udp_idle_timeout: k.timeout(10000)
-            }});
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {{
+                const resolve = () => [];
+                const direct = await daemon.outbound({{ via: k.host_network({{}}), resolve_server: resolve, protocol: k.direct_outbound({{}}) }});
+                const routing = flow => {{
+                    if (!flow.inbound.equals(inbound) || flow.inbound.equals(other)) throw Error('wrong inbound');
+                    const port = flow.protocol === 'tcp' ? {tcp_port} : {udp_port};
+                    if (!flow.source.address.equals(k.ip('127.0.0.1')) || flow.source.port !== port) {{
+                        throw Error('wrong source endpoint');
+                    }}
+                    return flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, flow.destination);
+                }};
+                const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
+                const inbound = await daemon.inbound({{
+                    implementation: k.socks5_inbound({{ listen }}), route: routing,
+                    udp_idle_timeout: k.timeout(10000)
+                }});
+                const other = await daemon.inbound({{
+                    implementation: k.http_inbound({{ listen }}), route: routing,
+                    udp_idle_timeout: k.timeout(10000)
+                }});
+                await daemon.serve();
+            }}
         "#);
         let daemon = Daemon::start(policy::entry(source), Duration::from_secs(1),
         ).await?;

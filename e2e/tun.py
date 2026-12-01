@@ -185,7 +185,7 @@ def auto_route(args: argparse.Namespace):
         {family: [("default", NAME)] for family in ("-4", "-6")},
     )
 
-    # A killed daemon skips its shutdown hooks and leaves the rules behind.
+    # A killed daemon skips policy unwinding and leaves the rules behind.
     daemon = Daemon(
         args.binary, args.output / "auto-route-killed", 1500, auto_route=True
     )

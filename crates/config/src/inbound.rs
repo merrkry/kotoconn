@@ -26,6 +26,9 @@ pub struct InboundId(pub NonZeroU64);
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
 pub struct InboundConfig {
+    /// Non-unique human-readable label for logs and diagnostics.
+    #[ts(optional)]
+    pub label: Option<String>,
     #[ts(type = "RoutePolicy")]
     pub route: RoutePolicy,
     #[ts(optional)]

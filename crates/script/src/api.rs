@@ -14,12 +14,65 @@ use ts_rs::TS;
 /// arguments, converted in order. A missing argument converts from `undefined`.
 macro_rules! api {
     (
-        $interface:ident {
+        exports ($install:ident, $declaration:ident) {
+            $(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
+        }
+    ) => {
+        crate::api::api_install!($install {
+            $(fn $name($host, $env $(, $arg: $ty)*) -> $ret $body)*
+        });
+
+        pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
+            let functions: Vec<String> = vec![$({
+                let args: Vec<String> = vec![$(
+                    format!("{}: {}", stringify!($arg), <$ty as ts_rs::TS>::name(cfg))
+                ),*];
+                format!(
+                    "export declare function {}({}): {};",
+                    stringify!($name),
+                    args.join(", "),
+                    <$ret as ts_rs::TS>::name(cfg),
+                )
+            }),*];
+
+            format!("{}\n", functions.join("\n"))
+        }
+    };
+    (
+        interface $interface:ident ($install:ident, $declaration:ident) {
+            $(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
+        }
+    ) => {
+        crate::api::api_install!($install {
+            $(fn $name($host, $env $(, $arg: $ty)*) -> $ret $body)*
+        });
+
+        pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
+            let methods: Vec<String> = vec![$({
+                let args: Vec<String> = vec![$(
+                    format!("{}: {}", stringify!($arg), <$ty as ts_rs::TS>::name(cfg))
+                ),*];
+                format!(
+                    "{}({}): {};",
+                    stringify!($name),
+                    args.join(", "),
+                    <$ret as ts_rs::TS>::name(cfg),
+                )
+            }),*];
+
+            format!("export interface {} {{\n  {}\n}}\n", stringify!($interface), methods.join("\n  "))
+        }
+    };
+}
+
+macro_rules! api_install {
+    (
+        $install:ident {
             $(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
         }
     ) => {
         /// Adds the functions to `object`, bound to `host`.
-        pub(crate) fn install(
+        pub(crate) fn $install(
             env: &napi::Env,
             object: &mut napi::bindgen_prelude::Object<'_>,
             host: &std::rc::Rc<Host>,
@@ -46,21 +99,11 @@ macro_rules! api {
             })*
             Ok(())
         }
-
-        pub(crate) fn declaration(cfg: &ts_rs::Config) -> String {
-            let methods: Vec<String> = vec![$({
-                let args: Vec<String> = vec![$(
-                    format!("{}: {}", stringify!($arg), <$ty as ts_rs::TS>::name(cfg))
-                ),*];
-                format!("{}({}): {};", stringify!($name), args.join(", "), <$ret as ts_rs::TS>::name(cfg))
-            }),*];
-
-            format!("export interface {} {{ {} }}\n", stringify!($interface), methods.join("\n"))
-        }
     };
 }
 
 pub(crate) use api;
+pub(crate) use api_install;
 
 pub(crate) fn argument<T: FromJs>(
     context: &FunctionCallContext<'_>,

@@ -283,7 +283,15 @@ impl Request {
 
     #[napi(getter)]
     pub fn inbound(&self, env: Env) -> Result<sys::napi_value> {
-        let inbound: Option<Inbound> = self.info.map(|info| info.inbound.into());
+        let inbound: Option<Inbound> = match self.info {
+            Some(info) => {
+                let label = crate::host::Host::get(&env)?
+                    .resources
+                    .label(info.inbound.into());
+                Some(Inbound::new(info.inbound, label))
+            }
+            None => None,
+        };
         Ok(inbound.into_js(&env)?.raw())
     }
 

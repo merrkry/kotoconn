@@ -35,8 +35,8 @@ pub enum Error {
     Closed,
     #[error("policy: {0}")]
     Script(String),
-    #[error("policy worker: {0}")]
-    Worker(String),
+    #[error("policy runtime: {0}")]
+    Runtime(String),
 }
 
 impl From<kotoconn_script::Error> for Error {
@@ -106,21 +106,21 @@ impl Policy {
     }
 }
 
-/// Owns the policy worker and the resources policy creates. Keep this alive while
+/// Owns the policy runtime and the resources policy creates. Keep this alive while
 /// native components use its Policy. Explicit shutdown drains calls and resources;
 /// dropping the owner requests immediate cancellation.
 pub struct Daemon {
     policy: Policy,
-    worker: Worker,
+    runner: Runner,
     resources: Arc<Manager>,
     readiness: watch::Receiver<Option<Result<(), Error>>>,
 }
 
-// Shutdown phases: `shutdown` starts the deadline and runs policy shutdown hooks
-// while admission stays open; the worker then cancels `stopping`, which closes
+// Shutdown phases: `shutdown` starts the deadline and unwinds the policy entry function
+// while admission stays open; the serve task then cancels `stopping`, which closes
 // admission and drains entry points and policy calls, after which `calls` lets the
 // resources that serve them drain; `force` aborts whatever is left.
-struct Worker {
+struct Runner {
     shutdown: CancellationToken,
     stopping: CancellationToken,
     force: CancellationToken,
@@ -143,14 +143,14 @@ impl Daemon {
         Ok(daemon)
     }
 
-    /// Start loading a policy and return its owner before evaluation finishes.
+    /// Start loading a policy and return its owner before `daemon.ready()` settles.
     /// Use `wait_ready` to observe startup and `stop` to request shutdown during it.
     /// Must run inside a Tokio multi-thread runtime.
     pub fn launch(path: impl AsRef<Path>, shutdown_timeout: Duration) -> Result<Self, Error> {
-        let runtime = Handle::try_current().map_err(|error| Error::Worker(error.to_string()))?;
+        let runtime = Handle::try_current().map_err(|error| Error::Runtime(error.to_string()))?;
 
         if runtime.runtime_flavor() != RuntimeFlavor::MultiThread {
-            return Err(Error::Worker(
+            return Err(Error::Runtime(
                 "a Tokio multi-thread runtime is required".into(),
             ));
         }
@@ -198,7 +198,7 @@ impl Daemon {
         );
 
         // The guard also stops startup if its caller drops the start future.
-        let worker = Worker {
+        let runner = Runner {
             shutdown: shutdown.clone(),
             stopping: stopping.clone(),
             force: force.clone(),
@@ -230,14 +230,14 @@ impl Daemon {
 
         Ok(Self {
             policy,
-            worker,
+            runner,
             resources,
             readiness,
         })
     }
 
-    /// Wait for policy evaluation and the initial resource creations to settle.
-    /// On startup failure, wait for shutdown before returning the error.
+    /// Wait for the policy entry function to signal readiness via `daemon.ready()` or
+    /// `daemon.serve()`. On startup failure, wait for shutdown before returning the error.
     pub async fn wait_ready(&self) -> Result<(), Error> {
         let mut readiness = self.readiness.clone();
         let result = readiness
@@ -300,10 +300,10 @@ impl Daemon {
         &self.policy
     }
 
-    /// Request shutdown without waiting for it. Policy shutdown hooks run first;
-    /// admission then stops and accepted work drains.
+    /// Request shutdown without waiting for it. Policy unwinds first while admission
+    /// stays open; admission then stops and accepted work drains.
     pub fn stop(&self) {
-        self.worker.shutdown.cancel();
+        self.runner.shutdown.cancel();
     }
 
     /// Idempotent; cancellation of this future does not cancel the shutdown request.
@@ -312,24 +312,24 @@ impl Daemon {
         self.wait().await
     }
 
-    /// Also reports worker and inbound failures before a shutdown request.
+    /// Also reports policy and inbound failures before a shutdown request.
     pub async fn wait(&self) -> Result<Shutdown, Error> {
-        // Resources drain while the policy worker finishes its outstanding handler
-        // calls. An inbound failure has already started the shutdown, so only a
-        // failed worker aborts the resources.
+        // Resources drain while the policy finishes its outstanding handler calls.
+        // An inbound failure has already started the shutdown, so only a failed
+        // policy aborts the resources.
         let policy = async {
-            let result = self.worker.wait().await;
+            let result = self.runner.wait().await;
             if result.is_err() {
-                self.worker.stopping.cancel();
-                self.worker.force.cancel();
+                self.runner.stopping.cancel();
+                self.runner.force.cancel();
             }
             result
         };
-        let (policy, ()) = tokio::join!(policy, self.worker.released.cancelled());
+        let (policy, ()) = tokio::join!(policy, self.runner.released.cancelled());
 
         let network = match self.resources.failure() {
             Some(error) => Err(Error::Network(error)),
-            None if self.worker.force.is_cancelled() => Ok(Shutdown::TimedOut),
+            None if self.runner.force.is_cancelled() => Ok(Shutdown::TimedOut),
             None => Ok(Shutdown::Drained),
         };
 
@@ -344,19 +344,19 @@ impl Daemon {
     }
 }
 
-impl Worker {
+impl Runner {
     async fn wait(&self) -> Result<Shutdown, Error> {
         let mut finished = self.finished.clone();
         let result = finished
             .wait_for(|result| result.is_some())
             .await
-            .map_err(|_| Error::Worker("thread exited without a result".into()))?;
+            .map_err(|_| Error::Runtime("policy task exited without a result".into()))?;
         // SAFETY: wait_for returns the value its predicate accepted, so it is Some.
         result.as_ref().expect("completion was checked").clone()
     }
 }
 
-impl Drop for Worker {
+impl Drop for Runner {
     fn drop(&mut self) {
         self.shutdown.cancel();
         self.stopping.cancel();
@@ -424,41 +424,47 @@ async fn serve(
     // SAFETY: `launch` set the script before spawning `serve`.
     let script = policy.script.get().expect("the script is set");
 
-    // Handlers can serve calls while the entry module evaluates, for example to
-    // resolve a server name for a connection that evaluation awaits.
+    // Policy startup settles when `daemon.ready()` / `daemon.serve()` runs, or when
+    // the entry function fails or exits before signaling readiness.
     let startup = async {
         let result = script.ready().await.map_err(Error::from);
         if let Err(error) = &result {
-            tracing::debug!(%error, "policy evaluation failed");
+            tracing::debug!(%error, "policy startup failed");
             shutdown.cancel();
         }
         let _ = ready.send(Some(result));
     };
 
-    // Hooks run while calls are still served, so they can rely on policy handlers
-    // and decide what to stop before the daemon drains the rest.
+    // Policy unwinds while calls are still served, so `await using` cleanups can
+    // rely on policy handlers and decide what to drain before the daemon drains the rest.
     let stopped = async {
-        shutdown.cancelled().await;
-        tracing::debug!("running policy shutdown hooks");
-        let hooks = script.shutdown().await.map_err(Error::from);
+        let exited = tokio::select! {
+            _ = shutdown.cancelled() => {
+                tracing::debug!("shutting down policy");
+                script.shutdown().await.map_err(Error::from)
+            }
+            done = script.done() => {
+                // Policy returned or failed on its own; start the shutdown deadline
+                // so draining remaining native resources stays bounded.
+                shutdown.cancel();
+                done.map_err(Error::from)
+            }
+        };
         stopping.cancel();
         policy.calls.close();
         policy.calls.wait().await;
-        // Errors from the last calls are reported before the environment stops.
-        if let Err(error) = script.finish().await {
-            tracing::debug!(%error, "reporting unhandled policy errors failed");
-        }
-        hooks
+        exited
     };
 
-    // A pending top-level await can outlive shutdown; it then never reports readiness.
+    // Shutdown can arrive before the entry function calls `daemon.ready()` or `daemon.serve()`.
     let serving = async {
         tokio::pin!(startup, stopped);
         let mut starting = true;
         loop {
             tokio::select! {
+                biased;
                 () = &mut startup, if starting => starting = false,
-                hooks = &mut stopped => return hooks,
+                exited = &mut stopped => return exited,
             }
         }
     };
@@ -470,10 +476,10 @@ async fn serve(
             stopping.cancel();
             Ok(Shutdown::TimedOut)
         }
+        result = serving => result.map(|()| Shutdown::Drained),
         result = script.finished() => Err(match result {
             Ok(()) => Error::Closed,
             Err(error) => error.into(),
         }),
-        result = serving => result.map(|()| Shutdown::Drained),
     }
 }

@@ -175,14 +175,17 @@ fn ip_endpoint(address: SocketAddr) -> String {
 
 async fn gateway(upstream: SocketAddr) -> Result<Daemon> {
     start(format!(r#"
-        import {{kotoconn as k}} from '@kotoconn/bindings';
-        let calls = 0;
-        const resolve = () => [k.ip(`192.0.2.${{calls}}`)];
-        const direct = await k.outbound({{via: k.host_network({{}}), resolve_server: resolve, protocol: k.direct_outbound({{}})}});
-        await k.inbound({{implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: 0}}}}), udp_idle_timeout: k.timeout(10000), route: flow => {{
-            calls++;
-            return flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, k.ip_endpoint(k.ip('{}'), {}));
-        }}}});
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            let calls = 0;
+            const resolve = () => [k.ip(`192.0.2.${{calls}}`)];
+            const direct = await daemon.outbound({{via: k.host_network({{}}), resolve_server: resolve, protocol: k.direct_outbound({{}})}});
+            await daemon.inbound({{implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: 0}}}}), udp_idle_timeout: k.timeout(10000), route: flow => {{
+                calls++;
+                return flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, k.ip_endpoint(k.ip('{}'), {}));
+            }}}});
+            await daemon.serve();
+        }}
     "#, upstream.ip(), upstream.port())).await
 }
 
@@ -208,25 +211,28 @@ fn source(
 ) -> String {
     format!(
         r#"
-        import {{kotoconn as k}} from '@kotoconn/bindings';
-        import {{dns_service, lookup}} from '@kotoconn/api';
-        let calls = 0;
-        const resolve = name => {{
-            if (name === 'stats') return [k.ip(`192.0.2.${{calls}}`)];
-            return lookup(name);
-        }};
-        const proxy = await k.outbound({{via: k.host_network({{}}), resolve_server: resolve, protocol: k.socks5_outbound({{server: k.ip_endpoint(k.ip('{}'), {})}})}});
-        const service = await dns_service({{outbound: proxy, upstream: {{protocol: '{protocol}', server: {server}}}, {cache} timeout: k.timeout({timeout})}});
-        const policy = async request => {{
-            calls++;
-            if (!request.inbound.equals(listener) || !request.source.address.is_loopback() || request.source.port === 0) throw Error('missing DNS context');
-            if (request.query.class !== 1 || !['udp', 'tcp'].includes(request.protocol)) throw Error('missing DNS question');
-            if (request.query.name === 'drop.example') return k.drop();
-            if (request.query.name === 'error.example') throw Error('policy error');
-            if (request.query.name === 'wrapped.example') return k.respond(await service.query(request));
-            return service.handler(request);
-        }};
-        const listener = await k.dns_listener({{listen: {{address: k.ip('127.0.0.1'), port: 0}}, protocols: ['udp', 'tcp'], answer: policy}});
+        import * as k from '@kotoconn/bindings';
+        import {{dns_service}} from '@kotoconn/api';
+        export default async function (daemon) {{
+            let calls = 0;
+            const resolve = name => {{
+                if (name === 'stats') return [k.ip(`192.0.2.${{calls}}`)];
+                return [];
+            }};
+            const proxy = await daemon.outbound({{via: k.host_network({{}}), resolve_server: resolve, protocol: k.socks5_outbound({{server: k.ip_endpoint(k.ip('{}'), {})}})}});
+            const service = await dns_service(daemon, {{outbound: proxy, upstream: {{protocol: '{protocol}', server: {server}}}, {cache} timeout: k.timeout({timeout})}});
+            const policy = async request => {{
+                calls++;
+                if (!request.inbound.equals(listener) || !request.source.address.is_loopback() || request.source.port === 0) throw Error('missing DNS context');
+                if (request.query.class !== 1 || !['udp', 'tcp'].includes(request.protocol)) throw Error('missing DNS question');
+                if (request.query.name === 'drop.example') return k.drop();
+                if (request.query.name === 'error.example') throw Error('policy error');
+                if (request.query.name === 'wrapped.example') return k.respond(await service.query(request));
+                return service.handler(request);
+            }};
+            const listener = await daemon.dns_listener({{listen: {{address: k.ip('127.0.0.1'), port: 0}}, protocols: ['udp', 'tcp'], answer: policy}});
+            await daemon.serve();
+        }}
     "#,
         proxy.ip(),
         proxy.port(),
@@ -532,15 +538,18 @@ fn resolving_source(gateway: SocketAddr) -> String {
     let upstream = ip_endpoint("192.0.2.53:53".parse().unwrap());
     format!(
         r#"
-        import {{kotoconn as k}} from '@kotoconn/bindings';
-        import {{dns_service, lookup}} from '@kotoconn/api';
-        const unused = () => {{ throw Error('IP servers need no resolution'); }};
-        const proxy = await k.outbound({{via: k.host_network({{}}), resolve_server: unused, protocol: k.socks5_outbound({{server: k.ip_endpoint(k.ip('{}'), {})}})}});
-        const service = await dns_service({{outbound: proxy, upstream: {{protocol: 'tcp', server: {upstream}}}}});
-        const resolve = service.resolve;
-        const named = await k.outbound({{via: k.host_network({{}}), resolve_server: resolve, protocol: k.socks5_outbound({{server: k.domain('gateway.test', {})}})}});
-        const by_name = await dns_service({{outbound: named, upstream: {{protocol: 'tcp', server: {upstream}}}, cache: false}});
-        await k.dns_listener({{listen: {{address: k.ip('127.0.0.1'), port: 0}}, protocols: ['udp'], answer: by_name.handler}});
+        import * as k from '@kotoconn/bindings';
+        import {{dns_service}} from '@kotoconn/api';
+        export default async function (daemon) {{
+            const unused = () => {{ throw Error('IP servers need no resolution'); }};
+            const proxy = await daemon.outbound({{via: k.host_network({{}}), resolve_server: unused, protocol: k.socks5_outbound({{server: k.ip_endpoint(k.ip('{}'), {})}})}});
+            const service = await dns_service(daemon, {{outbound: proxy, upstream: {{protocol: 'tcp', server: {upstream}}}}});
+            const resolve = service.resolve;
+            const named = await daemon.outbound({{via: k.host_network({{}}), resolve_server: resolve, protocol: k.socks5_outbound({{server: k.domain('gateway.test', {})}})}});
+            const by_name = await dns_service(daemon, {{outbound: named, upstream: {{protocol: 'tcp', server: {upstream}}}, cache: false}});
+            await daemon.dns_listener({{listen: {{address: k.ip('127.0.0.1'), port: 0}}, protocols: ['udp'], answer: by_name.handler}});
+            await daemon.serve();
+        }}
     "#,
         gateway.ip(),
         gateway.port(),
@@ -626,12 +635,15 @@ async fn shutdown_keeps_outbound_connections_for_pending_policy_calls() -> Resul
     let upstream = TcpListener::bind("127.0.0.1:0").await?;
     let address = upstream.local_addr()?;
     let daemon = start(format!(r#"
-        import {{kotoconn as k}} from '@kotoconn/bindings';
-        import {{dns_service, lookup}} from '@kotoconn/api';
-        const unused = () => [];
-        const direct = await k.outbound({{via: k.host_network({{}}), resolve_server: unused, protocol: k.direct_outbound({{}})}});
-        const service = await dns_service({{outbound: direct, upstream: {{protocol: 'tcp', server: {server}}}, timeout: k.timeout(30000)}});
-        await k.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: service.resolve}});
+        import * as k from '@kotoconn/bindings';
+        import {{dns_service}} from '@kotoconn/api';
+        export default async function (daemon) {{
+            const unused = () => [];
+            const direct = await daemon.outbound({{via: k.host_network({{}}), resolve_server: unused, protocol: k.direct_outbound({{}})}});
+            const service = await dns_service(daemon, {{outbound: direct, upstream: {{protocol: 'tcp', server: {server}}}, timeout: k.timeout(30000)}});
+            await daemon.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: service.resolve}});
+            await daemon.serve();
+        }}
     "#, server = ip_endpoint(address))).await?;
     let policy = daemon.policy().clone();
     let resolver = dialer_resolver(&daemon, 1);
@@ -662,7 +674,7 @@ fn dialer_resolver(daemon: &Daemon, index: usize) -> ResolvePolicy {
         .resources()
         .into_iter()
         .filter_map(|(_, config)| match config {
-            ResourceConfig::Outbound(outbound) => Some(outbound.resolve_server),
+            ResourceConfig::Outbound(outbound) => outbound.resolve_server,
             _ => None,
         })
         .nth(index)
@@ -679,21 +691,23 @@ async fn routing_passes_dns_flows_to_a_handler_over_udp_and_tcp() -> Result<()> 
     tokio::time::timeout(LIMIT, async {
         let daemon = start(
             r#"
-            import {kotoconn as k} from '@kotoconn/bindings';
-            const protocols = [];
-            const inbound = await k.inbound({
-                implementation: k.socks5_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
-                udp_idle_timeout: k.timeout(10000),
-                route: flow => flow.destination.port === 53 ? k.route_dns(request => {
-                    if (!request.inbound.equals(inbound) || !request.source.address.is_loopback()) {
-                        throw Error('missing request context');
-                    }
-                    const bytes = k.request_bytes(request);
-                    bytes[2] |= 0x80;
-                    bytes[3] = request.protocol === 'tcp' ? 5 : 0;
-                    return k.respond(k.dns_response(bytes));
-                }) : k.reject(),
-            });
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {
+                const inbound = await daemon.inbound({
+                    implementation: k.socks5_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
+                    udp_idle_timeout: k.timeout(10000),
+                    route: flow => flow.destination.port === 53 ? k.route_dns(request => {
+                        if (!request.inbound.equals(inbound) || !request.source.address.is_loopback()) {
+                            throw Error('missing request context');
+                        }
+                        const bytes = k.request_bytes(request);
+                        bytes[2] |= 0x80;
+                        bytes[3] = request.protocol === 'tcp' ? 5 : 0;
+                        return k.respond(k.dns_response(bytes));
+                    }) : k.reject(),
+                });
+                await daemon.serve();
+            }
         "#
             .into(),
         )
