@@ -32,10 +32,10 @@ CONFIGURE_FLAGS = (
 )
 
 # The configure flags these builds came from, and their digests by architecture.
-LIBNODE_BUILT_FROM = ""
+LIBNODE_BUILT_FROM = "2ba924ccfd0a8d93"
 LIBNODE = {
-    "x86_64": "7817e81899e3d0cbd571f2924caaa2e7b46816664bab1703498df3413f5e29f2",
-    "aarch64": "9e2b497a9d8615c45761f792183efe83936ce4ff75e15fc6999a2769d01601ce",
+    "x86_64": "ac662b404dde1aee126b9d450a5b9abe166b52cd03893d10d7a34b57c1ffdd5b",
+    "aarch64": "5666d2513fe32433fbe350656956695d3f358379b37648123456c6dac276927c",
 }
 # The shim source these builds came from, and their digests by architecture.
 SHIM_BUILT_FROM = "7476a2d02bd001ab"
