@@ -33,6 +33,12 @@ runs:
     - uses: actions/cache@v5
       with:
         path: |
+          target/cronet
+          target/libnode
+        key: native-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/cronet.py', 'tools/libnode.py') }}
+    - uses: actions/cache@v5
+      with:
+        path: |
           target/debug
           target/release
           target/*-unknown-linux-gnu
