@@ -15,7 +15,7 @@ async fn a_rejected_subscription_update_keeps_the_current_dialers() {
             let entries = new Map([['a', config]]);
             let reject = false;
             using subscribed = await subscription(daemon, {
-                load: async () => entries, interval: k.timeout(3600000), drain: k.timeout(1000),
+                load: async () => entries, interval: { hours: 1 }, drain: { seconds: 1 },
                 update: () => { if (reject) throw Error('consumer could not apply update'); },
             });
             const [original] = subscribed.outbounds;
@@ -107,7 +107,7 @@ async fn resources_register_their_handlers_and_each_handler_family_is_callable()
             await daemon.inbound({
                 label: 'http-in',
                 implementation: k.http_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
-                udp_idle_timeout: k.timeout(1000),
+                udp_idle_timeout: { seconds: 1 },
                 route: flow => {
                     if (flow.protocol !== 'udp' || flow.destination.domain !== 'test.invalid' || flow.destination.port !== 53) {
                         throw Error('flow was not preserved');
@@ -215,8 +215,8 @@ async fn resources_close_drain_and_wait_through_their_references() {
             const host = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
             const upper = await daemon.outbound({via: host, resolve_server: () => [], protocol: k.socks5_outbound({server: k.domain('proxy.invalid', 1080)})});
             if (!upper.equals(upper) || upper.equals(host)) throw Error('outbound identity');
-            upper.drain({timeout: k.timeout(1500)});
-            upper.drain({timeout: k.timeout(10)});
+            upper.drain({timeout: { milliseconds: 1500 }});
+            upper.drain({timeout: { milliseconds: 10 }});
             host.close();
             await upper.wait();
             let rejected = false;
@@ -475,7 +475,7 @@ async fn proxy_configuration_preserves_native_targets_and_optional_fields() {
                 implementation: k.direct_inbound({listen: {address: k.ip('::1'), port: 10000},
                     target: k.ip_endpoint(k.ip('2001:db8::1'), 443)}),
                 route: flow => k.route(previous, flow.destination),
-                sniff: {timeout: k.timeout(300)}, udp_idle_timeout: k.timeout(1000),
+                sniff: {timeout: { milliseconds: 300 }}, udp_idle_timeout: { seconds: 1 },
             });
             await daemon.serve();
         }
@@ -549,7 +549,6 @@ async fn numeric_api_arguments_reject_truncation_and_dns_packets_require_header_
             for (const [convert, max] of [
                 [value => k.domain('example.com', value), 65535],
                 [value => k.ip_endpoint(k.ip('::1'), value), 65535],
-                [value => k.timeout(value), 4294967295],
             ]) {
                 convert(0);
                 convert(max);
@@ -588,7 +587,7 @@ async fn tun_configuration_preserves_native_addresses_and_checks_numeric_ranges(
         export default async function (daemon) {
             await daemon.inbound({implementation: k.tun_inbound({name: 'test0', mtu: 1500, addresses: [
                 {address: k.ip('192.0.2.1'), prefix: 30}, {address: k.ip('fd00::1'), prefix: 126}
-            ]}), route: () => k.reject(), udp_idle_timeout: k.timeout(1000)});
+            ]}), route: () => k.reject(), udp_idle_timeout: { seconds: 1 }});
             await daemon.serve();
         }
     "#;
@@ -627,7 +626,7 @@ async fn dns_helpers_create_services_and_validate_cache_options() {
             const outbound = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
             const options = {outbound, upstream: {protocol: 'tcp', server: {address: k.ip('192.0.2.53'), port: 53}}};
             const service = await dns_service(daemon, options);
-            const uncached = await dns_service(daemon, {...options, cache: false, timeout: k.timeout(1234)});
+            const uncached = await dns_service(daemon, {...options, cache: false, timeout: { milliseconds: 1234 }});
             for (const capacity of [0, -1, 1.5, 4294967296, NaN, Infinity]) {
                 let rejected = false;
                 try { await dns_service(daemon, {...options, cache: {capacity}}); } catch (error) {
@@ -636,7 +635,7 @@ async fn dns_helpers_create_services_and_validate_cache_options() {
                 if (!rejected) throw Error('accepted invalid capacity');
             }
             await daemon.dns_listener({listen: {address: k.ip('127.0.0.1'), port: 1053}, protocols: ['udp', 'tcp'], answer: service.handler});
-            uncached.drain({timeout: k.timeout(10)});
+            uncached.drain({timeout: { milliseconds: 10 }});
             service.close();
             await daemon.serve();
         }
@@ -700,13 +699,13 @@ async fn groups_pick_members_from_health_checks() {
                 const expect = (group, outbound, message) => {
                     if (!group.current.equals(outbound)) throw Error(message);
                 };
-                const check = http_check(daemon, {target: k.domain('check.invalid', 80), timeout: k.timeout(1000)});
-                const interval = k.timeout(3_600_000);
+                const check = http_check(daemon, {target: k.domain('check.invalid', 80), timeout: { seconds: 1 }});
+                const interval = { hours: 1 };
 
                 using latest = fastest({outbounds, check, interval, signal: daemon.signal});
                 await latest.check();
                 expect(latest, outbounds[1], 'fastest healthy member');
-                using sticky = fastest({outbounds, check, interval, tolerance: 40, signal: daemon.signal});
+                using sticky = fastest({outbounds, check, interval, tolerance: { milliseconds: 40 }, signal: daemon.signal});
                 await sticky.check();
                 expect(sticky, outbounds[0], 'tolerance keeps the current member');
                 sticky.update([outbounds[2], outbounds[0]]);
@@ -748,32 +747,43 @@ async fn subscriptions_create_new_dialers_before_draining_removed_ones() {
             const config = (port) => ({via: k.host_network({}), resolve_server: () => [], protocol: k.socks5_outbound({server: k.domain('proxy.invalid', port)})});
             let entries = new Map([['a', config(1)], ['b', config(2)]]);
             const updates = [];
-            using subscribed = await subscription(daemon, {
-                load: async () => entries,
-                interval: k.timeout(3_600_000),
-                drain: k.timeout(1234),
-                update: outbounds => updates.push(outbounds),
-            });
-            const [a] = subscribed.outbounds;
+            const warnings = [];
+            const onWarning = (warning) => warnings.push(warning.name);
+            process.on('warning', onWarning);
+            try {
+                using subscribed = await subscription(daemon, {
+                    load: async () => entries,
+                    // Exceeds Node's 32-bit timer limit (~24.85 days) to verify chunked waits.
+                    interval: { days: 30 },
+                    drain: { milliseconds: 1234 },
+                    update: outbounds => updates.push(outbounds),
+                });
+                const [a] = subscribed.outbounds;
 
-            entries = new Map([['a', config(1)], ['c', config(3)]]);
-            await subscribed.refresh();
-            const [kept, added] = subscribed.outbounds;
-            if (!kept.equals(a) || updates.length !== 2 || updates[1].length !== 2 || !updates[1][1].equals(added)) {
-                throw Error('subscription did not keep a and add c');
-            }
+                entries = new Map([['a', config(1)], ['c', config(3)]]);
+                await subscribed.refresh();
+                const [kept, added] = subscribed.outbounds;
+                if (!kept.equals(a) || updates.length !== 2 || updates[1].length !== 2 || !updates[1][1].equals(added)) {
+                    throw Error('subscription did not keep a and add c');
+                }
 
-            // Refreshes apply one at a time, so each new outbound is created once.
-            entries = new Map([['a', config(1)], ['c', config(3)], ['d', config(4)]]);
-            await Promise.all([subscribed.refresh(), subscribed.refresh()]);
-            if (subscribed.outbounds.length !== 3) throw Error('concurrent refreshes');
+                // Refreshes apply one at a time, so each new outbound is created once.
+                entries = new Map([['a', config(1)], ['c', config(3)], ['d', config(4)]]);
+                await Promise.all([subscribed.refresh(), subscribed.refresh()]);
+                if (subscribed.outbounds.length !== 3) throw Error('concurrent refreshes');
 
-            // Routing needs an outbound, so a load without any keeps the current ones.
-            entries = new Map();
-            let rejected = false;
-            try { await subscribed.refresh(); } catch { rejected = true; }
-            if (!rejected || subscribed.outbounds.length !== 3 || updates.length !== 4) {
-                throw Error('an empty load replaced the outbounds');
+                // Routing needs an outbound, so a load without any keeps the current ones.
+                entries = new Map();
+                let rejected = false;
+                try { await subscribed.refresh(); } catch { rejected = true; }
+                if (!rejected || subscribed.outbounds.length !== 3 || updates.length !== 4) {
+                    throw Error('an empty load replaced the outbounds');
+                }
+                if (warnings.includes('TimeoutOverflowWarning')) {
+                    throw Error(`timer overflowed: ${warnings.join(',')}`);
+                }
+            } finally {
+                process.off('warning', onWarning);
             }
             await daemon.serve();
         }
@@ -843,10 +853,10 @@ async fn http_checks_address_the_target_authority() {
                     if (!request.includes('\r\nHost: [::1]:8080\r\n')) {
                         throw Error(`incorrect HTTP authority: ${JSON.stringify(request)}`);
                     }
-                    return {latency: 1, response: new Uint8Array([72,84,84,80,47,49,46,49,32,50,48,52])};
+                    return {latency: Temporal.Duration.from({ milliseconds: 1 }), response: new Uint8Array([72,84,84,80,47,49,46,49,32,50,48,52])};
                 },
             };
-            await http_check(mockDaemon, {target: k.ip_endpoint(k.ip('::1'), 8080), timeout: k.timeout(1000)})(outbound);
+            await http_check(mockDaemon, {target: k.ip_endpoint(k.ip('::1'), 8080), timeout: { seconds: 1 }})(outbound);
             await daemon.serve();
         }
         "#,
@@ -865,10 +875,10 @@ async fn a_throwing_health_check_fails_only_its_member() {
             const a = await daemon.outbound(config);
             const b = await daemon.outbound(config);
             using group = fallback({
-                outbounds: [a, b], interval: k.timeout(3600000),
+                outbounds: [a, b], interval: { hours: 1 },
                 check: outbound => {
                     if (outbound.equals(a)) throw Error('member is unavailable');
-                    return Promise.resolve(10);
+                    return Promise.resolve(Temporal.Duration.from({ milliseconds: 10 }));
                 },
             });
             await group.check();
@@ -878,4 +888,91 @@ async fn a_throwing_health_check_fails_only_its_member() {
         "#,
     )
     .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn temporal_durations_are_validated_and_converted() {
+    use kotoconn_config::{ProbeResult, ResourceConfig, ResourceId};
+    use std::{num::NonZeroU64, sync::Arc, time::Duration};
+
+    let recorder = Arc::new(resources::Recorder::default());
+    recorder.set_probe(
+        ResourceId(NonZeroU64::new(1).unwrap()),
+        Ok(ProbeResult {
+            latency: Duration::new(2, 123_456_789),
+            response: vec![1],
+        }),
+    );
+
+    let _script = resources::start_with(
+        recorder.clone(),
+        &[(
+            "main.ts",
+            r#"
+            import * as k from '@kotoconn/bindings';
+            export default async function (daemon) {
+                const outbound = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
+
+                const result = await daemon.probe(outbound, {
+                    target: k.domain('example.com', 80),
+                    timeout: Temporal.Duration.from({ seconds: 1, milliseconds: 500 }),
+                });
+                if (!(result.latency instanceof Temporal.Duration)) {
+                    throw Error('probe latency was not a Temporal.Duration');
+                }
+                if (
+                    result.latency.seconds !== 2 ||
+                    result.latency.milliseconds !== 123 ||
+                    result.latency.microseconds !== 456 ||
+                    result.latency.nanoseconds !== 789
+                ) {
+                    throw Error(`unexpected probe latency: ${result.latency.toString()}`);
+                }
+
+                await daemon.inbound({
+                    implementation: k.http_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
+                    route: () => k.reject(),
+                    sniff: { timeout: 'PT0.3S' },
+                    udp_idle_timeout: { days: 1, hours: 2, minutes: 3, seconds: 4, milliseconds: 5, microseconds: 6, nanoseconds: 7 },
+                });
+
+                for (const bad of [
+                    1000,
+                    {},
+                    { seconds: -1 },
+                    '-PT1S',
+                    { years: 1 },
+                    { months: 1 },
+                    { weeks: 1 },
+                    'not a duration',
+                ]) {
+                    let rejected = false;
+                    try {
+                        outbound.drain({ timeout: bad });
+                    } catch {
+                        rejected = true;
+                    }
+                    if (!rejected) throw Error(`accepted invalid duration: ${JSON.stringify(bad)}`);
+                }
+
+                await daemon.serve();
+            }
+            "#,
+        )],
+    )
+    .await
+    .unwrap();
+
+    let created = recorder.created();
+    let ResourceConfig::Inbound(inbound) = &created[1].1 else {
+        panic!("expected an inbound");
+    };
+    assert_eq!(
+        inbound.sniff.as_ref().unwrap().timeout,
+        Duration::from_millis(300)
+    );
+    assert_eq!(
+        inbound.udp_idle_timeout,
+        Duration::new(86_400 + 7_200 + 180 + 4, 5_006_007)
+    );
 }

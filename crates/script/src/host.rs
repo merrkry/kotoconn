@@ -2,14 +2,14 @@
 
 use crate::Resources;
 use crate::api::{Started, Void, api};
-use crate::convert::{IntoJs, Result, Undefined, invalid};
+use crate::convert::{FromJs, IntoJs, Result, Undefined, invalid};
 use crate::executor::{Deferred, Executor};
 use crate::handler::{Callback, Handler};
 use crate::log::LogLevel;
 use crate::{data::*, dns::*, native::*};
 use kotoconn_config as config;
 use napi::{
-    Env,
+    Env, ValueType,
     bindgen_prelude::{FnArgs, Unknown},
 };
 use std::{
@@ -19,7 +19,6 @@ use std::{
     num::NonZeroU64,
     rc::Rc,
     sync::Arc,
-    time::Duration,
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument;
@@ -41,6 +40,11 @@ pub(crate) struct Bootstrap {
     pub invoke: Callback,
     /// Starts shutdown: aborts `daemon.signal` and waits for the policy function to return.
     pub shutdown: Callback,
+    /// Validates a `Temporal.DurationLike` and returns either an error string or
+    /// `[days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds]`.
+    pub parse_duration: Callback,
+    /// Builds a `Temporal.Duration` from `(seconds, milliseconds, microseconds, nanoseconds)`.
+    pub make_duration: Callback,
 }
 
 /// Lives on the environment's JavaScript thread for as long as the environment.
@@ -211,6 +215,68 @@ impl Host {
         Ok(Started::new(promise))
     }
 
+    /// Converts a `Temporal.DurationLike` to a non-negative `std::time::Duration`.
+    pub fn parse_duration(&self, env: &Env, value: Unknown<'_>) -> Result<std::time::Duration> {
+        const FACTORS: [u128; 7] = [
+            86_400_000_000_000,
+            3_600_000_000_000,
+            60_000_000_000,
+            1_000_000_000,
+            1_000_000,
+            1_000,
+            1,
+        ];
+        let result = self
+            .bootstrap
+            .parse_duration
+            .function::<Unknown, Unknown>(env)?
+            .call(value)?;
+        if result.get_type()? == ValueType::String {
+            return Err(invalid(String::from_js(env, result)?));
+        }
+
+        let parts = Vec::<f64>::from_js(env, result)?;
+        let [days, hours, minutes, seconds, millis, micros, nanos] = parts.as_slice() else {
+            return Err(invalid("unexpected duration components"));
+        };
+        let mut total_nanos: u128 = 0;
+        for (&part, factor) in [days, hours, minutes, seconds, millis, micros, nanos]
+            .into_iter()
+            .zip(FACTORS)
+        {
+            if !part.is_finite() || part.fract() != 0.0 || part < 0.0 || part > u64::MAX as f64 {
+                return Err(invalid("duration out of range"));
+            }
+            let term = (part as u128)
+                .checked_mul(factor)
+                .ok_or_else(|| invalid("duration out of range"))?;
+            total_nanos = total_nanos
+                .checked_add(term)
+                .ok_or_else(|| invalid("duration out of range"))?;
+        }
+        let secs = u64::try_from(total_nanos / 1_000_000_000)
+            .map_err(|_| invalid("duration out of range"))?;
+        let subsec_nanos = (total_nanos % 1_000_000_000) as u32;
+        Ok(std::time::Duration::new(secs, subsec_nanos))
+    }
+
+    /// Creates a `Temporal.Duration` representing `value`.
+    pub fn make_duration<'env>(
+        &self,
+        env: &'env Env,
+        value: std::time::Duration,
+    ) -> Result<Unknown<'env>> {
+        let secs = value.as_secs();
+        let subsec = value.subsec_nanos();
+        let millis = subsec / 1_000_000;
+        let micros = (subsec / 1_000) % 1_000;
+        let nanos = subsec % 1_000;
+        self.bootstrap
+            .make_duration
+            .function::<FnArgs<(f64, u32, u32, u32)>, Unknown>(env)?
+            .call(FnArgs::from((secs as f64, millis, micros, nanos)))
+    }
+
     fn create<T: IntoJs + 'static>(
         &self,
         env: &Env,
@@ -262,10 +328,6 @@ api! {
 
         fn is_subdomain(host, env, name: String, parent: String) -> bool {
             matches_domain_suffix(&name, &parent, false)
-        }
-
-        fn timeout(host, env, milliseconds: Milliseconds) -> Timeout {
-            Ok(Duration::from_millis(milliseconds.0.into()).into())
         }
 
         fn domain(host, env, name: String, port: Port) -> Endpoint {
@@ -432,13 +494,13 @@ api! {
                 target: options.target.value,
                 request: options.request.map(|request| request.0).unwrap_or_default(),
                 length: options.length.map_or(1, |length| usize::from(length.0)),
-                timeout: options.timeout.value,
+                timeout: options.timeout.0,
             };
             let probing = host.resources.probe(outbound.value, probe);
             host.spawn(env, probing, |_, result| {
                 let result = result.map_err(invalid)?;
                 Ok(ProbeResult {
-                    latency: result.latency.as_secs_f64() * 1000.0,
+                    latency: Duration(result.latency),
                     response: Bytes(result.response),
                 })
             })

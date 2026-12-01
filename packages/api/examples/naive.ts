@@ -7,7 +7,6 @@ import {
   reject,
   route,
   socks5_inbound,
-  timeout,
   type Daemon,
 } from "@kotoconn/bindings";
 import { lookup } from "node:dns/promises";
@@ -27,7 +26,7 @@ export default async function (daemon: Daemon) {
       listen: { address: ip("127.0.0.1"), port: 1080 },
     }),
     route: (flow) => (flow.protocol === "tcp" ? route(naive, flow.destination) : reject()),
-    udp_idle_timeout: timeout(30_000),
+    udp_idle_timeout: { seconds: 30 },
   });
 
   await daemon.serve();

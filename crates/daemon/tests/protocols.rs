@@ -61,7 +61,7 @@ async fn daemon_with_idle(idle: u32) -> Result<Daemon> {
             }};
             const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
             for (const implementation of [k.http_inbound({{listen}}), k.socks5_inbound({{listen}}), k.shadowsocks2022_inbound({{listen, password: '{KEY}'}}), k.hysteria2_inbound({{listen, password: '{KEY}', certificate: {certificate:?}, private_key: {private_key:?}, obfs_password: 'salamander-test'}})]) {{
-                inbounds.push(await daemon.inbound({{ implementation, route: routing, udp_idle_timeout: k.timeout({idle}) }}));
+                inbounds.push(await daemon.inbound({{ implementation, route: routing, udp_idle_timeout: {{ milliseconds: {idle} }} }}));
             }}
             await daemon.serve();
         }}
@@ -566,7 +566,7 @@ async fn capability_checks_and_udp_policy_contract_reject_invalid_requests() -> 
                 const d = await daemon.outbound({via: k.host_network({}), protocol: k.direct_outbound({})});
                 await daemon.inbound({
                     implementation: k.http_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
-                    route: flow => k.route(d, flow.destination), udp_idle_timeout: k.timeout(1000),
+                    route: flow => k.route(d, flow.destination), udp_idle_timeout: { seconds: 1 },
                 });
                 await daemon.serve();
             }
@@ -673,11 +673,11 @@ async fn routing_metadata_identifies_inbound_and_tcp_udp_sources() -> Result<()>
                 const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
                 const inbound = await daemon.inbound({{
                     implementation: k.socks5_inbound({{ listen }}), route: routing,
-                    udp_idle_timeout: k.timeout(10000)
+                    udp_idle_timeout: {{ seconds: 10 }}
                 }});
                 const other = await daemon.inbound({{
                     implementation: k.http_inbound({{ listen }}), route: routing,
-                    udp_idle_timeout: k.timeout(10000)
+                    udp_idle_timeout: {{ seconds: 10 }}
                 }});
                 await daemon.serve();
             }}

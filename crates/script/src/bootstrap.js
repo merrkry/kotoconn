@@ -33,9 +33,40 @@ const stopped = new Promise((resolve) => {
 });
 controller.signal.addEventListener("abort", () => resolveStopped(), { once: true });
 
+const TemporalDuration = Temporal.Duration;
+
+function parseDuration(value) {
+  try {
+    const duration = TemporalDuration.from(value);
+    if (duration.years !== 0 || duration.months !== 0 || duration.weeks !== 0) {
+      return "calendar units (years, months, weeks) are not supported";
+    }
+    if (duration.sign < 0) {
+      return "duration must not be negative";
+    }
+    return [
+      duration.days,
+      duration.hours,
+      duration.minutes,
+      duration.seconds,
+      duration.milliseconds,
+      duration.microseconds,
+      duration.nanoseconds,
+    ];
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+function makeDuration(seconds, milliseconds, microseconds, nanoseconds) {
+  return new TemporalDuration(0, 0, 0, 0, 0, 0, seconds, milliseconds, microseconds, nanoseconds);
+}
+
 const { exports: bindings, daemon, internal } = binding.start(id, {
   invoke,
   shutdown,
+  parseDuration,
+  makeDuration,
 });
 // For the modules that the bootstrap serves.
 binding.exports = Object.freeze(bindings);

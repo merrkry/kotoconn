@@ -9,7 +9,6 @@ import {
   respond,
   route,
   route_udp,
-  timeout,
 } from "@kotoconn/bindings";
 import { execFile } from "node:child_process";
 import { lookup } from "node:dns/promises";
@@ -30,8 +29,34 @@ import type {
   Resource,
   Response,
   RoutePolicy,
-  Timeout,
 } from "@kotoconn/bindings";
+
+const MAX_TIMER_MS = 2_147_483_647;
+
+function durationMilliseconds(duration: Temporal.DurationLike): number {
+  const parsed = Temporal.Duration.from(duration);
+  if (parsed.years !== 0 || parsed.months !== 0 || parsed.weeks !== 0) {
+    throw new RangeError("calendar units (years, months, weeks) are not supported");
+  }
+  if (parsed.sign < 0) {
+    throw new RangeError("duration must not be negative");
+  }
+  const total = parsed.total("milliseconds");
+  if (!Number.isFinite(total)) {
+    throw new RangeError("duration out of range");
+  }
+  return total;
+}
+
+/** Waits for `milliseconds`, splitting waits that exceed Node's 32-bit timer limit. */
+async function sleep(milliseconds: number, signal: AbortSignal): Promise<void> {
+  let remaining = milliseconds;
+  while (remaining > MAX_TIMER_MS) {
+    await delay(MAX_TIMER_MS, undefined, { signal });
+    remaining -= MAX_TIMER_MS;
+  }
+  await delay(remaining, undefined, { signal });
+}
 
 /** A function that answers one DNS request through Kotoconn's DNS pipeline. */
 export type DnsQuery = (request: Request) => Promise<Response>;
@@ -103,8 +128,8 @@ export interface DnsServiceOptions {
   outbound: Outbound;
   /** TTL cache capacity in responses. Defaults to 4096; false disables caching. */
   cache?: false | { capacity: number };
-  /** Total upstream query deadline. Defaults to 5000 milliseconds. */
-  timeout?: Timeout;
+  /** Total upstream query deadline. Defaults to 5 seconds. */
+  timeout?: Temporal.DurationLike;
 }
 
 /** A native DNS service; disposing drains its queries and releases cached state. */
@@ -129,7 +154,7 @@ export async function dns_service(daemon: Daemon, options: DnsServiceOptions): P
     upstream: options.upstream,
     outbound: options.outbound,
     cache_capacity: options.cache === false ? 0 : (options.cache?.capacity ?? 4096),
-    timeout: options.timeout ?? timeout(5000),
+    timeout: options.timeout ?? { seconds: 5 },
   });
 
   const query: DnsQuery = (request) => daemon.dns_query(service, request);
@@ -344,15 +369,15 @@ export async function cell<T>(build: CellBuilder<T>): Promise<Cell<T>> {
   };
 }
 
-/** Measures one outbound, resolving to a latency in milliseconds or rejecting when unhealthy. */
-export type HealthCheck = (outbound: Outbound) => Promise<number>;
+/** Measures one outbound, resolving to its latency or rejecting when unhealthy. */
+export type HealthCheck = (outbound: Outbound) => Promise<Temporal.Duration>;
 
 export interface HttpCheckOptions {
   /** The HTTP server, reached through the probed outbound. */
   target: Endpoint;
   /** Defaults to `/generate_204`. */
   path?: string;
-  timeout: Timeout;
+  timeout: Temporal.DurationLike;
 }
 
 const encoder = new TextEncoder();
@@ -431,7 +456,7 @@ export interface CheckedGroupOptions {
   outbounds: readonly Outbound[];
   check: HealthCheck;
   /** Time between check rounds. Rounds stop on disposal or when `signal` aborts. */
-  interval: Timeout;
+  interval: Temporal.DurationLike;
   /** Optional signal that also stops check rounds, such as `daemon.signal`. */
   signal?: AbortSignal;
 }
@@ -443,13 +468,13 @@ export interface CheckedGroup extends Group {
 }
 
 export interface FastestOptions extends CheckedGroupOptions {
-  /** Keep the current member unless another is faster by more than this many milliseconds. */
-  tolerance?: number;
+  /** Keep the current member unless another is faster by more than this duration. */
+  tolerance?: Temporal.DurationLike;
 }
 
 /** Uses the member with the lowest checked latency; until a round finds one, the first. */
 export function fastest(options: FastestOptions): CheckedGroup {
-  const tolerance = options.tolerance ?? 0;
+  const tolerance = options.tolerance ? durationMilliseconds(options.tolerance) : 0;
   return checked(options, (members, latencies, current) => {
     let best: { member: Outbound; latency: number } | undefined;
     for (const member of members) {
@@ -479,6 +504,7 @@ function checked(
   pick: (members: Members, latencies: Map<Outbound, number>, current: Outbound) => Outbound,
 ): CheckedGroup {
   let members = nonEmpty(options.outbounds);
+  const intervalMs = durationMilliseconds(options.interval);
   let current = members[0];
   const stopped = new AbortController();
   const signal = options.signal
@@ -497,7 +523,9 @@ function checked(
     const latencies = new Map<Outbound, number>();
     checked.forEach((member, index) => {
       const result = results[index];
-      if (result?.status === "fulfilled") latencies.set(member, result.value);
+      if (result?.status === "fulfilled") {
+        latencies.set(member, durationMilliseconds(result.value));
+      }
     });
     current = pick(members, latencies, current);
   };
@@ -505,7 +533,7 @@ function checked(
   (async () => {
     while (!signal.aborted) {
       await check();
-      await delay(options.interval.milliseconds, undefined, { signal });
+      await sleep(intervalMs, signal);
     }
   })().catch(() => {
     // Closing the group or aborting `signal` ends the check loop.
@@ -544,11 +572,11 @@ export interface SubscriptionOptions {
    */
   load: () => Promise<ReadonlyMap<string, OutboundConfig>>;
   /** Time between loads. Updates end on disposal or daemon shutdown. */
-  interval: Timeout;
+  interval: Temporal.DurationLike;
   /** Receives the open outbounds after each change, for example `group.update`. */
   update: (outbounds: readonly Outbound[]) => void;
   /** Deadline for outbounds that left the subscription to finish their sessions. */
-  drain?: Timeout;
+  drain?: Temporal.DurationLike;
 }
 
 export interface Subscription extends Disposable {
@@ -569,6 +597,7 @@ export async function subscription(
   daemon: Daemon,
   options: SubscriptionOptions,
 ): Promise<Subscription> {
+  const intervalMs = durationMilliseconds(options.interval);
   let outbounds = new Map<string, Outbound>();
   const stopped = new AbortController();
   const signal = AbortSignal.any([daemon.signal, stopped.signal]);
@@ -624,7 +653,7 @@ export async function subscription(
   await refresh();
   (async () => {
     while (!signal.aborted) {
-      await delay(options.interval.milliseconds, undefined, { signal });
+      await sleep(intervalMs, signal);
       await refresh().catch((error) => log("warn", `subscription update failed: ${String(error)}`));
     }
   })().catch(() => {
@@ -681,8 +710,8 @@ export interface AutoRouteOptions {
   table?: number;
   /** The rules use this priority and the next two. Defaults to 9000. */
   priority?: number;
-  /** Deadline for the TUN to drain before the routes are removed. Defaults to 5000 milliseconds. */
-  drain?: Timeout;
+  /** Deadline for the TUN to drain before the routes are removed. Defaults to 5 seconds. */
+  drain?: Temporal.DurationLike;
   /**
    * By default, the TUN keeps its routes while it drains to prevent traffic
    * from bypassing the proxy. New connections through the TUN fail during the
@@ -744,7 +773,7 @@ export async function auto_route(options: AutoRouteOptions): Promise<AutoRoute> 
   const close = () => {
     closed ??= (async () => {
       if (options.drain_first ?? true) {
-        options.inbound.drain({ timeout: options.drain ?? timeout(5000) });
+        options.inbound.drain({ timeout: options.drain ?? { seconds: 5 } });
         await options.inbound.wait();
       }
       await remove();

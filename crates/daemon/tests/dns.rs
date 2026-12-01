@@ -180,7 +180,7 @@ async fn gateway(upstream: SocketAddr) -> Result<Daemon> {
             let calls = 0;
             const resolve = () => [k.ip(`192.0.2.${{calls}}`)];
             const direct = await daemon.outbound({{via: k.host_network({{}}), resolve_server: resolve, protocol: k.direct_outbound({{}})}});
-            await daemon.inbound({{implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: 0}}}}), udp_idle_timeout: k.timeout(10000), route: flow => {{
+            await daemon.inbound({{implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: 0}}}}), udp_idle_timeout: {{ seconds: 10 }}, route: flow => {{
                 calls++;
                 return flow.protocol === 'udp' ? k.route_udp(direct) : k.route(direct, k.ip_endpoint(k.ip('{}'), {}));
             }}}});
@@ -220,7 +220,7 @@ fn source(
                 return [];
             }};
             const proxy = await daemon.outbound({{via: k.host_network({{}}), resolve_server: resolve, protocol: k.socks5_outbound({{server: k.ip_endpoint(k.ip('{}'), {})}})}});
-            const service = await dns_service(daemon, {{outbound: proxy, upstream: {{protocol: '{protocol}', server: {server}}}, {cache} timeout: k.timeout({timeout})}});
+            const service = await dns_service(daemon, {{outbound: proxy, upstream: {{protocol: '{protocol}', server: {server}}}, {cache} timeout: {{ milliseconds: {timeout} }}}});
             const policy = async request => {{
                 calls++;
                 if (!request.inbound.equals(listener) || !request.source.address.is_loopback() || request.source.port === 0) throw Error('missing DNS context');
@@ -490,7 +490,7 @@ async fn dns_configuration_rejects_invalid_listeners_deadlines_and_dialer_capabi
             "duplicate DNS listener protocol",
         ),
         (
-            base.replace("k.timeout(5000)", "k.timeout(0)"),
+            base.replace("milliseconds: 5000", "milliseconds: 0"),
             "DNS timeout must be positive",
         ),
         (
@@ -640,7 +640,7 @@ async fn shutdown_keeps_outbound_connections_for_pending_policy_calls() -> Resul
         export default async function (daemon) {{
             const unused = () => [];
             const direct = await daemon.outbound({{via: k.host_network({{}}), resolve_server: unused, protocol: k.direct_outbound({{}})}});
-            const service = await dns_service(daemon, {{outbound: direct, upstream: {{protocol: 'tcp', server: {server}}}, timeout: k.timeout(30000)}});
+            const service = await dns_service(daemon, {{outbound: direct, upstream: {{protocol: 'tcp', server: {server}}}, timeout: {{ seconds: 30 }}}});
             await daemon.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: service.resolve}});
             await daemon.serve();
         }}
@@ -695,7 +695,7 @@ async fn routing_passes_dns_flows_to_a_handler_over_udp_and_tcp() -> Result<()> 
             export default async function (daemon) {
                 const inbound = await daemon.inbound({
                     implementation: k.socks5_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
-                    udp_idle_timeout: k.timeout(10000),
+                    udp_idle_timeout: { seconds: 10 },
                     route: flow => flow.destination.port === 53 ? k.route_dns(request => {
                         if (!request.inbound.equals(inbound) || !request.source.address.is_loopback()) {
                             throw Error('missing request context');

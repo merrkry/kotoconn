@@ -188,6 +188,8 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     let bootstrap = Bootstrap {
         invoke: crate::convert::property(env, &options, "invoke")?,
         shutdown: crate::convert::property(env, &options, "shutdown")?,
+        parse_duration: crate::convert::property(env, &options, "parseDuration")?,
+        make_duration: crate::convert::property(env, &options, "makeDuration")?,
     };
     let executor = Executor::new(env)?;
     let host = Rc::new(Host::new(

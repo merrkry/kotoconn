@@ -35,7 +35,7 @@ js_object!(from, into; SniffResult { protocol, domain });
 #[convert(from(config::SniffConfig), into(config::SniffConfig))]
 #[ts(as = "config::SniffConfig")]
 pub(crate) struct SniffConfig {
-    pub timeout: Timeout,
+    pub timeout: DurationLike,
 }
 
 js_object!(from; SniffConfig { timeout });
@@ -121,7 +121,7 @@ pub(crate) struct InboundConfig {
     pub label: Option<String>,
     pub route: RoutePolicy,
     pub sniff: Option<SniffConfig>,
-    pub udp_idle_timeout: Timeout,
+    pub udp_idle_timeout: DurationLike,
     pub implementation: InboundImpl,
 }
 
@@ -156,7 +156,7 @@ pub(crate) struct DnsServiceConfig {
     pub upstream: DnsUpstreamConfig,
     pub outbound: Outbound,
     pub cache_capacity: Capacity,
-    pub timeout: Timeout,
+    pub timeout: DurationLike,
 }
 
 js_object!(from; DnsServiceConfig { label, upstream, outbound, cache_capacity, timeout });
@@ -168,7 +168,7 @@ impl From<DnsServiceConfig> for config::DnsServiceConfig {
             upstream: value.upstream.into(),
             outbound: value.outbound.value,
             cache_capacity: value.cache_capacity.0,
-            timeout: value.timeout.value,
+            timeout: value.timeout.0,
         }
     }
 }
@@ -393,7 +393,7 @@ pub(crate) struct AnyTlsOutboundConfig {
     pub server: Endpoint,
     pub password: String,
     pub tls: TlsClientConfig,
-    pub idle_session_timeout: Option<Timeout>,
+    pub idle_session_timeout: Option<DurationLike>,
 }
 
 js_object!(from; AnyTlsOutboundConfig { server, password, tls, idle_session_timeout });

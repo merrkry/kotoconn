@@ -7,7 +7,6 @@ import {
   route_udp,
   shadowsocks2022_inbound,
   socks5_inbound,
-  timeout,
   type Daemon,
   type RoutePolicy,
 } from "@kotoconn/bindings";
@@ -45,8 +44,8 @@ export default async function (daemon: Daemon) {
   ]) {
     await daemon.inbound({
       route: routing,
-      sniff: { timeout: timeout(300) },
-      udp_idle_timeout: timeout(60_000),
+      sniff: { timeout: { milliseconds: 300 } },
+      udp_idle_timeout: { seconds: 60 },
       implementation,
     });
   }

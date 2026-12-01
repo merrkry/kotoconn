@@ -33,7 +33,7 @@ pub struct InboundConfig {
     pub route: RoutePolicy,
     #[ts(optional)]
     pub sniff: Option<crate::SniffConfig>,
-    #[ts(type = "Timeout")]
+    #[ts(type = "Temporal.DurationLike")]
     pub udp_idle_timeout: Duration,
     pub implementation: InboundImpl,
 }

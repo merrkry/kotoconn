@@ -121,8 +121,8 @@ async fn sniff_metadata_reaches_policy_and_tcp_routing_preserves_payload() -> Re
                     return k.route(direct, k.ip_endpoint(k.ip('127.0.0.1'), {port}));
                 }};
                 await daemon.inbound({{
-                    route: routing, udp_idle_timeout: k.timeout(10000),
-                    sniff: {{ timeout: k.timeout(300) }},
+                    route: routing, udp_idle_timeout: {{ seconds: 10 }},
+                    sniff: {{ timeout: {{ milliseconds: 300 }} }},
                     implementation: k.http_inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: 0 }} }})
                 }});
                 await daemon.serve();

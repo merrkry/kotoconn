@@ -6,7 +6,7 @@ pub struct AnyTlsOutboundConfig {
     pub server: Endpoint,
     pub password: String,
     pub tls: TlsClientConfig,
-    #[ts(optional, type = "Timeout")]
+    #[ts(optional, type = "Temporal.DurationLike")]
     pub idle_session_timeout: Option<Duration>,
 }
 

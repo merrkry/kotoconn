@@ -267,7 +267,7 @@ const routing = flow => flow.protocol === 'udp'
     implementation: k.socks5_inbound({listen: {
         address: k.ip('127.0.0.1'), port: 9100
     }}),
-    route: routing, udp_idle_timeout: k.timeout(30000)
+    route: routing, udp_idle_timeout: { seconds: 30 }
 });
 const proxy = await daemon.outbound({
     via: k.host_network({}),
@@ -282,7 +282,7 @@ const tunRouting = flow => flow.protocol === 'udp'
     name: '{NAME}', mtu: {mtu}, addresses: [
     {{address: k.ip('192.0.2.1'), prefix: 30}},
     {{address: k.ip('fd00::1'), prefix: 126}}
-]}}), route: {tun_route}, udp_idle_timeout: k.timeout({idle_ms})}});
+]}}), route: {tun_route}, udp_idle_timeout: {{ milliseconds: {idle_ms} }}}});
 """
     if auto_route:
         body += f"""await using _routes = await auto_route({{

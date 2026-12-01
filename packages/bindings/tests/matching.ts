@@ -5,7 +5,6 @@ import {
   host_network,
   is_subdomain,
   route,
-  timeout,
   type Daemon,
   type Inbound,
   type SessionInfo,
@@ -48,7 +47,16 @@ export async function matches(
   // @ts-expect-error Creation resolves to a reference instead of returning one.
   route(pending, flow.destination);
   outbound.drain();
-  outbound.drain({ timeout: timeout(1000) });
+  outbound.drain({ timeout: { seconds: 1 } });
+  outbound.drain({ timeout: "PT1S" });
+  outbound.drain({ timeout: Temporal.Duration.from({ milliseconds: 500 }) });
+  // @ts-expect-error Raw millisecond numbers are not accepted as durations.
+  outbound.drain({ timeout: 1000 });
+  const probed = await daemon.probe(outbound, {
+    target: flow.destination,
+    timeout: { seconds: 1 },
+  });
+  const _latency: Temporal.Duration = probed.latency;
   await outbound.wait();
 
   // @ts-expect-error Inbound references are distinct from outbound references.
@@ -63,6 +71,7 @@ export async function matches(
   return (
     _id > 0 &&
     _label !== "" &&
+    _latency.total("milliseconds") >= 0 &&
     Boolean(_sync) &&
     flow.inbound.equals(inbound) &&
     flow.source.port > 0 &&

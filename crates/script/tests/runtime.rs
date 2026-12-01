@@ -82,7 +82,8 @@ async fn native_references_cannot_be_manufactured() {
             rejects(() => k.route({{ value: 1 }}, k.domain('example.com', 80)), 'outbound: expected Outbound');
             rejects(() => k.route(k.ip('192.0.2.1'), k.domain('example.com', 80)), 'outbound: expected Outbound');
             rejects(() => k.route(outbound, Object.create(k.domain('a.example', 80))), 'to: expected Endpoint');
-            rejects(() => k.timeout(-1), 'milliseconds: integer out of range');
+            rejects(() => outbound.drain({{ timeout: {{ seconds: -1 }} }}), 'duration must not be negative');
+            rejects(() => outbound.drain({{ timeout: {{ years: 1 }} }}), 'calendar units');
             rejects(() => k.http_inbound({{}}), 'options: listen: expected an object');
             {}
             await daemon.serve();
@@ -246,7 +247,7 @@ async fn stopping_cancels_native_work_that_policy_started() {
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {
             const outbound = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
-            daemon.probe(outbound, {target: k.domain('example.com', 80), timeout: k.timeout(1000)}).catch(() => {});
+            daemon.probe(outbound, {target: k.domain('example.com', 80), timeout: { seconds: 1 }}).catch(() => {});
             await daemon.serve();
         }
         "#,

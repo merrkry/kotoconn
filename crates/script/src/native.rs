@@ -128,25 +128,28 @@ js_class!(
     HostNetwork,
     Decision,
     DnsResult,
-    Timeout,
     IpAddr,
     Cidr,
     Endpoint,
 );
 
-#[napi]
-#[derive(Clone, derive_more::From, derive_more::Into, TS)]
-#[ts(type = "{ readonly milliseconds: number; readonly __brand: unique symbol }")]
-pub struct Timeout {
-    pub(crate) value: std::time::Duration,
+/// Accepts any `Temporal.DurationLike` (a `Temporal.Duration`, duration object, or ISO 8601 string).
+#[derive(Clone, Copy, derive_more::From, derive_more::Into)]
+pub(crate) struct DurationLike(pub std::time::Duration);
+
+impl FromJs for DurationLike {
+    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        Host::get(env)?.parse_duration(env, value).map(Self)
+    }
 }
 
-#[napi]
-impl Timeout {
-    /// Whole milliseconds, as given to `timeout`.
-    #[napi(getter)]
-    pub fn milliseconds(&self) -> f64 {
-        self.value.as_millis() as f64
+/// Returned to JavaScript as a `Temporal.Duration`.
+#[derive(Clone, Copy, derive_more::From, derive_more::Into)]
+pub(crate) struct Duration(pub std::time::Duration);
+
+impl IntoJs for Duration {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        Host::get(env)?.make_duration(env, self.0)
     }
 }
 
@@ -269,7 +272,7 @@ impl Endpoint {
 }
 
 // JavaScript numbers are doubles, so validate configuration numbers before narrowing.
-#[duplicate::duplicate_item(Wrapper Native; [Port] [u16]; [Milliseconds] [u32]; [Byte] [u8]; [Mtu] [u16]; [Length] [u16]; [Capacity] [u32]; [Mark] [u32]; [TypeCode] [u16];)]
+#[duplicate::duplicate_item(Wrapper Native; [Port] [u16]; [Byte] [u8]; [Mtu] [u16]; [Length] [u16]; [Capacity] [u32]; [Mark] [u32]; [TypeCode] [u16];)]
 mod checked_number {
     use super::*;
 
@@ -303,7 +306,6 @@ pub(crate) use checked_number_byte::Byte;
 pub(crate) use checked_number_capacity::Capacity;
 pub(crate) use checked_number_length::Length;
 pub(crate) use checked_number_mark::Mark;
-pub(crate) use checked_number_milliseconds::Milliseconds;
 pub(crate) use checked_number_mtu::Mtu;
 pub(crate) use checked_number_port::Port;
 pub(crate) use checked_number_type_code::TypeCode;
@@ -334,8 +336,8 @@ impl IntoJs for Bytes {
 #[derive(TS)]
 pub(crate) struct DrainOptions {
     /// Accepted work that has not finished by then is aborted.
-    #[ts(optional)]
-    pub timeout: Option<Timeout>,
+    #[ts(optional, type = "Temporal.DurationLike")]
+    pub timeout: Option<DurationLike>,
 }
 
 js_object!(from; DrainOptions { timeout });
@@ -349,15 +351,17 @@ pub(crate) struct ProbeOptions {
     pub request: Option<Bytes>,
     #[ts(optional)]
     pub length: Option<Length>,
-    pub timeout: Timeout,
+    #[ts(type = "Temporal.DurationLike")]
+    pub timeout: DurationLike,
 }
 
 js_object!(from; ProbeOptions { target, request, length, timeout });
 
 #[derive(TS)]
 pub(crate) struct ProbeResult {
-    /// Milliseconds from the start of the probe to the first response bytes.
-    pub latency: f64,
+    /// Elapsed time from the start of the probe to the first response bytes.
+    #[ts(type = "Temporal.Duration")]
+    pub latency: Duration,
     pub response: Bytes,
 }
 
@@ -398,7 +402,7 @@ impl Kind {
             Some(value) if value.get_type()? != napi::ValueType::Undefined => {
                 DrainOptions::from_js(&env, value)?
                     .timeout
-                    .map(|timeout| timeout.value)
+                    .map(|timeout| timeout.0)
             }
             _ => None,
         };

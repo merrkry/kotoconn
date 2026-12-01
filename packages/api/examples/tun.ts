@@ -1,12 +1,4 @@
-import {
-  ip,
-  route,
-  route_dns,
-  route_udp,
-  timeout,
-  tun_inbound,
-  type Daemon,
-} from "@kotoconn/bindings";
+import { ip, route, route_dns, route_udp, tun_inbound, type Daemon } from "@kotoconn/bindings";
 import { auto_route, dns_service, host_direct_outbound } from "@kotoconn/api";
 
 export default async function (daemon: Daemon) {
@@ -32,7 +24,7 @@ export default async function (daemon: Daemon) {
       if (flow.destination.port === 53) return route_dns(dns.handler);
       return flow.protocol === "udp" ? route_udp(direct) : route(direct, flow.destination);
     },
-    udp_idle_timeout: timeout(60_000),
+    udp_idle_timeout: { seconds: 60 },
   });
 
   await using _routes = await auto_route({

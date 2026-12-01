@@ -214,7 +214,7 @@ async fn shutdown_unwinds_policy_when_an_inbound_fails_to_bind() {
             await daemon.inbound({{
                 implementation: k.socks5_inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: {port} }} }}),
                 route: () => null,
-                udp_idle_timeout: k.timeout(1000),
+                udp_idle_timeout: {{ seconds: 1 }},
             }});
             await daemon.serve();
         }}

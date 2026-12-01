@@ -2,7 +2,7 @@ use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
 pub struct SniffConfig {
-    #[ts(type = "Timeout")]
+    #[ts(type = "Temporal.DurationLike")]
     pub timeout: Duration,
 }
 

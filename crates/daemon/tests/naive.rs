@@ -27,7 +27,7 @@ async fn daemon(implementation: String, outbound: String) -> Result<Daemon> {
             const outbound = await daemon.outbound({{ via: k.host_network({{}}), resolve_server: resolver, protocol: {outbound} }});
             const routing = flow => k.route(outbound, flow.destination);
             const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
-            await daemon.inbound({{ implementation: {implementation}, route: routing, udp_idle_timeout: k.timeout(1000) }});
+            await daemon.inbound({{ implementation: {implementation}, route: routing, udp_idle_timeout: {{ seconds: 1 }} }});
             await daemon.serve();
         }}
     "#

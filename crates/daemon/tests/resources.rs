@@ -94,18 +94,18 @@ async fn policy_creates_and_closes_resources_while_running() -> Result<()> {
                             carrier = await daemon.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
                             upper = await daemon.outbound({via: carrier, resolve_server: hook, protocol: direct});
                             service = await daemon.dns_service({
-                                outbound: carrier, cache_capacity: 0, timeout: k.timeout(1000),
+                                outbound: carrier, cache_capacity: 0, timeout: { seconds: 1 },
                                 upstream: {protocol: 'udp', server: {address: k.ip('127.0.0.1'), port: 53}},
                             });
                             inbound = await daemon.inbound({
                                 implementation: k.socks5_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
                                 route: flow => k.route(upper, flow.destination),
-                                udp_idle_timeout: k.timeout(1000),
+                                udp_idle_timeout: { seconds: 1 },
                             });
                             break;
                         case 'close carrier': carrier.close(); break;
                         case 'close upper': upper.close(); await upper.wait(); break;
-                        case 'close service': service.drain({timeout: k.timeout(60000)}); await service.wait(); break;
+                        case 'close service': service.drain({timeout: { seconds: 60 }}); await service.wait(); break;
                         // References to the closed outbound never reach a later one.
                         case 'replace upper':
                             await daemon.outbound({via: k.host_network({}), resolve_server: hook, protocol: direct});
@@ -113,7 +113,7 @@ async fn policy_creates_and_closes_resources_while_running() -> Result<()> {
                         case 'reuse carrier':
                             await daemon.outbound({via: carrier, resolve_server: hook, protocol: direct});
                             break;
-                        case 'drain inbound': inbound.drain({timeout: k.timeout(60000)}); await inbound.wait(); break;
+                        case 'drain inbound': inbound.drain({timeout: { seconds: 60 }}); await inbound.wait(); break;
                     }
                     return [];
                 };
@@ -166,7 +166,7 @@ async fn a_dialer_drain_keeps_accepted_sessions_until_they_finish() -> Result<()
             export default async function (daemon) {
                 const direct = k.direct_outbound({});
                 const hook = async name => {
-                    if (name === 'drain') outbound.drain({timeout: k.timeout(60000)});
+                    if (name === 'drain') outbound.drain({timeout: { seconds: 60 }});
                     if (name === 'wait') await outbound.wait();
                     return [];
                 };
@@ -174,7 +174,7 @@ async fn a_dialer_drain_keeps_accepted_sessions_until_they_finish() -> Result<()
                 await daemon.inbound({
                     implementation: k.socks5_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
                     route: flow => k.route(outbound, flow.destination),
-                    udp_idle_timeout: k.timeout(1000),
+                    udp_idle_timeout: { seconds: 1 },
                 });
                 await daemon.serve();
             }
@@ -234,7 +234,7 @@ async fn startup_failure_releases_the_resources_created_before_failure() -> Resu
             await daemon.inbound({{
                 implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: {port}}}}}),
                 route: flow => k.route(outbound, flow.destination),
-                udp_idle_timeout: k.timeout(1000),
+                udp_idle_timeout: {{ seconds: 1 }},
             }});
             throw Error('later failure');
         }}
@@ -263,7 +263,7 @@ async fn a_dns_listener_drain_answers_accepted_queries_and_admits_no_new_ones() 
                 let listener;
                 const hook = async name => {
                     if (name === 'entered') await entered;
-                    if (name === 'drain') listener.drain({timeout: k.timeout(60000)});
+                    if (name === 'drain') listener.drain({timeout: { seconds: 60 }});
                     if (name === 'release') release();
                     if (name === 'wait') await listener.wait();
                     if (name === 'calls' && calls !== 1) throw Error(`${calls} DNS handler calls`);
@@ -339,12 +339,12 @@ async fn probes_measure_a_response_through_an_open_dialer() -> Result<()> {
                 const target = k.ip_endpoint(k.ip('127.0.0.1'), {port});
                 const probe = () => daemon.probe(outbound, {{
                     // The server closes after four bytes, which ends the read early.
-                    target, request: new Uint8Array([112, 105, 110, 103]), length: 8, timeout: k.timeout(10000),
+                    target, request: new Uint8Array([112, 105, 110, 103]), length: 8, timeout: {{ seconds: 10 }},
                 }});
                 const hook = async name => {{
                     if (name === 'probe') {{
                         const result = await probe();
-                        if (String.fromCharCode(...result.response) !== 'pong' || !(result.latency >= 0)) {{
+                        if (String.fromCharCode(...result.response) !== 'pong' || !(result.latency instanceof Temporal.Duration) || !(result.latency.total('milliseconds') >= 0)) {{
                             throw Error('unexpected probe result');
                         }}
                     }}

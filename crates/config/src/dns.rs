@@ -28,7 +28,7 @@ pub struct DnsServiceConfig {
     pub outbound: OutboundId,
     /// Zero disables the service's TTL cache.
     pub cache_capacity: u32,
-    #[ts(type = "Timeout")]
+    #[ts(type = "Temporal.DurationLike")]
     pub timeout: Duration,
 }
 

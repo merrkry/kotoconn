@@ -33,7 +33,7 @@ async fn typescript_anytls_routes_tcp_and_udp_over_an_http_carrier() -> Result<(
                 for (const implementation of [
                     k.http_inbound({{listen}}),
                     k.anytls_inbound({{listen, password: 'secret', tls: {{certificate: {pem:?}, private_key: {key:?}}}, padding_scheme: 'stop=2\n0=32-32\n1=256-256'}}),
-                ]) await daemon.inbound({{implementation, route: routing, udp_idle_timeout: k.timeout(30000)}});
+                ]) await daemon.inbound({{implementation, route: routing, udp_idle_timeout: {{ seconds: 30 }}}});
                 await daemon.serve();
             }}
         "#)).await?;
@@ -51,10 +51,10 @@ async fn typescript_anytls_routes_tcp_and_udp_over_an_http_carrier() -> Result<(
                 const lower = await daemon.outbound({{via: k.host_network({{}}), protocol: k.http_outbound({{server: k.ip_endpoint(k.ip('127.0.0.1'), {})}})}});
                 const anytls = await daemon.outbound({{via: lower, protocol: k.anytls_outbound({{
                     server: k.ip_endpoint(k.ip('127.0.0.1'), {}), password: 'secret',
-                    tls: {{server_name: 'localhost', certificate: {pem:?}}}, idle_session_timeout: k.timeout(60000),
+                    tls: {{server_name: 'localhost', certificate: {pem:?}}}, idle_session_timeout: {{ seconds: 60 }},
                 }})}});
                 const routing = flow => flow.protocol === 'udp' ? k.route_udp(anytls) : k.route(anytls, flow.destination);
-                await daemon.inbound({{implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: 0}}}}), route: routing, udp_idle_timeout: k.timeout(30000)}});
+                await daemon.inbound({{implementation: k.socks5_inbound({{listen: {{address: k.ip('127.0.0.1'), port: 0}}}}), route: routing, udp_idle_timeout: {{ seconds: 30 }}}});
                 await daemon.serve();
             }}
         "#, inbound(false).port(), inbound(true).port())).await?;

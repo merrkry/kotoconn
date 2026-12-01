@@ -26,7 +26,6 @@ pub(crate) fn declarations() -> String {
     ) -> crate::convert::Result<()> = Outbound::drain;
     let _: fn(&Outbound, napi::Env) -> crate::convert::Result<napi::sys::napi_value> =
         Outbound::wait;
-    let _: fn(&Timeout) -> f64 = Timeout::milliseconds;
 
     let _: fn(&Endpoint) -> u16 = Endpoint::port;
     let _: fn(&Endpoint) -> napi::Either<String, ()> = Endpoint::domain;
@@ -37,13 +36,11 @@ pub(crate) fn declarations() -> String {
         IpAddr::decl(&cfg),
         Cidr::decl(&cfg),
         Endpoint::decl(&cfg),
-        Timeout::decl(&cfg),
         Port::decl(&cfg),
         Mtu::decl(&cfg),
         Length::decl(&cfg),
         Byte::decl(&cfg),
         Bytes::decl(&cfg),
-        Milliseconds::decl(&cfg),
         Outbound::decl(&cfg),
         Inbound::decl(&cfg),
         concat!(

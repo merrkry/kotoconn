@@ -128,7 +128,7 @@ await daemon.inbound({{
     implementation: k.{inbound}_inbound({{
         listen: {{address: k.ip('0.0.0.0'), port: listenPort}}{extra}
     }}),
-    route: routing, udp_idle_timeout: k.timeout(30000)
+    route: routing, udp_idle_timeout: {{ seconds: 30 }}
 }});
 await daemon.serve();
 }}

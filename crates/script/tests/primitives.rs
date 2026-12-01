@@ -262,7 +262,7 @@ async fn cell_supports_prev_reuse_refcounting_rollback_and_direct_passthrough() 
             const inbound = await daemon.inbound({
                 implementation: k.http_inbound({ listen: { address: k.ip('127.0.0.1'), port: 0 } }),
                 route: (flow) => router.current(flow),
-                udp_idle_timeout: k.timeout(1000),
+                udp_idle_timeout: { seconds: 1 },
             });
             await daemon.serve();
             await router.replace(async (scope) => {

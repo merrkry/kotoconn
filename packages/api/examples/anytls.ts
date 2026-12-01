@@ -6,7 +6,6 @@ import {
   route,
   route_udp,
   socks5_inbound,
-  timeout,
   type Daemon,
 } from "@kotoconn/bindings";
 import { lookup } from "node:dns/promises";
@@ -19,7 +18,7 @@ export default async function (daemon: Daemon) {
       server: domain("proxy.example.com", 443),
       password: "replace-with-server-password",
       tls: { server_name: "proxy.example.com" },
-      idle_session_timeout: timeout(60_000),
+      idle_session_timeout: { seconds: 60 },
     }),
   });
 
@@ -29,7 +28,7 @@ export default async function (daemon: Daemon) {
     }),
     route: (flow) =>
       flow.protocol === "udp" ? route_udp(anytls) : route(anytls, flow.destination),
-    udp_idle_timeout: timeout(60_000),
+    udp_idle_timeout: { seconds: 60 },
   });
 
   await daemon.serve();
