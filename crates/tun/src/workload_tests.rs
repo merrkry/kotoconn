@@ -22,7 +22,7 @@ fn mixed_corrupt_and_valid_datagrams_preserve_decoder_state_across_reuse() {
             }
             .parse()
             .unwrap();
-            let mut encoder = udp::Encoder::new(mtu);
+            let encoder = udp::Encoder::new(mtu);
             let mut decoder = packet::Decoder::default();
             let now = Instant::now();
             for sequence in 0..128u64 {

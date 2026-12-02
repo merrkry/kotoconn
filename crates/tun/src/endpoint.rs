@@ -368,7 +368,7 @@ async fn transmit<W: PacketSend>(
     id: usize,
     mut device: W,
     mut input: queue::Receiver<Transmit>,
-    mut encoder: udp::Encoder,
+    encoder: udp::Encoder,
 ) -> Result<()> {
     let mut items = Vec::with_capacity(64);
     let mut packets = Vec::with_capacity(64);
@@ -377,6 +377,7 @@ async fn transmit<W: PacketSend>(
     let mut sent_bytes = 0u64;
 
     while input.recv_many(&mut items, 64).await != 0 {
+        let batch_len = items.len();
         for item in items.drain(..) {
             match item {
                 Transmit::Packet(packet) => packets.push(packet),
@@ -439,6 +440,7 @@ async fn transmit<W: PacketSend>(
                             let header = encoder
                                 .header(source, destination, size, size * parts.len())
                                 .expect("validated UDP aggregate");
+                            let head = header.as_slice();
                             flush_packets(
                                 &mut device,
                                 &mut packets,
@@ -446,11 +448,9 @@ async fn transmit<W: PacketSend>(
                                 &mut sent_bytes,
                             )
                             .await?;
-                            device
-                                .send_udp_segments(&header, &parts, size as u16)
-                                .await?;
+                            device.send_udp_segments(head, &parts, size as u16).await?;
                             sent_packets += parts.len() as u64;
-                            sent_bytes += (header.len() * parts.len() + size * parts.len()) as u64;
+                            sent_bytes += (head.len() * parts.len() + size * parts.len()) as u64;
                             parts.clear();
                             continue;
                         }
@@ -485,7 +485,9 @@ async fn transmit<W: PacketSend>(
             &mut sent_bytes,
         )
         .await?;
-        tokio::task::yield_now().await;
+        if batch_len == 64 {
+            tokio::task::yield_now().await;
+        }
     }
     tracing::debug!(
         queue = id,

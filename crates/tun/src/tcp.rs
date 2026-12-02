@@ -1,10 +1,10 @@
 //! TCP state belongs to the receive worker. Stream handles exchange immutable
 //! payload blocks and consumption notifications without locking the socket.
 use crate::{
-    packet::{FlowKey, Packet},
+    packet::{FlowId, FlowKey},
     pool::Pool,
     storage::PacketArena,
-    tcp_storage::Storage,
+    tcp_storage::{Counters, Storage},
     transmit::Transmit,
 };
 use bytes::{Buf, Bytes};
@@ -25,7 +25,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll, ready},
     time::Duration,
@@ -50,18 +50,12 @@ pub(crate) struct Link {
     pub gso: bool,
 }
 
-pub(crate) type Ready = (FlowKey, u64);
-
 struct Shared {
     attachment: SegQueue<direct::Attachment>,
     incoming: SegQueue<Bytes>,
     outgoing: SegQueue<Bytes>,
-    rx_used: Arc<AtomicUsize>,
-    rx_consumed: Arc<AtomicUsize>,
-    tx_used: Arc<AtomicUsize>,
-    tx_acked: Arc<AtomicUsize>,
-    rx_target: Arc<AtomicUsize>,
-    tx_target: Arc<AtomicUsize>,
+    rx: Arc<Counters>,
+    tx: Arc<Counters>,
     reader: AtomicWaker,
     writer: AtomicWaker,
     eof: AtomicBool,
@@ -69,8 +63,8 @@ struct Shared {
     abort: AtomicBool,
     reset: AtomicBool,
     queued: AtomicBool,
-    ready: mpsc::UnboundedSender<Ready>,
-    id: Ready,
+    ready: mpsc::UnboundedSender<FlowId>,
+    id: FlowId,
     pool: Pool,
 }
 
@@ -139,9 +133,9 @@ impl AsyncRead for Stream {
         }
         let n = out.filled().len() - before;
         if n != 0 {
-            let old = self.shared.rx_used.fetch_sub(n, Ordering::AcqRel);
+            let old = self.shared.rx.outstanding.fetch_sub(n, Ordering::AcqRel);
             debug_assert!(old >= n);
-            self.shared.rx_consumed.fetch_add(n, Ordering::Release);
+            self.shared.rx.released.fetch_add(n, Ordering::Release);
             self.shared.wake();
             budget.made_progress();
             return Poll::Ready(Ok(()));
@@ -181,15 +175,16 @@ impl AsyncWrite for Stream {
         }
         let available = self
             .shared
-            .tx_target
+            .tx
+            .target
             .load(Ordering::Acquire)
-            .saturating_sub(self.shared.tx_used.load(Ordering::Acquire));
+            .saturating_sub(self.shared.tx.outstanding.load(Ordering::Acquire));
         let n = data.len().min(available).min(65536);
         if n == 0 {
             return Poll::Pending;
         }
         let bytes = self.shared.pool.copy(&data[..n]);
-        self.shared.tx_used.fetch_add(n, Ordering::Release);
+        self.shared.tx.outstanding.fetch_add(n, Ordering::Release);
         self.shared.outgoing.push(bytes);
         self.shared.wake();
         budget.made_progress();
@@ -274,9 +269,9 @@ impl kotoconn_protocol::Stream for Stream {
     }
 
     fn consume_chunk(self: Pin<&mut Self>, n: usize) {
-        let old = self.shared.rx_used.fetch_sub(n, Ordering::AcqRel);
+        let old = self.shared.rx.outstanding.fetch_sub(n, Ordering::AcqRel);
         debug_assert!(old >= n);
-        self.shared.rx_consumed.fetch_add(n, Ordering::Release);
+        self.shared.rx.released.fetch_add(n, Ordering::Release);
         self.shared.wake();
     }
 
@@ -293,16 +288,20 @@ impl kotoconn_protocol::Stream for Stream {
         if self.write_eof {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
         let available = self
             .shared
-            .tx_target
+            .tx
+            .target
             .load(Ordering::Acquire)
-            .saturating_sub(self.shared.tx_used.load(Ordering::Acquire));
+            .saturating_sub(self.shared.tx.outstanding.load(Ordering::Acquire));
         let n = bytes.len().min(available);
         if n == 0 {
             return Poll::Pending;
         }
-        self.shared.tx_used.fetch_add(n, Ordering::Release);
+        self.shared.tx.outstanding.fetch_add(n, Ordering::Release);
         self.shared.outgoing.push(bytes.split_to(n));
         self.shared.wake();
         budget.made_progress();
@@ -405,20 +404,18 @@ impl Connection {
     pub fn new(
         flow: FlowKey,
         link: Link,
-        ready: mpsc::UnboundedSender<Ready>,
+        ready: mpsc::UnboundedSender<FlowId>,
         generation: u64,
         pool: Pool,
     ) -> io::Result<(Self, Accept)> {
+        let rx_counters = Counters::new(INITIAL);
+        let tx_counters = Counters::new(INITIAL);
         let shared = Arc::new(Shared {
             attachment: SegQueue::new(),
             incoming: SegQueue::new(),
             outgoing: SegQueue::new(),
-            rx_used: Arc::new(AtomicUsize::new(0)),
-            rx_consumed: Arc::new(AtomicUsize::new(0)),
-            tx_used: Arc::new(AtomicUsize::new(0)),
-            tx_acked: Arc::new(AtomicUsize::new(0)),
-            rx_target: Arc::new(AtomicUsize::new(INITIAL)),
-            tx_target: Arc::new(AtomicUsize::new(INITIAL)),
+            rx: rx_counters.clone(),
+            tx: tx_counters.clone(),
             reader: AtomicWaker::new(),
             writer: AtomicWaker::new(),
             eof: AtomicBool::new(false),
@@ -427,23 +424,11 @@ impl Connection {
             reset: AtomicBool::new(false),
             queued: AtomicBool::new(false),
             ready,
-            id: (flow, generation),
+            id: FlowId::Tcp(flow, generation),
             pool: pool.clone(),
         });
-        let rx = Storage::new(
-            pool.clone(),
-            shared.rx_target.clone(),
-            false,
-            shared.rx_used.clone(),
-            shared.rx_consumed.clone(),
-        );
-        let tx = Storage::new(
-            pool,
-            shared.tx_target.clone(),
-            true,
-            shared.tx_used.clone(),
-            shared.tx_acked.clone(),
-        );
+        let rx = Storage::new(pool.clone(), rx_counters, false);
+        let tx = Storage::new(pool, tx_counters, true);
         let mut socket = tcp::Socket::with_buffers(rx, tx);
         // Small replies and trailers must progress while earlier bytes await ACK.
         socket.set_nagle_enabled(false);
@@ -527,14 +512,14 @@ impl Connection {
             now.saturating_duration_since(self.epoch).as_micros() as i64,
         );
         self.rx_capacity
-            .complete(self.shared.rx_consumed.swap(0, Ordering::AcqRel), now);
+            .complete(self.shared.rx.released.swap(0, Ordering::AcqRel), now);
         self.tx_capacity
-            .complete(self.shared.tx_acked.swap(0, Ordering::AcqRel), now);
-        self.shared.rx_target.store(
+            .complete(self.shared.tx.released.swap(0, Ordering::AcqRel), now);
+        self.shared.rx.target.store(
             self.rx_capacity.target(now).min(MAX_WINDOW),
             Ordering::Release,
         );
-        self.shared.tx_target.store(
+        self.shared.tx.target.store(
             self.tx_capacity.target(now).min(MAX_WINDOW),
             Ordering::Release,
         );
@@ -579,12 +564,13 @@ impl Connection {
         packet: &crate::packet::Packet<'_>,
         repr: &TcpRepr<'_>,
         source: Option<Bytes>,
+        now: Instant,
         output: &queue::Sender<Transmit>,
         arena: &mut PacketArena,
     ) {
         self.socket
             .receive_context(|storage| storage.source = source);
-        self.input(&packet.ip, repr, Instant::now(), output, arena);
+        self.input(&packet.ip, repr, now, output, arena);
         self.socket.receive_context(|storage| storage.source = None);
     }
 
@@ -660,7 +646,10 @@ impl Connection {
                             break;
                         };
                         count += bytes.len();
-                        shared.rx_used.fetch_add(bytes.len(), Ordering::Release);
+                        shared
+                            .rx
+                            .outstanding
+                            .fetch_add(bytes.len(), Ordering::Release);
                         shared.incoming.push(bytes);
                     }
                     (count, ())
@@ -758,14 +747,19 @@ fn emit_scattered(
         return emit(arena, output, ip, repr, segment_size);
     }
     let count = storage.segment_count(range.clone());
-    let cost = crate::storage::charge(ip.buffer_len()) + count * std::mem::size_of::<Bytes>();
-    let permit = output.try_reserve(cost).map_err(|e| (e, cost))?;
-    let count = storage.segments(range);
-    let header_len = ip.header_len() + repr.header_len();
     // Small non-GSO segments pack cheaply into PacketArena's shared block and
     // avoid writev/Vec<Bytes> per-packet overhead; large frames (e.g. jumbo MTU)
     // benefit from skipping the payload copy.
-    let scattered = segment_size.is_some() || (ip.buffer_len() > 4096 && count.len() <= 64);
+    let scattered = segment_size.is_some() || (ip.buffer_len() > 4096 && count <= 64);
+    let cost = crate::storage::charge(ip.buffer_len())
+        + if scattered {
+            count * std::mem::size_of::<Bytes>()
+        } else {
+            0
+        };
+    let permit = output.try_reserve(cost).map_err(|e| (e, cost))?;
+    let header_len = ip.header_len() + repr.header_len();
+    let parts = scattered.then(|| storage.segments(range.clone(), count));
     let len = if scattered {
         header_len
     } else {
@@ -794,19 +788,15 @@ fn emit_scattered(
                 ip.payload_len() as u32,
             );
             TcpPacket::new_unchecked(tcp).set_checksum(seed);
-        } else if scattered {
+        } else if let Some(parts) = &parts {
             crate::checksum::fill_tcp_parts(
                 &mut TcpPacket::new_unchecked(tcp),
-                &count,
+                parts,
                 &ip.src_addr(),
                 &ip.dst_addr(),
             );
         } else {
-            let mut at = repr.header_len();
-            for part in &count {
-                tcp[at..at + part.len()].copy_from_slice(part);
-                at += part.len();
-            }
+            storage.copy_range(range.clone(), &mut tcp[repr.header_len()..]);
             crate::checksum::fill_tcp(
                 &mut TcpPacket::new_unchecked(tcp),
                 &ip.src_addr(),
@@ -814,17 +804,14 @@ fn emit_scattered(
             );
         }
     });
-    permit.send(match segment_size {
-        Some(size) => Transmit::TcpGso {
+    permit.send(match (segment_size, parts) {
+        (Some(size), Some(payload)) => Transmit::TcpGso {
             packet,
-            payload: count,
+            payload,
             segment_size: size.get(),
         },
-        None if scattered => Transmit::PacketVectors {
-            packet,
-            payload: count,
-        },
-        None => Transmit::Packet(packet),
+        (None, Some(payload)) => Transmit::PacketVectors { packet, payload },
+        _ => Transmit::Packet(packet),
     });
     Ok(())
 }
@@ -871,31 +858,17 @@ fn emit(
     Ok(())
 }
 
-pub(crate) struct Rejector {
-    arena: PacketArena,
-}
-
-impl Rejector {
-    pub fn new(_: usize) -> Self {
-        Self {
-            arena: PacketArena::default(),
-        }
+pub(crate) fn reject(
+    arena: &mut PacketArena,
+    output: &queue::Sender<Transmit>,
+    ip: &IpRepr,
+    repr: &TcpRepr<'_>,
+) -> Result<(), queue::Error> {
+    if repr.control == TcpControl::Rst {
+        return Ok(());
     }
-
-    pub fn reject(
-        &mut self,
-        packet: &Packet<'_>,
-        output: &queue::Sender<Transmit>,
-    ) -> Result<(), queue::Error> {
-        let Some((_, repr)) = packet.tcp() else {
-            return Ok(());
-        };
-        if repr.control == TcpControl::Rst {
-            return Ok(());
-        }
-        let (ip, repr) = tcp::Socket::<tcp::SocketBuffer>::rst_reply(&packet.ip, &repr);
-        emit(&mut self.arena, output, ip, repr, None).map_err(|(error, _)| error)
-    }
+    let (ip, repr) = tcp::Socket::<tcp::SocketBuffer>::rst_reply(ip, repr);
+    emit(arena, output, ip, repr, None).map_err(|(error, _)| error)
 }
 
 #[cfg(test)]
@@ -933,13 +906,9 @@ mod tests {
             };
             let ip = IpRepr::new(source, destination, IpProtocol::Tcp, repr.buffer_len(), 64);
             let (output, mut input) = queue::channel(INITIAL, Transmit::size);
-            let mut storage = Storage::new(
-                Pool::default(),
-                Arc::new(AtomicUsize::new(INITIAL)),
-                true,
-                Arc::new(AtomicUsize::new(data.len())),
-                Arc::new(AtomicUsize::new(0)),
-            );
+            let counters = Counters::new(INITIAL);
+            counters.outstanding.store(data.len(), Ordering::Release);
+            let mut storage = Storage::new(Pool::default(), counters, true);
             for part in data.chunks(8192) {
                 storage.push(Bytes::copy_from_slice(part));
             }
@@ -1126,7 +1095,7 @@ mod tests {
                 final_ack = Some((ack.ack_number.unwrap(), ack.window_len));
             }
         }
-        assert_eq!(conn.shared.rx_used.load(Ordering::Acquire), INITIAL);
+        assert_eq!(conn.shared.rx.outstanding.load(Ordering::Acquire), INITIAL);
         assert_eq!(final_ack, Some((TcpSeqNumber(101) + INITIAL, 0)));
         drop(stream);
     }

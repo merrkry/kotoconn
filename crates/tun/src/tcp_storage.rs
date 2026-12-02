@@ -11,15 +11,30 @@ use std::{
     },
 };
 
+/// Per-direction window counters shared between `tcp::Shared` and `Storage`.
+pub(crate) struct Counters {
+    pub target: AtomicUsize,
+    pub outstanding: AtomicUsize,
+    pub released: AtomicUsize,
+}
+
+impl Counters {
+    pub fn new(initial: usize) -> Arc<Self> {
+        Arc::new(Self {
+            target: AtomicUsize::new(initial),
+            outstanding: AtomicUsize::new(0),
+            released: AtomicUsize::new(0),
+        })
+    }
+}
+
 /// Sparse logical offsets preserve out-of-order data without allocating holes.
 /// A block is immutable after insertion; replacing overlaps splits its views.
 pub(crate) struct Storage {
     blocks: BTreeMap<usize, Bytes>,
     head: usize,
     length: usize,
-    pub target: Arc<AtomicUsize>,
-    pub outstanding: Arc<AtomicUsize>,
-    pub released: Arc<AtomicUsize>,
+    pub counters: Arc<Counters>,
     tx: bool,
     pool: Pool,
     scratch: Bytes,
@@ -27,20 +42,12 @@ pub(crate) struct Storage {
 }
 
 impl Storage {
-    pub fn new(
-        pool: Pool,
-        target: Arc<AtomicUsize>,
-        tx: bool,
-        outstanding: Arc<AtomicUsize>,
-        released: Arc<AtomicUsize>,
-    ) -> Self {
+    pub fn new(pool: Pool, counters: Arc<Counters>, tx: bool) -> Self {
         Self {
             blocks: BTreeMap::new(),
             head: 0,
             length: 0,
-            target,
-            outstanding,
-            released,
+            counters,
             tx,
             pool,
             scratch: Bytes::new(),
@@ -59,10 +66,10 @@ impl Storage {
         usize::from(prefix) + self.blocks.range(start..end).count()
     }
 
-    pub fn segments(&self, range: std::ops::Range<usize>) -> Vec<Bytes> {
+    pub fn segments(&self, range: std::ops::Range<usize>, capacity: usize) -> Vec<Bytes> {
         let mut position = self.head + range.start;
         let end = self.head + range.end;
-        let mut result = Vec::new();
+        let mut result = Vec::with_capacity(capacity);
         while position < end {
             // SAFETY: dispatch selects a range inside the contiguous TX prefix.
             let (&start, bytes) = self
@@ -76,6 +83,26 @@ impl Storage {
             position += count;
         }
         result
+    }
+
+    pub fn copy_range(&self, range: std::ops::Range<usize>, out: &mut [u8]) {
+        debug_assert_eq!(range.len(), out.len());
+        let mut position = self.head + range.start;
+        let end = self.head + range.end;
+        let mut at = 0;
+        while position < end {
+            // SAFETY: dispatch selects a range inside the contiguous TX prefix.
+            let (&start, bytes) = self
+                .blocks
+                .range(..=position)
+                .next_back()
+                .expect("TX segment");
+            let count = (end - position).min(start + bytes.len() - position);
+            debug_assert!(count != 0);
+            out[at..at + count].copy_from_slice(&bytes[position - start..position - start + count]);
+            position += count;
+            at += count;
+        }
     }
 
     pub fn push(&mut self, bytes: Bytes) -> usize {
@@ -136,7 +163,7 @@ impl Storage {
 
 impl Buffer for Storage {
     fn capacity(&self) -> usize {
-        self.target.load(Ordering::Acquire)
+        self.counters.target.load(Ordering::Acquire)
     }
 
     fn len(&self) -> usize {
@@ -154,9 +181,9 @@ impl Buffer for Storage {
 
     fn window(&self) -> usize {
         self.capacity().saturating_sub(if self.tx {
-            self.outstanding.load(Ordering::Acquire)
+            self.counters.outstanding.load(Ordering::Acquire)
         } else {
-            self.length + self.outstanding.load(Ordering::Acquire)
+            self.length + self.counters.outstanding.load(Ordering::Acquire)
         })
     }
 
@@ -278,9 +305,9 @@ impl Buffer for Storage {
             self.scratch = Bytes::new();
         }
         if self.tx && count != 0 {
-            let old = self.outstanding.fetch_sub(count, Ordering::AcqRel);
+            let old = self.counters.outstanding.fetch_sub(count, Ordering::AcqRel);
             debug_assert!(old >= count);
-            self.released.fetch_add(count, Ordering::Release);
+            self.counters.released.fetch_add(count, Ordering::Release);
         }
     }
 }
@@ -290,13 +317,7 @@ mod tests {
     use super::*;
 
     fn storage(tx: bool) -> Storage {
-        Storage::new(
-            Pool::default(),
-            Arc::new(AtomicUsize::new(128 * 1024)),
-            tx,
-            Arc::new(AtomicUsize::new(0)),
-            Arc::new(AtomicUsize::new(0)),
-        )
+        Storage::new(Pool::default(), Counters::new(128 * 1024), tx)
     }
 
     #[test]
@@ -357,16 +378,18 @@ mod tests {
         let mut tx = storage(true);
         let bytes = tx.pool.copy(b"abcdefgh");
         let pointer = bytes.as_ptr();
-        tx.outstanding.store(bytes.len(), Ordering::Release);
+        tx.counters
+            .outstanding
+            .store(bytes.len(), Ordering::Release);
         tx.push(bytes);
         assert_eq!(tx.get_allocated(0, 8).as_ptr(), pointer);
         assert_eq!(tx.get_allocated(2, 4), b"cdef");
-        assert_eq!(tx.outstanding.load(Ordering::Acquire), 8);
+        assert_eq!(tx.counters.outstanding.load(Ordering::Acquire), 8);
         tx.dequeue_allocated(3);
         assert_eq!(tx.get_allocated(0, 8), b"defgh");
-        assert_eq!(tx.outstanding.load(Ordering::Acquire), 5);
+        assert_eq!(tx.counters.outstanding.load(Ordering::Acquire), 5);
         tx.dequeue_allocated(5);
         assert!(tx.blocks.is_empty());
-        assert_eq!(tx.released.load(Ordering::Acquire), 8);
+        assert_eq!(tx.counters.released.load(Ordering::Acquire), 8);
     }
 }

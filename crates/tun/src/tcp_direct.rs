@@ -100,7 +100,7 @@ impl Direct {
                         count += bytes.len();
                         self.upload.push_back(bytes);
                     }
-                    shared.rx_used.fetch_add(count, Ordering::Relaxed);
+                    shared.rx.outstanding.fetch_add(count, Ordering::Relaxed);
                     (count, ())
                 })
                 .map_err(io::Error::other)?;
@@ -135,9 +135,9 @@ impl Direct {
                     self.upload.pop_front();
                 }
             }
-            let old = shared.rx_used.fetch_sub(count, Ordering::Relaxed);
+            let old = shared.rx.outstanding.fetch_sub(count, Ordering::Relaxed);
             debug_assert!(old >= count);
-            shared.rx_consumed.fetch_add(count, Ordering::Relaxed);
+            shared.rx.released.fetch_add(count, Ordering::Relaxed);
             self.sent += count as u64;
         }
 
@@ -159,14 +159,22 @@ impl Direct {
         shared: &Shared,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
+        // Drain bytes written to `Stream` before handoff so they are not lost
+        // and their already-charged `tx.outstanding` credit can be transmitted and ACKed.
+        while let Some(bytes) = shared.outgoing.pop() {
+            socket
+                .send_buffer(|storage| (storage.push(bytes), ()))
+                .map_err(io::Error::other)?;
+        }
         for _ in 0..32 {
             if self.peer_eof && self.download.is_empty() {
                 return Poll::Ready(Ok(()));
             }
             let available = shared
-                .tx_target
+                .tx
+                .target
                 .load(Ordering::Relaxed)
-                .saturating_sub(shared.tx_used.load(Ordering::Relaxed));
+                .saturating_sub(shared.tx.outstanding.load(Ordering::Relaxed));
             if available == 0 {
                 return Poll::Pending;
             }
@@ -185,7 +193,7 @@ impl Direct {
             }
             let count = available.min(self.download.len());
             let bytes = self.download.split_to(count);
-            shared.tx_used.fetch_add(count, Ordering::Relaxed);
+            shared.tx.outstanding.fetch_add(count, Ordering::Relaxed);
             socket
                 .send_buffer(|storage| (storage.push(bytes), ()))
                 .map_err(io::Error::other)?;

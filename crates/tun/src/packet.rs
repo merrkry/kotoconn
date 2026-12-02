@@ -14,6 +14,12 @@ pub(crate) struct FlowKey {
     pub destination: SocketAddr,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum FlowId {
+    Tcp(FlowKey, u64),
+    Udp(FlowKey, u64),
+}
+
 #[derive(Debug)]
 pub(crate) enum Payload<'a> {
     Borrowed(&'a [u8]),
@@ -90,6 +96,7 @@ impl Packet<'_> {
         data
     }
 
+    #[cfg(test)]
     pub fn tcp(&self) -> Option<(FlowKey, TcpRepr<'_>)> {
         self.tcp_with_checksum(false)
     }
@@ -185,10 +192,10 @@ struct Assembly {
 const ASSEMBLY_METADATA: usize = std::mem::size_of::<(FragmentKey, Assembly)>();
 
 impl Assembly {
-    fn poison(&mut self) {
+    fn poison(&mut self, now: Instant) {
         self.ranges.clear();
         self.data = Vec::new();
-        self.lease.resize(ASSEMBLY_METADATA, Instant::now());
+        self.lease.resize(ASSEMBLY_METADATA, now);
         self.poisoned = true;
     }
 }
@@ -206,8 +213,18 @@ pub(crate) struct Parsed<'a> {
 }
 
 impl<'a> Parsed<'a> {
+    pub fn is_supported_transport(&self) -> bool {
+        matches!(self.ip.next_header(), IpProtocol::Tcp | IpProtocol::Udp)
+    }
+
     pub fn route(&self) -> Option<RouteKey> {
         if let Some(key) = self.fragment_key() {
+            // IPv4 fragment keys include protocol, so non-TCP/UDP fragments can
+            // never collide with a TCP/UDP assembly. IPv6 keys omit protocol, so
+            // ICMPv6 fragments still route for conflict checks against live entries.
+            if key.ipv4_protocol.is_some() && !self.is_supported_transport() {
+                return None;
+            }
             return Some(RouteKey::Fragment(key));
         }
         self.first_route()
@@ -425,6 +442,17 @@ impl Decoder {
         if !binding.active(now) {
             return None;
         }
+        if binding.is_conflicted() {
+            if self.fragments.get(&binding.key).is_some_and(|assembly| {
+                assembly
+                    .binding
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, binding))
+            }) {
+                self.fragments.remove(&binding.key);
+            }
+            return None;
+        }
         let parsed = parse(data)?;
         debug_assert_eq!(parsed.fragment_key(), Some(binding.key));
         if self.fragments.get(&binding.key).is_some_and(|assembly| {
@@ -470,6 +498,9 @@ impl Decoder {
         self.expire(now);
 
         if let std::collections::hash_map::Entry::Vacant(entry) = self.fragments.entry(key) {
+            if !matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
+                return None;
+            }
             let lease = self.limits.reserve(ASSEMBLY_METADATA, now)?;
             let expires = binding
                 .as_ref()
@@ -519,8 +550,12 @@ impl Decoder {
                     .any(|(start, stop)| start < end && stop > offset))
             || assembly.data.len() > 65535 - prefix_len
         {
-            // RFC 5722: poison the whole IPv6 datagram until its original expiry.
-            assembly.poison();
+            if ipv4 {
+                self.fragments.remove(&key);
+            } else {
+                // RFC 5722: poison the whole IPv6 datagram until its original expiry.
+                assembly.poison(now);
+            }
             return None;
         }
 
@@ -532,8 +567,9 @@ impl Decoder {
             return None;
         }
 
-        // Avoid Vec's geometric growth exceeding the reserved allowance. The
-        // allocator may still supply extra capacity, which must also be charged.
+        // Avoid Vec's geometric growth exceeding the reserved allowance or crowding
+        // out concurrent interleaved datagrams. The allocator may still supply
+        // extra capacity, which must also be charged.
         assembly.data.reserve_exact(length - assembly.data.len());
         if !assembly
             .lease
@@ -544,7 +580,11 @@ impl Decoder {
         }
 
         if assembly.ranges.add(offset, data.len()).is_err() {
-            assembly.poison();
+            if ipv4 {
+                self.fragments.remove(&key);
+            } else {
+                assembly.poison(now);
+            }
             return None;
         }
         if !more {
@@ -573,6 +613,9 @@ impl Decoder {
             return None;
         }
         let assembly = self.fragments.remove(&key)?;
+        if binding.is_some_and(|binding| binding.is_conflicted()) {
+            return None;
+        }
         assembly.lease.complete(now);
         // Drop any spare capacity from allocator rounding so downstream queues
         // charging `payload.len()` account for actual retained storage.

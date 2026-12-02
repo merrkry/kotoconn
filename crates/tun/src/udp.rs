@@ -1,4 +1,5 @@
-use crate::{packet::FlowKey, storage::PacketArena};
+use crate::packet::FlowKey;
+#[cfg(test)]
 use bytes::Bytes;
 use smoltcp::{phy::ChecksumCapabilities, wire::*};
 use std::{
@@ -168,20 +169,10 @@ impl<'a> Iterator for Frames<'a> {
 }
 
 /// Each writer packs its own packets. Only fragment identifiers cross writers.
+#[derive(Clone)]
 pub(crate) struct Encoder {
     mtu: usize,
     identifiers: Arc<Identifiers>,
-    arena: PacketArena,
-}
-
-impl Clone for Encoder {
-    fn clone(&self) -> Self {
-        Self {
-            mtu: self.mtu,
-            identifiers: self.identifiers.clone(),
-            arena: PacketArena::default(),
-        }
-    }
 }
 
 impl Encoder {
@@ -194,7 +185,6 @@ impl Encoder {
                 ipv4: AtomicU16::new(rand::random()),
                 ipv6: AtomicU32::new(rand::random()),
             }),
-            arena: PacketArena::default(),
         }
     }
 
@@ -207,12 +197,12 @@ impl Encoder {
     /// Header for a checksum-offloaded UDP aggregate. Individual datagrams must
     /// fit the link MTU; IP fragmentation remains the ordinary encoder's job.
     pub fn header(
-        &mut self,
+        &self,
         source: SocketAddr,
         destination: SocketAddr,
         size: usize,
         total: usize,
-    ) -> Option<Bytes> {
+    ) -> Option<FrameHeader> {
         let ip_len = if source.is_ipv4() { 20 } else { 40 };
         if !self.can_offload(source, destination, size)
             || total > if source.is_ipv4() { 65507 } else { 65527 }
@@ -226,25 +216,22 @@ impl Encoder {
             8 + total,
             64,
         );
-        Some(
-            self.arena
-                .encode(ip_len + 8, |bytes| {
-                    ip.emit(&mut bytes[..ip_len], &ChecksumCapabilities::default());
-                    // SAFETY: The arena allocated both fixed headers; the checks above
-                    // bound the aggregate's UDP length and preserve address families.
-                    let mut udp = UdpPacket::new_unchecked(&mut bytes[ip_len..]);
-                    udp.set_src_port(source.port());
-                    udp.set_dst_port(destination.port());
-                    udp.set_len((8 + total) as u16);
-                    udp.set_checksum(checksum::pseudo_header(
-                        &ip.src_addr(),
-                        &ip.dst_addr(),
-                        IpProtocol::Udp,
-                        (8 + total) as u32,
-                    ));
-                })
-                .1,
-        )
+        let len = ip_len + 8;
+        let mut bytes = [0u8; 56];
+        ip.emit(&mut bytes[..ip_len], &ChecksumCapabilities::default());
+        // SAFETY: `bytes` (56 B) holds both fixed headers; the checks above
+        // bound the aggregate's UDP length and preserve address families.
+        let mut udp = UdpPacket::new_unchecked(&mut bytes[ip_len..len]);
+        udp.set_src_port(source.port());
+        udp.set_dst_port(destination.port());
+        udp.set_len((8 + total) as u16);
+        udp.set_checksum(checksum::pseudo_header(
+            &ip.src_addr(),
+            &ip.dst_addr(),
+            IpProtocol::Udp,
+            (8 + total) as u32,
+        ));
+        Some(FrameHeader { bytes, len })
     }
 
     /// Produce wire frames as stack headers paired with borrowed payload slices
@@ -321,7 +308,7 @@ impl Encoder {
 
     #[cfg(test)]
     pub fn encode(
-        &mut self,
+        &self,
         source: SocketAddr,
         destination: SocketAddr,
         payload: &[u8],
@@ -331,11 +318,10 @@ impl Encoder {
             frames
                 .map(|(header, body)| {
                     let head = header.as_slice();
-                    let (_, bytes) = self.arena.encode(head.len() + body.len(), |out| {
-                        out[..head.len()].copy_from_slice(head);
-                        out[head.len()..].copy_from_slice(body);
-                    });
-                    bytes
+                    let mut out = Vec::with_capacity(head.len() + body.len());
+                    out.extend_from_slice(head);
+                    out.extend_from_slice(body);
+                    Bytes::from(out)
                 })
                 .collect(),
         )

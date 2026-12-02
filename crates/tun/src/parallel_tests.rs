@@ -233,7 +233,7 @@ async fn fragments_cross_receive_queues_and_replies_keep_the_flow_owner() {
         ));
     }
     let endpoint = tokio::spawn(run(queues, 1280, context.clone()));
-    let mut encoder = udp::Encoder::new(1280);
+    let encoder = udp::Encoder::new(1280);
 
     for (source, destination) in [
         ("192.0.2.2:12345", "198.51.100.1:443"),
@@ -412,7 +412,7 @@ async fn a_stalled_udp_reader_does_not_block_other_flows_or_shutdown() {
         65535,
         context.clone(),
     ));
-    let mut encoder = udp::Encoder::new(65535);
+    let encoder = udp::Encoder::new(65535);
     let source = "192.0.2.2:12345".parse().unwrap();
     let packet = encoder
         .encode(source, "198.51.100.1:443".parse().unwrap(), &[7; 16384])
@@ -543,7 +543,7 @@ async fn sparse_udp_activity_preserves_only_its_session_and_expired_flows_can_be
         1500,
         context.clone(),
     ));
-    let mut encoder = udp::Encoder::new(1500);
+    let encoder = udp::Encoder::new(1500);
     let source = "192.0.2.2:12345".parse().unwrap();
     for cycle in 0..16u8 {
         let a = encoder

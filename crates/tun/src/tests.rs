@@ -148,7 +148,7 @@ fn udp_offload_encodes_a_computed_zero_checksum_as_all_ones() {
     for ipv6 in [false, true] {
         let flow = flow(ipv6);
         let start = if ipv6 { 40 } else { 20 };
-        let mut encoder = udp::Encoder::new(65535);
+        let encoder = udp::Encoder::new(65535);
         let seed = encoder
             .encode(flow.source, flow.destination, &[0; 2])
             .unwrap()
@@ -222,18 +222,18 @@ fn udp_offload_encodes_a_computed_zero_checksum_as_all_ones() {
 fn udp_output_views_segment_into_valid_wire_datagrams() {
     for ipv6 in [false, true] {
         let flow = flow(ipv6);
-        let mut encoder = udp::Encoder::new(1500);
+        let encoder = udp::Encoder::new(1500);
         let size = 1232;
         let payload: Vec<_> = (0..3).flat_map(|i| vec![i; size]).collect();
         let header = encoder
             .header(flow.source, flow.destination, size, payload.len())
             .unwrap();
-        let mut aggregate = header.to_vec();
+        let mut aggregate = header.as_slice().to_vec();
         aggregate.extend_from_slice(&payload);
         let metadata = tun_rs::VirtioNetHdr {
             flags: 1,
             gso_type: tun_rs::VIRTIO_NET_HDR_GSO_UDP_L4,
-            hdr_len: header.len() as u16,
+            hdr_len: header.as_slice().len() as u16,
             gso_size: size as u16,
             csum_start: if ipv6 { 40 } else { 20 },
             csum_offset: 6,
@@ -286,7 +286,7 @@ fn udp_roundtrips_empty_and_fragmented_datagrams_in_both_families() {
                 maximum,
             ] {
                 let payload: Vec<_> = (0..size).map(|i| (i % 251) as u8).collect();
-                let mut encoder = udp::Encoder::new(mtu);
+                let encoder = udp::Encoder::new(mtu);
                 let mut packets = encoder
                     .encode(flow.source, flow.destination, &payload)
                     .unwrap();
@@ -400,11 +400,12 @@ fn ipv6_overlaps_poison_the_datagram_but_atomic_fragments_are_independent() {
 #[test]
 fn closed_tcp_ports_use_rfc_reset_sequence_numbers() {
     for ipv6 in [false, true] {
-        let mut rejector = tcp::Rejector::new(1280);
+        let mut arena = storage::PacketArena::default();
         let (output, mut replies) =
             kotoconn_protocol::queue::channel(128 * 1024, transmit::Transmit::size);
         let syn = decoded(&segment(flow(ipv6), 100, None, TcpControl::Syn, &[]));
-        rejector.reject(&syn, &output).unwrap();
+        let (_, repr) = syn.tcp().unwrap();
+        tcp::reject(&mut arena, &output, &syn.ip, &repr).unwrap();
         let transmit::Transmit::Packet(bytes) = replies.try_recv().unwrap() else {
             panic!("packet expected")
         };
@@ -413,7 +414,8 @@ fn closed_tcp_ports_use_rfc_reset_sequence_numbers() {
         assert_eq!(repr.control, TcpControl::Rst);
         assert_eq!(repr.ack_number, Some(TcpSeqNumber(101)));
         let ack = decoded(&segment(flow(ipv6), 100, Some(999), TcpControl::None, &[]));
-        rejector.reject(&ack, &output).unwrap();
+        let (_, repr) = ack.tcp().unwrap();
+        tcp::reject(&mut arena, &output, &ack.ip, &repr).unwrap();
         let transmit::Transmit::Packet(bytes) = replies.try_recv().unwrap() else {
             panic!("packet expected")
         };
@@ -422,7 +424,8 @@ fn closed_tcp_ports_use_rfc_reset_sequence_numbers() {
         assert_eq!(repr.seq_number, TcpSeqNumber(999));
         assert_eq!(repr.ack_number, None);
         let rst = decoded(&segment(flow(ipv6), 100, None, TcpControl::Rst, &[]));
-        rejector.reject(&rst, &output).unwrap();
+        let (_, repr) = rst.tcp().unwrap();
+        tcp::reject(&mut arena, &output, &rst.ip, &repr).unwrap();
         assert!(replies.try_recv().is_err());
     }
 }
@@ -431,12 +434,13 @@ fn closed_tcp_ports_use_rfc_reset_sequence_numbers() {
 async fn dropped_resets_do_not_scatter_queued_packets_across_blocks() {
     use kotoconn_protocol::queue;
 
-    for mtu in [1500, 65535] {
-        let mut rejector = tcp::Rejector::new(mtu);
+    for _ in [1500, 65535] {
+        let mut arena = storage::PacketArena::default();
         let (output, mut replies) = queue::channel(128 * 1024, transmit::Transmit::size);
         let syn = decoded(&segment(flow(false), 100, None, TcpControl::Syn, &[]));
+        let (_, repr) = syn.tcp().unwrap();
         let mut queued = 0;
-        while rejector.reject(&syn, &output).is_ok() {
+        while tcp::reject(&mut arena, &output, &syn.ip, &repr).is_ok() {
             queued += 1;
         }
         assert!(queued * 40 > 16 * 1024);
@@ -445,9 +449,12 @@ async fn dropped_resets_do_not_scatter_queued_packets_across_blocks() {
         // consume an entire arena block if admission happens after encoding.
         for _ in 0..queued {
             drop(replies.try_recv().unwrap());
-            rejector.reject(&syn, &output).unwrap();
+            tcp::reject(&mut arena, &output, &syn.ip, &repr).unwrap();
             for _ in 0..512 {
-                assert_eq!(rejector.reject(&syn, &output), Err(queue::Error::Full));
+                assert_eq!(
+                    tcp::reject(&mut arena, &output, &syn.ip, &repr),
+                    Err(queue::Error::Full)
+                );
             }
         }
         let mut packets = Vec::new();
@@ -994,7 +1001,7 @@ fn concurrent_reassembly_keeps_datagrams_separate_across_workers() {
         let mut decoders = [Decoder::new(limits.clone()), Decoder::new(limits)];
         let f = flow(ipv6);
         let now = Instant::now();
-        let mut encoder = udp::Encoder::new(1280);
+        let encoder = udp::Encoder::new(1280);
         let mut datagrams = Vec::new();
         for index in 0..8 {
             let frames = encoder
@@ -1023,7 +1030,7 @@ fn reassembly_fits_its_allowance_without_geometric_buffer_growth() {
         let mut decoders = [Decoder::new(limits.clone()), Decoder::new(limits)];
         let f = flow(ipv6);
         let now = Instant::now();
-        let mut encoder = udp::Encoder::new(1280);
+        let encoder = udp::Encoder::new(1280);
 
         // Payload and metadata fit, but Vec's geometric growth would not.
         // Completing on one worker must release the shared allowance for another.
@@ -1057,7 +1064,7 @@ fn idle_reassembly_releases_shared_storage_on_expiry_or_pressure() {
             let mut active = Decoder::new(limits);
             let f = flow(ipv6);
             let now = Instant::now();
-            let mut encoder = udp::Encoder::new(1280);
+            let encoder = udp::Encoder::new(1280);
             for _ in 0..64 {
                 let frames = encoder.encode(f.source, f.destination, &[7; 2500]).unwrap();
                 assert!(idle.decode(&frames[0], now).is_none());
@@ -1089,5 +1096,284 @@ fn idle_reassembly_releases_shared_storage_on_expiry_or_pressure() {
             }
             assert_eq!(completed.unwrap().udp().unwrap().1, [9; 2500]);
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offload_normalize_accepts_zeroed_gso_lengths() {
+    let flow = flow(false);
+    let size = 1232;
+    let payload: Vec<_> = (0..2).flat_map(|i| vec![i; size]).collect();
+    let encoder = udp::Encoder::new(1500);
+    let header = encoder
+        .header(flow.source, flow.destination, size, payload.len())
+        .unwrap();
+    let mut frame = vec![0; tun_rs::VIRTIO_NET_HDR_LEN];
+    frame.extend_from_slice(header.as_slice());
+    frame.extend_from_slice(&payload);
+    // Simulate Linux GSO frames arriving with zeroed IPv4 total_len and UDP len.
+    let ip_offset = tun_rs::VIRTIO_NET_HDR_LEN;
+    frame[ip_offset + 2..ip_offset + 4].fill(0);
+    frame[ip_offset + 24..ip_offset + 26].fill(0);
+    tun_rs::VirtioNetHdr {
+        flags: 1,
+        gso_type: tun_rs::VIRTIO_NET_HDR_GSO_UDP_L4,
+        hdr_len: 28,
+        gso_size: size as u16,
+        csum_start: 20,
+        csum_offset: 6,
+    }
+    .encode(&mut frame[..tun_rs::VIRTIO_NET_HDR_LEN])
+    .unwrap();
+    let (verified, segment_size) = offload::normalize(&mut frame).unwrap();
+    assert!(verified);
+    assert_eq!(segment_size, Some(size as u16));
+}
+
+#[test]
+fn reassembly_drops_malformed_ipv4_without_poisoning_and_detects_icmpv6_conflicts() {
+    let now = Instant::now();
+    // Malformed IPv4 fragment removes the assembly instead of poisoning the ID.
+    let f4 = flow(false);
+    let frames4 = udp::Encoder::new(1280)
+        .encode(f4.source, f4.destination, &[5; 2500])
+        .unwrap();
+    let mut bad = frames4[1].to_vec();
+    let mut ip4 = Ipv4Packet::new_unchecked(&mut bad);
+    ip4.set_next_header(IpProtocol::Icmp);
+    ip4.fill_checksum();
+    // Non-TCP/UDP IPv4 fragments must not be routed into fragment storage at all.
+    assert!(packet::parse(&bad).unwrap().route().is_none());
+
+    // Trigger an IPv4 reassembly validation error (fragment past the recorded total length).
+    let mut decoder4 = Decoder::default();
+    assert!(decoder4.decode(&frames4[1], now).is_none());
+    let mut bad_past_end = frames4[1].to_vec();
+    let mut ip4 = Ipv4Packet::new_unchecked(&mut bad_past_end);
+    ip4.set_frag_offset(ip4.frag_offset() + 8);
+    ip4.fill_checksum();
+    assert!(decoder4.decode(&bad_past_end, now).is_none());
+    // Re-sending the valid fragments immediately succeeds because IPv4 does not poison.
+    let mut completed = None;
+    for frame in &frames4 {
+        completed = decoder4
+            .decode(frame, now)
+            .map(Packet::into_owned)
+            .or(completed);
+    }
+    assert_eq!(completed.unwrap().udp().unwrap().1, [5; 2500]);
+
+    // Conflicting ICMPv6 fragment poisons an existing IPv6 UDP binding even when
+    // it arrives before the owner decodes the first delivery, while standalone
+    // ICMPv6 fragments never allocate a route or assembly entry.
+    let f6 = flow(true);
+    let encoder6 = udp::Encoder::new(1280);
+    let frames6 = encoder6
+        .encode(f6.source, f6.destination, &[3; 2500])
+        .unwrap();
+    let mut icmp6 = frames6[1].to_vec();
+    icmp6[40] = u8::from(IpProtocol::Icmpv6);
+
+    let limits = packet::ReassemblyLimits::default();
+    let routes = fragments::Routes::new(1, limits.clone());
+    let mut decoder6 = Decoder::new(limits);
+    let parsed_icmp6 = packet::parse(&icmp6).unwrap();
+    let packet::RouteKey::Fragment(key6) = parsed_icmp6.route().unwrap() else {
+        panic!("expected IPv6 fragment key");
+    };
+    assert!(
+        routes
+            .route(
+                0,
+                key6,
+                None,
+                parsed_icmp6.is_supported_transport(),
+                Received {
+                    bytes: icmp6.clone().into(),
+                    allocation_size: icmp6.len(),
+                    checksum_verified: false,
+                    udp_segment_size: None,
+                },
+                now,
+            )
+            .is_none()
+    );
+
+    // Admit UDP fragment 0, then hit it with ICMPv6 before the decoder sees fragment 0.
+    let parsed0 = packet::parse(&frames6[0]).unwrap();
+    let first = routes
+        .route(
+            0,
+            key6,
+            Some(0),
+            parsed0.is_supported_transport(),
+            Received {
+                bytes: frames6[0].clone(),
+                allocation_size: frames6[0].len(),
+                checksum_verified: false,
+                udp_segment_size: None,
+            },
+            now,
+        )
+        .unwrap();
+    let conflict_notice = routes
+        .route(
+            0,
+            key6,
+            None,
+            parsed_icmp6.is_supported_transport(),
+            Received {
+                bytes: icmp6.into(),
+                allocation_size: frames6[1].len(),
+                checksum_verified: false,
+                udp_segment_size: None,
+            },
+            now,
+        )
+        .unwrap();
+    assert!(conflict_notice.frame.bytes.is_empty());
+    assert!(first.binding.is_conflicted());
+    assert!(
+        decoder6
+            .decode_fragment(&first.frame.bytes, now, &first.binding)
+            .is_none()
+    );
+    assert!(
+        decoder6
+            .decode_fragment(&conflict_notice.frame.bytes, now, &conflict_notice.binding)
+            .is_none()
+    );
+    // Subsequent UDP fragments for the conflicted ID are dropped without re-opening.
+    let parsed1 = packet::parse(&frames6[1]).unwrap();
+    assert!(
+        routes
+            .route(
+                0,
+                key6,
+                None,
+                parsed1.is_supported_transport(),
+                Received {
+                    bytes: frames6[1].clone(),
+                    allocation_size: frames6[1].len(),
+                    checksum_verified: false,
+                    udp_segment_size: None,
+                },
+                now,
+            )
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn tcp_direct_drains_pre_handoff_outgoing_and_empty_chunk_writes_succeed() {
+    use kotoconn_protocol::Stream as _;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut stream, packets, mut replies, driver, _server_seq) = accepted(false).await;
+        let mut empty = bytes::Bytes::new();
+        assert_eq!(
+            std::future::poll_fn(
+                |cx| std::pin::Pin::new(&mut stream).poll_write_chunk(cx, &mut empty)
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        // Queue outgoing bytes on `Stream` before handoff.
+        stream.write_all(b"before-").await.unwrap();
+
+        let mut peer: Option<kotoconn_protocol::BoxStream> = Some(Box::pin(DirectPeer {
+            outgoing: b"after".to_vec(),
+            incoming: Vec::new(),
+        }));
+        let completion = std::pin::Pin::new(&mut stream)
+            .take_over(&mut peer)
+            .unwrap();
+        let mut received = Vec::new();
+        while let Some(reply) = replies.recv().await {
+            let bytes = match reply {
+                transmit::Transmit::Packet(bytes) => bytes,
+                _ => panic!("expected TCP packet"),
+            };
+            let decoded = decoded(&bytes);
+            let (_, repr) = decoded.tcp().unwrap();
+            received.extend_from_slice(repr.payload);
+            let fin = repr.control == TcpControl::Fin;
+            let end = repr.seq_number + repr.payload.len() + usize::from(fin);
+            packets
+                .send(segment(
+                    flow(false),
+                    101,
+                    Some(end.0),
+                    TcpControl::None,
+                    &[],
+                ))
+                .await
+                .unwrap();
+            if fin {
+                packets
+                    .send(segment(flow(false), 101, Some(end.0), TcpControl::Fin, &[]))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        assert_eq!(received, b"before-after");
+        assert_eq!(completion.await.unwrap(), (0, 5));
+        driver.abort();
+        let _ = driver.await;
+    })
+    .await
+    .unwrap();
+}
+
+struct DirectPeer {
+    outgoing: Vec<u8>,
+    incoming: Vec<u8>,
+}
+
+impl tokio::io::AsyncRead for DirectPeer {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if !self.outgoing.is_empty() {
+            let n = out.remaining().min(self.outgoing.len());
+            out.put_slice(&self.outgoing.drain(..n).collect::<Vec<_>>());
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for DirectPeer {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.incoming.extend_from_slice(buf);
+        std::task::Poll::Ready(Ok(buf.len()))
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl kotoconn_protocol::Stream for DirectPeer {
+    fn poll_direct(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<bool>> {
+        std::task::Poll::Ready(Ok(true))
     }
 }
