@@ -191,6 +191,7 @@ struct H2Io {
     recv: RecvStream,
     send: SendStream<Bytes>,
     pending: Bytes,
+    lent: usize,
     eof: bool,
     shutdown: bool,
 }
@@ -201,9 +202,31 @@ impl H2Io {
             recv,
             send,
             pending: Bytes::new(),
+            lent: 0,
             eof: false,
             shutdown: false,
         }
+    }
+
+    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        if self.eof {
+            return Poll::Ready(Ok(false));
+        }
+        for _ in 0..32 {
+            if !self.pending.is_empty() {
+                return Poll::Ready(Ok(true));
+            }
+            match ready!(self.recv.poll_data(cx)) {
+                Some(Ok(bytes)) => self.pending = bytes,
+                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+                None => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(false));
+                }
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 }
 
@@ -213,32 +236,18 @@ impl AsyncRead for H2Io {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if out.remaining() == 0 || self.eof {
+        debug_assert_eq!(self.lent, 0);
+        if out.remaining() == 0 || !ready!(self.poll_fill(cx))? {
             return Poll::Ready(Ok(()));
         }
-        for _ in 0..32 {
-            if !self.pending.is_empty() {
-                let n = out.remaining().min(self.pending.len());
-                out.put_slice(&self.pending[..n]);
-                self.pending.advance(n);
-                self.recv
-                    .flow_control()
-                    .release_capacity(n)
-                    .map_err(io::Error::other)?;
-                return Poll::Ready(Ok(()));
-            }
-
-            match ready!(self.recv.poll_data(cx)) {
-                Some(Ok(bytes)) => self.pending = bytes,
-                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
-                None => {
-                    self.eof = true;
-                    return Poll::Ready(Ok(()));
-                }
-            }
-        }
-        cx.waker().wake_by_ref();
-        Poll::Pending
+        let n = out.remaining().min(self.pending.len());
+        out.put_slice(&self.pending[..n]);
+        self.pending.advance(n);
+        self.recv
+            .flow_control()
+            .release_capacity(n)
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -283,6 +292,58 @@ impl AsyncWrite for H2Io {
             self.shutdown = true;
         }
         Poll::Ready(Ok(()))
+    }
+}
+
+impl p::Stream for H2Io {
+    fn poll_read_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _buffer: &mut p::ChunkBuffer,
+    ) -> Poll<io::Result<Bytes>> {
+        debug_assert_eq!(self.lent, 0);
+        if !ready!(self.poll_fill(cx))? {
+            return Poll::Ready(Ok(Bytes::new()));
+        }
+        self.lent = self.pending.len();
+        Poll::Ready(Ok(self.pending.clone()))
+    }
+
+    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
+        debug_assert!(bytes <= self.lent);
+        self.lent -= bytes;
+        self.pending.advance(bytes);
+        if bytes > 0 {
+            let _ = self.recv.flow_control().release_capacity(bytes);
+        }
+    }
+
+    fn poll_write_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Bytes,
+    ) -> Poll<io::Result<usize>> {
+        if self.shutdown {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let wanted = bytes.len().min(16 * 1024);
+        self.send.reserve_capacity(wanted);
+        while self.send.capacity() == 0 {
+            match ready!(self.send.poll_capacity(cx)) {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+        let n = wanted.min(self.send.capacity());
+        let chunk = bytes.split_to(n);
+        self.send
+            .send_data(chunk, false)
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(n))
     }
 }
 

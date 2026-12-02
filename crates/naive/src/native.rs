@@ -5,6 +5,7 @@ use cronet::{
 };
 use kotoconn_protocol::{BoxStream, Scope, Stream};
 use std::{
+    cell::UnsafeCell,
     future::poll_fn,
     io,
     pin::Pin,
@@ -23,11 +24,9 @@ struct State {
     headers: Option<Vec<Header>>,
     terminal: bool,
     error: Option<String>,
-    read: Box<[u8]>,
     reading: bool,
     available: std::ops::Range<usize>,
     eof: bool,
-    write: Vec<u8>,
     writing: bool,
     shutdown: bool,
     reader: Option<Waker>,
@@ -42,11 +41,9 @@ impl Default for State {
             headers: None,
             terminal: false,
             error: None,
-            read: vec![0; BUFFER].into_boxed_slice(),
             reading: false,
             available: 0..0,
             eof: false,
-            write: Vec::with_capacity(BUFFER),
             writing: false,
             shutdown: false,
             reader: None,
@@ -56,23 +53,49 @@ impl Default for State {
     }
 }
 
-#[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     finished: Condvar,
+    /// Stable heap buffers handed to Cronet across FFI. `state.reading` and
+    /// `state.writing` strictly arbitrate exclusive access between Rust (under
+    /// `state`) and Cronet (while an operation is in flight).
+    read_buf: UnsafeCell<Box<[u8]>>,
+    write_buf: UnsafeCell<Box<[u8]>>,
+}
+
+// SAFETY: `read_buf` and `write_buf` are exclusively accessed either by Rust
+// while holding `state` with `reading`/`writing == false`, or by Cronet while
+// `reading`/`writing == true`. `Session::drop` waits for `terminal` before
+// releasing `Shared`.
+unsafe impl Sync for Shared {}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self {
+            state: Mutex::new(State::default()),
+            finished: Condvar::new(),
+            read_buf: UnsafeCell::new(vec![0; BUFFER].into_boxed_slice()),
+            write_buf: UnsafeCell::new(vec![0; BUFFER].into_boxed_slice()),
+        }
+    }
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> io::Result<MutexGuard<'_, State>> {
         self.state
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_err(|_| io::Error::other("Cronet stream state poisoned"))
     }
 
     fn terminal(&self, error: Option<String>) {
-        let mut state = self.lock();
+        let Ok(mut state) = self.state.lock() else {
+            self.finished.notify_all();
+            return;
+        };
         state.terminal = true;
-        state.error = error;
+        if state.error.is_none() {
+            state.error = error;
+        }
         state.reading = false;
         state.writing = false;
         state.eof = true;
@@ -100,7 +123,9 @@ struct Callbacks(Arc<Shared>);
 
 impl BidirectionalStreamHandler for Callbacks {
     fn on_stream_ready(&mut self, _: BidirectionalStreamHandle) {
-        let mut state = self.0.lock();
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
         state.ready = true;
         wake(&mut state.reader);
         wake(&mut state.writer);
@@ -112,17 +137,21 @@ impl BidirectionalStreamHandler for Callbacks {
         headers: Vec<Header>,
         _: String,
     ) {
-        let mut state = self.0.lock();
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
         state.headers = Some(headers);
         wake(&mut state.control);
     }
 
     fn on_read_completed(&mut self, _: BidirectionalStreamHandle, n: i32) {
-        let mut state = self.0.lock();
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
         debug_assert!(state.reading);
         state.reading = false;
         if let Ok(n) = usize::try_from(n)
-            && n <= state.read.len()
+            && n <= BUFFER
         {
             state.available = 0..n;
             state.eof = n == 0;
@@ -133,7 +162,9 @@ impl BidirectionalStreamHandler for Callbacks {
     }
 
     fn on_write_completed(&mut self, _: BidirectionalStreamHandle) {
-        let mut state = self.0.lock();
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
         debug_assert!(state.writing);
         state.writing = false;
         wake(&mut state.writer);
@@ -163,11 +194,13 @@ struct Session<'a> {
 
 impl Session<'_> {
     async fn finish(&self) {
-        if !self.shared.lock().terminal {
+        if self.shared.state.lock().is_ok_and(|state| !state.terminal) {
             self.stream.cancel();
         }
         poll_fn(|cx| {
-            let mut state = self.shared.lock();
+            let Ok(mut state) = self.shared.state.lock() else {
+                return Poll::Ready(());
+            };
             if state.terminal {
                 Poll::Ready(())
             } else {
@@ -181,19 +214,28 @@ impl Session<'_> {
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
-        if !self.started || self.shared.lock().terminal {
+        if !self.started {
             return;
         }
+        let Ok(state) = self.shared.state.lock() else {
+            self.stream.cancel();
+            return;
+        };
+        if state.terminal {
+            return;
+        }
+        drop(state);
         self.stream.cancel();
         // Native callbacks run on Cronet's thread. Outbound hooks never wait for
         // Tokio, so this fallback also works after the runtime has stopped.
-        let mut state = self.shared.lock();
+        let Ok(mut state) = self.shared.state.lock() else {
+            return;
+        };
         while !state.terminal {
-            state = self
-                .shared
-                .finished
-                .wait(state)
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match self.shared.finished.wait(state) {
+                Ok(guard) => state = guard,
+                Err(_) => return,
+            }
         }
     }
 }
@@ -211,13 +253,16 @@ impl AsyncRead for NativeIo<'_, '_> {
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        let mut state = self.session.shared.lock();
+        let mut state = self.session.shared.lock()?;
         failure(&state)?;
         if !state.available.is_empty() {
             debug_assert!(!state.reading);
             let n = out.remaining().min(state.available.len());
             let start = state.available.start;
-            out.put_slice(&state.read[start..start + n]);
+            // SAFETY: `state.reading` is false and we hold `state`, so Cronet
+            // is not accessing `read_buf`.
+            let read_buf = unsafe { &*self.session.shared.read_buf.get() };
+            out.put_slice(&read_buf[start..start + n]);
             state.available.start += n;
             return Poll::Ready(Ok(()));
         }
@@ -228,11 +273,21 @@ impl AsyncRead for NativeIo<'_, '_> {
         state.reader = Some(cx.waker().clone());
         if state.ready && !state.reading {
             state.reading = true;
-            // SAFETY: The boxed buffer stays in Shared and is neither accessed
-            // nor replaced until the read callback. Session waits for a terminal
-            // callback before destroying the stream or freeing Shared.
-            if unsafe { self.session.stream.read(&mut state.read) } == 0 {
-                state.reading = false;
+            // SAFETY: `state.reading` is now true so no Rust code accesses
+            // `read_buf` until the read or terminal callback fires. Release
+            // `state` before calling Cronet to avoid AB-BA lock inversion with
+            // Cronet's internal mutex and callbacks. `Session` waits for a
+            // terminal callback before destroying the stream or freeing `Shared`.
+            let buf_ptr = unsafe { (*self.session.shared.read_buf.get()).as_mut_ptr() };
+            drop(state);
+            let started = unsafe {
+                let slice = std::slice::from_raw_parts_mut(buf_ptr, BUFFER);
+                self.session.stream.read(slice)
+            };
+            if started == 0 {
+                if let Ok(mut state) = self.session.shared.state.lock() {
+                    state.reading = false;
+                }
                 return Poll::Ready(Err(io::Error::other("Cronet rejected read")));
             }
         }
@@ -246,7 +301,7 @@ impl AsyncWrite for NativeIo<'_, '_> {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let mut state = self.session.shared.lock();
+        let mut state = self.session.shared.lock()?;
         failure(&state)?;
         if state.shutdown || state.terminal {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
@@ -260,21 +315,34 @@ impl AsyncWrite for NativeIo<'_, '_> {
         }
 
         let n = bytes.len().min(BUFFER);
-        state.write.clear();
-        state.write.extend_from_slice(&bytes[..n]);
+        // SAFETY: `state.writing` is false and we hold `state`, so Cronet is
+        // not reading `write_buf`.
+        let buf_ptr = unsafe {
+            let write_buf = &mut *self.session.shared.write_buf.get();
+            write_buf[..n].copy_from_slice(&bytes[..n]);
+            write_buf.as_ptr()
+        };
         state.writing = true;
-        // SAFETY: Shared owns the write allocation. No mutation occurs while
-        // writing is true; completion or terminal callbacks release it. Session
-        // waits for native completion even when the Rust task is dropped.
-        if unsafe { self.session.stream.write(&state.write, false) } == 0 {
-            state.writing = false;
+        // Release `state` before calling Cronet to prevent AB-BA deadlock.
+        drop(state);
+        // SAFETY: `state.writing` is true, so Rust will not mutate `write_buf`
+        // until the write or terminal callback clears it. `Session` waits for
+        // native completion even when the Rust task is dropped.
+        let started = unsafe {
+            let slice = std::slice::from_raw_parts(buf_ptr, n);
+            self.session.stream.write(slice, false)
+        };
+        if started == 0 {
+            if let Ok(mut state) = self.session.shared.state.lock() {
+                state.writing = false;
+            }
             return Poll::Ready(Err(io::Error::other("Cronet rejected write")));
         }
         Poll::Ready(Ok(n))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let mut state = self.session.shared.lock();
+        let mut state = self.session.shared.lock()?;
         failure(&state)?;
         if state.writing {
             state.writer = Some(cx.waker().clone());
@@ -286,7 +354,7 @@ impl AsyncWrite for NativeIo<'_, '_> {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.as_mut().poll_flush(cx))?;
-        let mut state = self.session.shared.lock();
+        let mut state = self.session.shared.lock()?;
         if state.shutdown {
             return Poll::Ready(Ok(()));
         }
@@ -294,19 +362,29 @@ impl AsyncWrite for NativeIo<'_, '_> {
             state.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
-        state.write.clear();
         state.shutdown = true;
         state.writing = true;
         state.writer = Some(cx.waker().clone());
-        // SAFETY: The empty buffer remains owned by Shared until the EOS write
-        // callback, with the same lifetime guarantees as ordinary writes above.
-        if unsafe { self.session.stream.write(&state.write, true) } == 0 {
-            state.writing = false;
+        let buf_ptr = unsafe { (*self.session.shared.write_buf.get()).as_ptr() };
+        drop(state);
+        // SAFETY: The empty slice points into `Shared`'s stable `write_buf`
+        // while `state.writing` is true until the EOS write or terminal callback.
+        let started = unsafe {
+            let slice = std::slice::from_raw_parts(buf_ptr, 0);
+            self.session.stream.write(slice, true)
+        };
+        if started == 0 {
+            if let Ok(mut state) = self.session.shared.state.lock() {
+                state.writing = false;
+                state.shutdown = false;
+            }
             return Poll::Ready(Err(io::Error::other("Cronet rejected end of stream")));
         }
         Poll::Pending
     }
 }
+
+impl Stream for NativeIo<'_, '_> {}
 
 struct Tunnel {
     io: DuplexStream,
@@ -395,7 +473,7 @@ pub(crate) async fn connect(
 
         let work = async {
             let negotiated = poll_fn(|cx| {
-                let mut state = shared.lock();
+                let mut state = shared.lock()?;
                 failure(&state)?;
                 if let Some(headers) = state.headers.take() {
                     Poll::Ready(Ok::<_, io::Error>(headers))

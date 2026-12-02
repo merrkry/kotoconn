@@ -52,6 +52,7 @@ fn valid_hostname(value: &str) -> bool {
 }
 
 fn parse_authority(value: &str) -> Result<Endpoint> {
+    ensure!(!value.contains('@'), "invalid Naive destination authority");
     if let Ok(address) = value.parse::<SocketAddr>() {
         ensure!(
             address.port() != 0,
@@ -73,4 +74,23 @@ fn parse_authority(value: &str) -> Result<Endpoint> {
         name: value.host().into(),
         port,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_authority_rejects_userinfo_and_zero_port() {
+        assert!(parse_authority("user@example.com:443").is_err());
+        assert!(parse_authority("example.com:0").is_err());
+        assert!(parse_authority("127.0.0.1:0").is_err());
+        assert_eq!(
+            parse_authority("example.com:443").unwrap(),
+            Endpoint::Domain {
+                name: "example.com".into(),
+                port: 443,
+            }
+        );
+    }
 }
