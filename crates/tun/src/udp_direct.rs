@@ -1,4 +1,8 @@
-use crate::{packet::FlowKey, tcp, transmit::Transmit, udp};
+use crate::{
+    packet::{FlowId, FlowKey},
+    transmit::Transmit,
+    udp,
+};
 use kotoconn_protocol::{self as p, queue};
 use std::{
     collections::VecDeque,
@@ -15,7 +19,8 @@ use tokio::{
 };
 
 pub(crate) struct Transfer {
-    pub id: tcp::Ready,
+    pub flow: FlowKey,
+    pub generation: u64,
     io: p::BoxPacketIo,
     incoming: queue::Receiver<p::Packet>,
     activity: p::Activity,
@@ -23,7 +28,8 @@ pub(crate) struct Transfer {
 }
 
 pub(crate) struct Handoff {
-    pub id: tcp::Ready,
+    pub flow: FlowKey,
+    pub generation: u64,
     pub sender: mpsc::UnboundedSender<Transfer>,
     pub scope: p::Scope,
 }
@@ -45,7 +51,8 @@ impl p::DatagramWorker for Handoff {
     ) -> futures_util::future::BoxFuture<'static, io::Result<()>> {
         let (done, completion) = oneshot::channel();
         let result = self.sender.send(Transfer {
-            id: self.id,
+            flow: self.flow,
+            generation: self.generation,
             io,
             incoming,
             activity,
@@ -63,8 +70,8 @@ impl p::DatagramWorker for Handoff {
 }
 
 struct Ready {
-    id: tcp::Ready,
-    sender: mpsc::UnboundedSender<tcp::Ready>,
+    id: FlowId,
+    sender: mpsc::UnboundedSender<FlowId>,
     queued: AtomicBool,
 }
 
@@ -93,7 +100,7 @@ pub(crate) struct Direct {
 }
 
 impl Direct {
-    pub fn new(mut transfer: Transfer, sender: mpsc::UnboundedSender<tcp::Ready>) -> Self {
+    pub fn new(mut transfer: Transfer, sender: mpsc::UnboundedSender<FlowId>) -> Self {
         let mut pending = VecDeque::new();
         let mut bytes = 0;
         // The worker processes this transfer between input frames. Its old queue
@@ -103,7 +110,7 @@ impl Direct {
             pending.push_back(packet);
         }
         let direct = Self {
-            flow: transfer.id.0,
+            flow: transfer.flow,
             io: transfer.io,
             pending,
             received: Vec::new(),
@@ -113,7 +120,7 @@ impl Direct {
             activity: transfer.activity,
             done: Some(transfer.done),
             ready: Arc::new(Ready {
-                id: transfer.id,
+                id: FlowId::Udp(transfer.flow, transfer.generation),
                 sender,
                 queued: AtomicBool::new(false),
             }),
@@ -248,23 +255,41 @@ impl Direct {
             Progress::Idle => {}
             blocked => return blocked,
         }
-        match self.io.poll_recv(&mut cx, &mut self.received) {
-            Poll::Ready(Ok(0)) => Progress::Closed,
-            Poll::Ready(Ok(_)) => {
-                let progress = self.flush_replies(output);
-                if matches!(progress, Progress::Idle) {
-                    self.wake();
+        for _ in 0..4 {
+            match self.io.poll_recv(&mut cx, &mut self.received) {
+                Poll::Ready(Ok(0)) => return Progress::Closed,
+                Poll::Ready(Ok(_)) => {
+                    let progress = self.flush_replies(output);
+                    if matches!(progress, Progress::Idle) {
+                        self.wake();
+                    }
+                    return progress;
                 }
-                progress
+                Poll::Ready(Err(error)) if is_transient_receive_error(&error) => {
+                    tracing::debug!(%error, "transient direct UDP receive error");
+                    continue;
+                }
+                Poll::Ready(Err(error)) => {
+                    tracing::warn!(%error, "direct UDP receive failed");
+                    return Progress::Closed;
+                }
+                Poll::Pending => return Progress::Idle,
             }
-            Poll::Ready(Err(error)) => {
-                tracing::warn!(%error, "direct UDP receive");
-                self.wake();
-                Progress::Idle
-            }
-            Poll::Pending => Progress::Idle,
         }
+        tracing::warn!("repeated transient direct UDP receive errors; closing flow");
+        Progress::Closed
     }
+}
+
+fn is_transient_receive_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::Interrupted
+    )
 }
 
 pub(crate) enum Progress {
@@ -359,7 +384,8 @@ mod tests {
         let (ready, _events) = mpsc::unbounded_channel();
         let mut direct = Direct::new(
             Transfer {
-                id: (flow, 1),
+                flow,
+                generation: 1,
                 io: Box::new(Replies {
                     sent,
                     replies: vec![
@@ -426,7 +452,8 @@ mod tests {
             let (ready, _events) = mpsc::unbounded_channel();
             let mut direct = Direct::new(
                 Transfer {
-                    id: (flow, 1),
+                    flow,
+                    generation: 1,
                     io: Box::new(Partial(sent)),
                     incoming: rx,
                     activity: p::Activity::default(),
@@ -445,5 +472,74 @@ mod tests {
             drop(direct);
             completion.await.unwrap();
         }
+    }
+
+    struct ErrorIo {
+        results: VecDeque<Poll<io::Result<Option<p::Packet>>>>,
+    }
+
+    impl p::PacketIo for ErrorIo {
+        fn poll_recv(
+            &mut self,
+            _: &mut Context<'_>,
+            out: &mut Vec<p::Packet>,
+        ) -> Poll<io::Result<usize>> {
+            match self.results.pop_front().unwrap_or(Poll::Pending) {
+                Poll::Ready(Ok(Some(packet))) => {
+                    out.push(packet);
+                    Poll::Ready(Ok(1))
+                }
+                Poll::Ready(Ok(None)) => Poll::Ready(Ok(0)),
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            }
+        }
+        fn poll_send(
+            &mut self,
+            _: &mut Context<'_>,
+            packets: &[p::Packet],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(packets.len()))
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_udp_recovers_from_transient_error_and_closes_on_persistent_error() {
+        let flow = FlowKey {
+            source: "192.0.2.2:1000".parse().unwrap(),
+            destination: "198.51.100.1:2000".parse().unwrap(),
+        };
+        let packet = p::Packet {
+            target: p::target(flow.destination),
+            payload: bytes::Bytes::from_static(b"ok"),
+        };
+        let (tx, rx) = queue::channel(queue::INITIAL_BYTES, |p: &p::Packet| p.payload.len());
+        drop(tx);
+        let (done, _completion) = oneshot::channel();
+        let (ready, _events) = mpsc::unbounded_channel();
+        let mut direct = Direct::new(
+            Transfer {
+                flow,
+                generation: 1,
+                io: Box::new(ErrorIo {
+                    results: VecDeque::from([
+                        Poll::Ready(Err(io::Error::from(io::ErrorKind::ConnectionRefused))),
+                        Poll::Ready(Ok(Some(packet))),
+                        Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+                    ]),
+                }),
+                incoming: rx,
+                activity: p::Activity::default(),
+                done,
+            },
+            ready,
+        );
+        let (output, mut packets) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
+        assert!(matches!(direct.poll(&output), Progress::Idle));
+        let Transmit::Datagrams { payload, .. } = packets.try_recv().unwrap() else {
+            panic!("expected datagram after transient error")
+        };
+        assert_eq!(payload, [bytes::Bytes::from_static(b"ok")]);
+        assert!(matches!(direct.poll(&output), Progress::Closed));
     }
 }

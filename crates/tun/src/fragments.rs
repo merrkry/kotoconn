@@ -20,12 +20,19 @@ pub(crate) struct Binding {
     pub expires: Instant,
     shard: usize,
     active: AtomicBool,
+    /// Set when an unsupported-protocol fragment (e.g. ICMPv6) conflicts with
+    /// an existing IPv6 fragment identity, regardless of worker delivery order.
+    conflicted: AtomicBool,
     _lease: Lease,
 }
 
 impl Binding {
     pub fn active(&self, now: Instant) -> bool {
         now < self.expires && self.active.load(Ordering::Acquire)
+    }
+
+    pub fn is_conflicted(&self) -> bool {
+        self.conflicted.load(Ordering::Acquire)
     }
 }
 
@@ -61,11 +68,7 @@ impl Pending {
     }
 
     fn size(&self) -> usize {
-        self.frames
-            .iter()
-            .map(|frame| frame.bytes.len())
-            .sum::<usize>()
-            + self.frames.capacity() * size_of::<Received>()
+        self.retained + self.frames.capacity() * size_of::<Received>()
     }
 }
 
@@ -78,7 +81,7 @@ pub(crate) struct Delivery {
 
 impl Delivery {
     pub fn size(&self) -> usize {
-        self.frame.bytes.len() + self.pending.as_ref().map_or(0, Pending::size)
+        self.frame.allocation_size + self.pending.as_ref().map_or(0, Pending::size)
     }
 }
 
@@ -145,11 +148,14 @@ impl Routes {
 
     /// Determining the owner and taking pending chunks share one lock. Later
     /// fragments may overtake this delivery; the local decoder accepts disorder.
+    /// Unsupported protocols pass `admit_new = false` so they never open orphan
+    /// entries, while still delivering conflicts to existing IPv6 identities.
     pub fn route(
         &self,
         shard: usize,
         key: FragmentKey,
         first_owner: Option<usize>,
+        admit_new: bool,
         frame: Received,
         now: Instant,
     ) -> Option<Delivery> {
@@ -157,6 +163,9 @@ impl Routes {
         state.expire(now);
 
         if let std::collections::hash_map::Entry::Vacant(entry) = state.entries.entry(key) {
+            if !admit_new {
+                return None;
+            }
             let lease = self.limits.reserve(ENTRY_BYTES, now)?;
             let expires = now + REASSEMBLY_LIFETIME;
             entry.insert(Entry {
@@ -165,6 +174,7 @@ impl Routes {
                     expires,
                     shard,
                     active: AtomicBool::new(true),
+                    conflicted: AtomicBool::new(false),
                     _lease: lease,
                 }),
                 owner: None,
@@ -179,6 +189,31 @@ impl Routes {
 
         // SAFETY: This call found or inserted the key while holding the shard lock.
         let entry = state.entries.get_mut(&key).expect("fragment route entry");
+        if !admit_new {
+            // An unsupported-protocol fragment (ICMPv6) shares this IPv6 identity
+            // with an admitted TCP/UDP entry: poison the binding immediately and
+            // drop any pending frames. If an owner already holds partial state,
+            // forward a zero-payload marker so the owner frees its assembly promptly.
+            let newly_conflicted = !entry.binding.conflicted.swap(true, Ordering::AcqRel);
+            entry.pending = None;
+            return (newly_conflicted)
+                .then_some(entry.owner)
+                .flatten()
+                .map(|owner| Delivery {
+                    owner,
+                    binding: entry.binding.clone(),
+                    frame: Received {
+                        bytes: bytes::Bytes::new(),
+                        allocation_size: 0,
+                        checksum_verified: false,
+                        udp_segment_size: None,
+                    },
+                    pending: None,
+                });
+        }
+        if entry.binding.is_conflicted() {
+            return None;
+        }
         if entry.owner.is_none() {
             entry.owner = first_owner;
         }
@@ -339,7 +374,7 @@ mod tests {
             panic!("fragment required")
         };
         let owner = parsed.first_route().map(|_| 1);
-        routes.route(0, key, owner, frame, now)
+        routes.route(0, key, owner, parsed.is_supported_transport(), frame, now)
     }
 
     fn decode(
@@ -354,7 +389,7 @@ mod tests {
             if let Some(packet) = decoder.decode_fragment(&frame.bytes, now, &delivery.binding) {
                 result.push(packet.into_owned());
             }
-            if !decoder.retains(&delivery.binding) {
+            if !decoder.retains(&delivery.binding) && !delivery.binding.is_conflicted() {
                 routes.finish(&delivery.binding);
             }
         };
@@ -544,7 +579,14 @@ mod tests {
             panic!("fragment required")
         };
         let conflicting = routes
-            .route(0, key, Some(0), received(conflicting), now)
+            .route(
+                0,
+                key,
+                Some(0),
+                parsed.is_supported_transport(),
+                received(conflicting),
+                now,
+            )
             .unwrap();
         assert_eq!(conflicting.owner, 1);
         assert!(Arc::ptr_eq(&binding, &conflicting.binding));

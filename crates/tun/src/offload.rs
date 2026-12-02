@@ -110,26 +110,37 @@ impl PacketReceive for Receiver {
         } else {
             self.mtu
         };
-        let lease = buffer
-            .lease
-            .get_or_insert_with(|| buffer.pool.acquire(length));
-        let len = ready!(self.device.poll_recv(cx, lease.as_mut()))?;
-        let metadata = if offload {
-            normalize(&mut lease.as_mut()[..len])?
-        } else {
-            (false, None)
-        };
-        let (bytes, allocation_size) = buffer.publish(len);
-        Poll::Ready(Ok(Received {
-            allocation_size,
-            bytes: if offload {
-                bytes.slice(VIRTIO_NET_HDR_LEN..)
+        loop {
+            let lease = buffer
+                .lease
+                .get_or_insert_with(|| buffer.pool.acquire(length));
+            let len = ready!(self.device.poll_recv(cx, lease.as_mut()))?;
+            let metadata = if offload {
+                match normalize(&mut lease.as_mut()[..len]) {
+                    Ok(metadata) => metadata,
+                    Err(error) => {
+                        // Locally generated non-unicast (mDNS/SSDP/DHCP) or non-TCP/UDP
+                        // (e.g. ICMPv6) packets can carry offload checksum flags; drop
+                        // unsupported/malformed frames instead of stopping the TUN inbound.
+                        tracing::debug!(%error, "dropped unsupported offloaded TUN frame");
+                        continue;
+                    }
+                }
             } else {
-                bytes
-            },
-            checksum_verified: metadata.0,
-            udp_segment_size: metadata.1,
-        }))
+                (false, None)
+            };
+            let (bytes, allocation_size) = buffer.publish(len);
+            return Poll::Ready(Ok(Received {
+                allocation_size,
+                bytes: if offload {
+                    bytes.slice(VIRTIO_NET_HDR_LEN..)
+                } else {
+                    bytes
+                },
+                checksum_verified: metadata.0,
+                udp_segment_size: metadata.1,
+            }));
+        }
     }
 }
 
@@ -240,24 +251,38 @@ async fn send_vectors<T: AsRef<[u8]>>(
     header: &[u8],
     payload: &[T],
 ) -> io::Result<()> {
-    // TCP bounds its descriptor count at 64; the endpoint does the same for UDP.
-    debug_assert!(payload.len() <= 64);
-    let mut vectors = [IoSlice::new(&[]); 66];
-    let mut count = 0;
-    if let Some(virtio) = virtio {
-        vectors[count] = IoSlice::new(virtio);
-        count += 1;
-    }
-    vectors[count] = IoSlice::new(header);
-    count += 1;
-    for part in payload {
-        let slice = part.as_ref();
-        if !slice.is_empty() {
-            vectors[count] = IoSlice::new(slice);
+    let mut stack = [IoSlice::new(&[]); 66];
+    let mut heap = Vec::new();
+    let vectors: &[IoSlice<'_>] = if payload.len() <= 64 {
+        let mut count = 0;
+        if let Some(virtio) = virtio {
+            stack[count] = IoSlice::new(virtio);
             count += 1;
         }
-    }
-    let vectors = &vectors[..count];
+        stack[count] = IoSlice::new(header);
+        count += 1;
+        for part in payload {
+            let slice = part.as_ref();
+            if !slice.is_empty() {
+                stack[count] = IoSlice::new(slice);
+                count += 1;
+            }
+        }
+        &stack[..count]
+    } else {
+        heap.reserve(payload.len() + 2);
+        if let Some(virtio) = virtio {
+            heap.push(IoSlice::new(virtio));
+        }
+        heap.push(IoSlice::new(header));
+        for part in payload {
+            let slice = part.as_ref();
+            if !slice.is_empty() {
+                heap.push(IoSlice::new(slice));
+            }
+        }
+        &heap
+    };
     loop {
         std::future::poll_fn(|cx| device.poll_writable(cx)).await?;
         match device.try_send_vectored(vectors) {
@@ -307,10 +332,19 @@ pub(super) fn normalize(frame: &mut [u8]) -> io::Result<(bool, Option<u16>)> {
         } else {
             let length =
                 u16::try_from(packet.len()).map_err(|_| invalid("invalid GSO IPv4 size"))?;
-            let mut ip = Ipv4Packet::new_checked(&mut *packet)
-                .map_err(|_| invalid("short GSO IPv4 header"))?;
+            if packet.len() < 20 {
+                return Err(invalid("short GSO IPv4 header"));
+            }
+            let header_len = usize::from(packet[0] & 0x0f) * 4;
+            if header_len < 20 || header_len > packet.len() {
+                return Err(invalid("short GSO IPv4 header"));
+            }
+            // SAFETY: The length and IHL checks above establish a complete IPv4 header;
+            // write `total_len` before `new_checked` so zeroed GSO wire lengths pass.
+            let mut ip = Ipv4Packet::new_unchecked(&mut *packet);
             ip.set_total_len(length);
             ip.fill_checksum();
+            Ipv4Packet::new_checked(&*packet).map_err(|_| invalid("short GSO IPv4 header"))?;
         }
     }
     let (protocol, start) = crate::packet::offload_transport(packet)
@@ -344,13 +378,17 @@ pub(super) fn normalize(frame: &mut [u8]) -> io::Result<(bool, Option<u16>)> {
     }
     let length =
         u16::try_from(packet.len() - start).map_err(|_| invalid("invalid offload UDP size"))?;
-    let mut udp = UdpPacket::new_checked(&mut packet[start..])
-        .map_err(|_| invalid("short offload UDP header"))?;
     if gso {
         if header.gso_type != VIRTIO_NET_HDR_GSO_UDP_L4 {
             return Err(invalid("GSO type does not match UDP"));
         }
-        udp.set_len(length);
+        if packet.len() - start < 8 {
+            return Err(invalid("short offload UDP header"));
+        }
+        // SAFETY: The check above establishes the fixed 8-byte UDP header; write
+        // `len` before `new_checked` so zeroed GSO UDP wire lengths pass.
+        UdpPacket::new_unchecked(&mut packet[start..]).set_len(length);
     }
+    UdpPacket::new_checked(&packet[start..]).map_err(|_| invalid("short offload UDP header"))?;
     Ok((true, gso.then_some(header.gso_size)))
 }
