@@ -1,20 +1,29 @@
 //! Shared accounting for incomplete IP datagrams. Successful assemblies teach
 //! the working set; expiry and malformed traffic cannot inflate its allowance.
-use kotoconn_protocol::queue::{Capacity, INITIAL_BYTES};
+use kotoconn_protocol::queue::{Capacity, FEEDBACK_INTERVAL, INITIAL_BYTES};
 use std::sync::{
     Arc, Mutex, MutexGuard,
-    atomic::{AtomicUsize, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::{sync::watch, time::Instant};
+
+const FEEDBACK_INTERVAL_NS: u64 = FEEDBACK_INTERVAL.as_nanos() as u64;
 
 #[derive(Clone)]
 pub(crate) struct Limits(Arc<Shared>);
 
 struct Shared {
+    base: Instant,
     used: AtomicUsize,
     target: AtomicUsize,
-    capacity: Mutex<Capacity>,
+    next_refresh_ns: AtomicU64,
+    state: Mutex<State>,
     pressure: watch::Sender<()>,
+}
+
+struct State {
+    capacity: Capacity,
+    epoch_ns: u64,
 }
 
 impl Default for Limits {
@@ -25,10 +34,16 @@ impl Default for Limits {
 
 impl Limits {
     pub fn new(initial: usize) -> Self {
+        let base = Instant::now();
         Self(Arc::new(Shared {
+            base,
             used: AtomicUsize::new(0),
             target: AtomicUsize::new(initial),
-            capacity: Mutex::new(Capacity::new(initial)),
+            next_refresh_ns: AtomicU64::new(FEEDBACK_INTERVAL_NS),
+            state: Mutex::new(State {
+                capacity: Capacity::new(initial),
+                epoch_ns: 0,
+            }),
             pressure: watch::channel(()).0,
         }))
     }
@@ -42,28 +57,52 @@ impl Limits {
         self.0.used.load(Ordering::Acquire) > target - target / 4
     }
 
-    fn lock(&self) -> MutexGuard<'_, Capacity> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         // SAFETY: Only accounting operations run under this lock. Poisoning
         // makes the shared ownership totals unreliable and must stop processing.
-        self.0
-            .capacity
-            .lock()
-            .expect("reassembly accounting poisoned")
+        self.0.state.lock().expect("reassembly accounting poisoned")
     }
 
-    fn refresh_target(&self, now: Instant) -> usize {
-        let target = self.lock().target(now);
+    fn elapsed_ns(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.0.base)
+            .as_nanos()
+            .min(u64::MAX as u128) as u64
+    }
+
+    fn sync_target(&self, state: &mut State, now: Instant) -> usize {
+        let target = state.capacity.target(now);
+        let now_ns = self.elapsed_ns(now);
+        if now_ns.saturating_sub(state.epoch_ns) >= FEEDBACK_INTERVAL_NS {
+            state.epoch_ns = now_ns;
+        }
         self.0.target.store(target, Ordering::Release);
+        self.0.next_refresh_ns.store(
+            state.epoch_ns.saturating_add(FEEDBACK_INTERVAL_NS),
+            Ordering::Release,
+        );
         target
     }
 
-    fn try_reserve_delta(&self, delta: usize, target: usize) -> bool {
+    fn current_target(&self, now: Instant) -> usize {
+        if self.elapsed_ns(now) < self.0.next_refresh_ns.load(Ordering::Acquire) {
+            self.0.target.load(Ordering::Acquire)
+        } else {
+            self.refresh_target(now)
+        }
+    }
+
+    fn refresh_target(&self, now: Instant) -> usize {
+        let mut state = self.lock();
+        self.sync_target(&mut state, now)
+    }
+
+    fn try_reserve_delta(&self, delta: usize, limit: usize) -> bool {
         let mut current = self.0.used.load(Ordering::Relaxed);
         loop {
             let Some(next) = current.checked_add(delta) else {
                 return false;
             };
-            if next > target {
+            if next > limit {
                 return false;
             }
             match self.0.used.compare_exchange_weak(
@@ -93,15 +132,16 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    /// Opportunistically grow the reservation against the cached allowance
-    /// without locking or signaling pressure when the hint does not fit.
-    pub fn try_resize_hint(&mut self, bytes: usize) -> bool {
+    /// Opportunistically grow the reservation only while total usage stays in
+    /// the lower half of the current allowance, so optional preallocation never
+    /// crowds out actual arriving fragments or triggers pressure.
+    pub fn try_resize_hint(&mut self, bytes: usize, now: Instant) -> bool {
         if bytes <= self.bytes {
             return true;
         }
         let delta = bytes - self.bytes;
-        let target = self.limits.0.target.load(Ordering::Acquire);
-        if self.limits.try_reserve_delta(delta, target) {
+        let limit = self.limits.current_target(now) / 2;
+        if self.limits.try_reserve_delta(delta, limit) {
             self.bytes = bytes;
             true
         } else {
@@ -122,14 +162,14 @@ impl Lease {
         }
 
         let delta = bytes - self.bytes;
-        let cached = self.limits.0.target.load(Ordering::Acquire);
-        if self.limits.try_reserve_delta(delta, cached) {
+        let target = self.limits.current_target(now);
+        if self.limits.try_reserve_delta(delta, target) {
             self.bytes = bytes;
             return true;
         }
 
-        let target = self.limits.refresh_target(now);
-        if self.limits.try_reserve_delta(delta, target) {
+        let refreshed = self.limits.refresh_target(now);
+        if refreshed > target && self.limits.try_reserve_delta(delta, refreshed) {
             self.bytes = bytes;
             return true;
         }
@@ -141,10 +181,9 @@ impl Lease {
     }
 
     pub fn complete(&self, now: Instant) {
-        let mut capacity = self.limits.lock();
-        capacity.complete(self.bytes, now);
-        let target = capacity.target(now);
-        self.limits.0.target.store(target, Ordering::Release);
+        let mut state = self.limits.lock();
+        state.capacity.complete(self.bytes, now);
+        self.limits.sync_target(&mut state, now);
     }
 }
 

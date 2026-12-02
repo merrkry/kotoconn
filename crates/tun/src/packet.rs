@@ -548,7 +548,9 @@ impl Decoder {
 
             let reserve_target = if let Some(hint) = hint
                 && hint > length
-                && assembly.lease.try_resize_hint(ASSEMBLY_METADATA + hint)
+                && assembly
+                    .lease
+                    .try_resize_hint(ASSEMBLY_METADATA + hint, now)
             {
                 hint
             } else {

@@ -1064,6 +1064,56 @@ fn reassembly_hint_falls_back_without_spurious_pressure() {
 }
 
 #[test]
+fn reassembly_hint_does_not_crowd_out_interleaved_datagrams() {
+    for ipv6 in [false, true] {
+        let mut decoder = Decoder::default();
+        let f = flow(ipv6);
+        let now = Instant::now();
+        let mut encoder = udp::Encoder::new(1280);
+        let datagrams: Vec<_> = (0..128)
+            .map(|_| encoder.encode(f.source, f.destination, &[7; 4000]).unwrap())
+            .collect();
+        for frames in &datagrams {
+            assert!(decoder.decode(&frames[0], now).is_none());
+        }
+        let completed = datagrams
+            .iter()
+            .rev()
+            .filter(|frames| {
+                frames[1..].iter().any(|frame| {
+                    decoder
+                        .decode(frame, now)
+                        .and_then(|packet| packet.udp().map(|(_, payload)| payload == [7; 4000]))
+                        == Some(true)
+                })
+            })
+            .count();
+        assert_eq!(completed, 128);
+    }
+}
+
+#[test]
+fn reassembly_allowance_decays_after_idle_interval() {
+    let initial = 512 * 1024;
+    let limits = packet::ReassemblyLimits::new(initial);
+    let start = Instant::now();
+    let interval = kotoconn_protocol::queue::FEEDBACK_INTERVAL;
+    let end_of_epoch = start + interval * 2;
+    assert!(!limits.needs_headroom(end_of_epoch));
+    for _ in 0..256 {
+        limits
+            .reserve(initial, end_of_epoch)
+            .unwrap()
+            .complete(end_of_epoch);
+    }
+    let next_epoch = end_of_epoch + interval;
+    assert!(!limits.needs_headroom(next_epoch));
+    assert!(limits.reserve(initial * 2, next_epoch).is_some());
+    let after_idle = next_epoch + interval * 10;
+    assert!(limits.reserve(initial * 2, after_idle).is_none());
+}
+
+#[test]
 fn idle_reassembly_releases_shared_storage_on_expiry_or_pressure() {
     for reclaim in [false, true] {
         for ipv6 in [false, true] {
