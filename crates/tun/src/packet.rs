@@ -1,8 +1,9 @@
 //! Validate and normalize IP before allocating transport state. Reassembly is
 //! shared by TCP and UDP, including fragmented initial SYNs.
 use ahash::AHashMap as HashMap;
+use bytes::Bytes;
 use smoltcp::{phy::ChecksumCapabilities, wire::*};
-use std::{borrow::Cow, net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, ops::Deref, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub(crate) const REASSEMBLY_LIFETIME: Duration = Duration::from_secs(60);
@@ -13,25 +14,69 @@ pub(crate) struct FlowKey {
     pub destination: SocketAddr,
 }
 
+#[derive(Debug)]
+pub(crate) enum Payload<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Bytes),
+}
+
+impl PartialEq for Payload<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for Payload<'_> {}
+
+impl From<Vec<u8>> for Payload<'_> {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Owned(Bytes::from(bytes))
+    }
+}
+
+impl Deref for Payload<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(bytes) => bytes,
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
+impl AsRef<[u8]> for Payload<'_> {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 pub(crate) struct Packet<'a> {
     pub ip: IpRepr,
-    pub payload: Cow<'a, [u8]>,
+    pub payload: Payload<'a>,
 }
 
 impl Packet<'_> {
     pub fn into_owned(self) -> Packet<'static> {
+        let payload = match self.payload {
+            Payload::Borrowed(bytes) => Payload::Owned(Bytes::copy_from_slice(bytes)),
+            Payload::Owned(bytes) => Payload::Owned(bytes),
+        };
         Packet {
             ip: self.ip,
-            payload: Cow::Owned(self.payload.into_owned()),
+            payload,
+        }
+    }
+
+    pub fn owned_bytes(&self) -> Option<&Bytes> {
+        match &self.payload {
+            Payload::Owned(bytes) => Some(bytes),
+            Payload::Borrowed(_) => None,
         }
     }
 
     pub fn storage_size(&self) -> usize {
-        self.ip.header_len()
-            + match &self.payload {
-                Cow::Borrowed(bytes) => bytes.len(),
-                Cow::Owned(bytes) => bytes.capacity(),
-            }
+        self.ip.header_len() + self.payload.len()
     }
 
     #[cfg(test)]
@@ -215,7 +260,7 @@ impl<'a> Parsed<'a> {
         let mut ip = self.ip;
         let payload = if let Some(fragment) = self.fragment {
             let key = fragment_key?;
-            Cow::Owned(decoder.reassemble(
+            Payload::Owned(decoder.reassemble(
                 key,
                 ip.next_header(),
                 fragment,
@@ -224,7 +269,7 @@ impl<'a> Parsed<'a> {
                 binding,
             )?)
         } else {
-            Cow::Borrowed(self.payload)
+            Payload::Borrowed(self.payload)
         };
         ip.set_payload_len(payload.len());
         Some(Packet { ip, payload })
@@ -411,7 +456,7 @@ impl Decoder {
         data: &[u8],
         now: Instant,
         binding: Option<&Arc<crate::fragments::Binding>>,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<Bytes> {
         let Fragment {
             offset,
             more,
@@ -480,22 +525,53 @@ impl Decoder {
         }
 
         let length = assembly.data.len().max(end);
-        // Reject growth before allocating or zeroing attacker-selected offsets.
-        let required = assembly.data.capacity().max(length);
-        if !assembly.lease.resize(ASSEMBLY_METADATA + required, now) {
-            self.fragments.remove(&key);
-            return None;
-        }
+        if length > assembly.data.capacity() {
+            let max_payload = 65535 - prefix_len;
+            // For in-order UDP datagrams, the first fragment carries the final
+            // UDP length so one allocation avoids per-fragment reallocations.
+            // Bound the hint to prevent memory amplification from tiny frames.
+            let hint = if offset == 0
+                && assembly.data.is_empty()
+                && protocol == IpProtocol::Udp
+                && data.len() >= 8
+            {
+                let udp_len = usize::from(u16::from_be_bytes([data[4], data[5]]));
+                let cap_limit = data.len().saturating_mul(8).min(16384).min(max_payload);
+                (udp_len >= length && udp_len <= cap_limit).then_some(udp_len)
+            } else if let Some(total) = assembly.total {
+                (total >= length && total <= max_payload).then_some(total)
+            } else if !assembly.data.is_empty() {
+                Some(length.next_power_of_two().min(max_payload))
+            } else {
+                None
+            };
 
-        // Avoid Vec's geometric growth exceeding the reserved allowance. The
-        // allocator may still supply extra capacity, which must also be charged.
-        assembly.data.reserve_exact(length - assembly.data.len());
-        if !assembly
-            .lease
-            .resize(ASSEMBLY_METADATA + assembly.data.capacity(), now)
-        {
-            self.fragments.remove(&key);
-            return None;
+            let reserve_target = if let Some(hint) = hint
+                && hint > length
+                && assembly.lease.try_resize_hint(ASSEMBLY_METADATA + hint)
+            {
+                hint
+            } else {
+                // Reject growth before allocating or zeroing attacker-selected offsets.
+                if !assembly.lease.resize(ASSEMBLY_METADATA + length, now) {
+                    self.fragments.remove(&key);
+                    return None;
+                }
+                length
+            };
+
+            // Avoid Vec's geometric growth exceeding the reserved allowance. The
+            // allocator may still supply extra capacity, which must also be charged.
+            assembly
+                .data
+                .reserve_exact(reserve_target - assembly.data.len());
+            if !assembly
+                .lease
+                .resize(ASSEMBLY_METADATA + assembly.data.capacity(), now)
+            {
+                self.fragments.remove(&key);
+                return None;
+            }
         }
 
         if assembly.ranges.add(offset, data.len()).is_err() {
@@ -529,7 +605,7 @@ impl Decoder {
         }
         let assembly = self.fragments.remove(&key)?;
         assembly.lease.complete(now);
-        Some(assembly.data)
+        Some(Bytes::from(assembly.data))
     }
 }
 

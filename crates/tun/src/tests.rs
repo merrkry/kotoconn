@@ -1026,9 +1026,31 @@ fn reassembly_fits_its_allowance_without_geometric_buffer_growth() {
                     .map(Packet::into_owned)
                     .or(completed);
             }
-            assert_eq!(completed.unwrap().udp().unwrap().1, [7; 4000]);
+            let packet = completed.unwrap();
+            let (_, payload) = packet.udp().unwrap();
+            assert_eq!(payload, [7; 4000]);
+            let backing = packet.owned_bytes().unwrap();
+            let view = crate::storage::view(backing, payload).unwrap();
+            assert_eq!(view.as_ptr(), payload.as_ptr());
+            assert_eq!(view.len(), payload.len());
         }
     }
+}
+
+#[test]
+fn reassembly_hint_falls_back_without_spurious_pressure() {
+    let limits = packet::ReassemblyLimits::new(2048);
+    let pressure = limits.pressure();
+    let mut decoder = Decoder::new(limits);
+    let f = flow(false);
+    let now = Instant::now();
+    let mut encoder = udp::Encoder::new(1280);
+    // First fragment carries a 4008-byte UDP length hint exceeding the 2048-byte
+    // allowance, but the fragment itself (~1256B + metadata) fits without pressure.
+    let frames = encoder.encode(f.source, f.destination, &[5; 4000]).unwrap();
+    assert!(decoder.decode(&frames[0], now).is_none());
+    assert!(!pressure.has_changed().unwrap());
+    assert!(decoder.deadline().is_some());
 }
 
 #[test]
