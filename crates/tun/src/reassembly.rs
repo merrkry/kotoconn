@@ -1,13 +1,11 @@
 //! Shared accounting for incomplete IP datagrams. Successful assemblies teach
 //! the working set; expiry and malformed traffic cannot inflate its allowance.
-use kotoconn_protocol::queue::{Capacity, FEEDBACK_INTERVAL, INITIAL_BYTES};
+use kotoconn_protocol::queue::{Capacity, INITIAL_BYTES};
 use std::sync::{
     Arc, Mutex, MutexGuard,
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 use tokio::{sync::watch, time::Instant};
-
-const FEEDBACK_INTERVAL_NS: u64 = FEEDBACK_INTERVAL.as_nanos() as u64;
 
 #[derive(Clone)]
 pub(crate) struct Limits(Arc<Shared>);
@@ -17,13 +15,8 @@ struct Shared {
     used: AtomicUsize,
     target: AtomicUsize,
     next_refresh_ns: AtomicU64,
-    state: Mutex<State>,
+    capacity: Mutex<Capacity>,
     pressure: watch::Sender<()>,
-}
-
-struct State {
-    capacity: Capacity,
-    epoch_ns: u64,
 }
 
 impl Default for Limits {
@@ -34,16 +27,15 @@ impl Default for Limits {
 
 impl Limits {
     pub fn new(initial: usize) -> Self {
-        let base = Instant::now();
+        let capacity = Capacity::new(initial);
+        let base = capacity.epoch();
+        let next_refresh_ns = Self::offset_ns(base, capacity.next_update());
         Self(Arc::new(Shared {
             base,
             used: AtomicUsize::new(0),
             target: AtomicUsize::new(initial),
-            next_refresh_ns: AtomicU64::new(FEEDBACK_INTERVAL_NS),
-            state: Mutex::new(State {
-                capacity: Capacity::new(initial),
-                epoch_ns: 0,
-            }),
+            next_refresh_ns: AtomicU64::new(next_refresh_ns),
+            capacity: Mutex::new(capacity),
             pressure: watch::channel(()).0,
         }))
     }
@@ -57,34 +49,31 @@ impl Limits {
         self.0.used.load(Ordering::Acquire) > target - target / 4
     }
 
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, Capacity> {
         // SAFETY: Only accounting operations run under this lock. Poisoning
         // makes the shared ownership totals unreliable and must stop processing.
-        self.0.state.lock().expect("reassembly accounting poisoned")
+        self.0
+            .capacity
+            .lock()
+            .expect("reassembly accounting poisoned")
     }
 
-    fn elapsed_ns(&self, now: Instant) -> u64 {
-        now.saturating_duration_since(self.0.base)
+    fn offset_ns(base: Instant, at: Instant) -> u64 {
+        at.saturating_duration_since(base)
             .as_nanos()
             .min(u64::MAX as u128) as u64
     }
 
-    fn sync_target(&self, state: &mut State, now: Instant) -> usize {
-        let target = state.capacity.target(now);
-        let now_ns = self.elapsed_ns(now);
-        if now_ns.saturating_sub(state.epoch_ns) >= FEEDBACK_INTERVAL_NS {
-            state.epoch_ns = now_ns;
-        }
+    fn sync_target(&self, capacity: &mut Capacity, now: Instant) -> usize {
+        let target = capacity.target(now);
+        let next_ns = Self::offset_ns(self.0.base, capacity.next_update());
         self.0.target.store(target, Ordering::Release);
-        self.0.next_refresh_ns.store(
-            state.epoch_ns.saturating_add(FEEDBACK_INTERVAL_NS),
-            Ordering::Release,
-        );
+        self.0.next_refresh_ns.store(next_ns, Ordering::Release);
         target
     }
 
     fn current_target(&self, now: Instant) -> usize {
-        if self.elapsed_ns(now) < self.0.next_refresh_ns.load(Ordering::Acquire) {
+        if Self::offset_ns(self.0.base, now) < self.0.next_refresh_ns.load(Ordering::Acquire) {
             self.0.target.load(Ordering::Acquire)
         } else {
             self.refresh_target(now)
@@ -92,8 +81,8 @@ impl Limits {
     }
 
     fn refresh_target(&self, now: Instant) -> usize {
-        let mut state = self.lock();
-        self.sync_target(&mut state, now)
+        let mut capacity = self.lock();
+        self.sync_target(&mut capacity, now)
     }
 
     fn try_reserve_delta(&self, delta: usize, limit: usize) -> bool {
@@ -181,9 +170,9 @@ impl Lease {
     }
 
     pub fn complete(&self, now: Instant) {
-        let mut state = self.limits.lock();
-        state.capacity.complete(self.bytes, now);
-        self.limits.sync_target(&mut state, now);
+        let mut capacity = self.limits.lock();
+        capacity.complete(self.bytes, now);
+        self.limits.sync_target(&mut capacity, now);
     }
 }
 

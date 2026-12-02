@@ -607,7 +607,9 @@ impl Decoder {
         }
         let assembly = self.fragments.remove(&key)?;
         assembly.lease.complete(now);
-        Some(Bytes::from(assembly.data))
+        // Drop any spare capacity from preallocation or power-of-two growth so
+        // downstream queues charging `payload.len()` account for actual storage.
+        Some(Bytes::from(assembly.data.into_boxed_slice()))
     }
 }
 

@@ -198,45 +198,16 @@ impl PacketSend for Sender {
         send_vectors(&self.device, Some(&virtio), header, payload).await
     }
 
-    async fn send_packet_vectors(&mut self, header: &[u8], payload: &[Bytes]) -> io::Result<()> {
+    async fn send_packet_vectors<T: AsRef<[u8]> + Sync>(
+        &mut self,
+        header: &[u8],
+        payload: &[T],
+    ) -> io::Result<()> {
         if self.device.tcp_gso() {
             let virtio = [0; VIRTIO_NET_HDR_LEN];
             send_vectors(&self.device, Some(&virtio), header, payload).await
         } else {
             send_vectors(&self.device, None, header, payload).await
-        }
-    }
-
-    async fn send_packet_parts(&mut self, header: &[u8], payload: &[u8]) -> io::Result<()> {
-        let virtio = [0; VIRTIO_NET_HDR_LEN];
-        let with_virtio = [
-            IoSlice::new(&virtio),
-            IoSlice::new(header),
-            IoSlice::new(payload),
-        ];
-        let plain = [IoSlice::new(header), IoSlice::new(payload)];
-        let slice = if self.device.tcp_gso() {
-            &with_virtio[..]
-        } else {
-            &plain[..]
-        };
-        let vectors = if payload.is_empty() {
-            &slice[..slice.len() - 1]
-        } else {
-            slice
-        };
-        let expected: usize = vectors.iter().map(|v| v.len()).sum();
-        loop {
-            std::future::poll_fn(|cx| self.device.poll_writable(cx)).await?;
-            match self.device.try_send_vectored(vectors) {
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-                result => {
-                    if result? != expected {
-                        return Err(invalid("partial TUN packet write"));
-                    }
-                    return Ok(());
-                }
-            }
         }
     }
 
@@ -263,11 +234,11 @@ impl PacketSend for Sender {
     }
 }
 
-async fn send_vectors(
+async fn send_vectors<T: AsRef<[u8]>>(
     device: &AsyncDevice,
     virtio: Option<&[u8]>,
     header: &[u8],
-    payload: &[Bytes],
+    payload: &[T],
 ) -> io::Result<()> {
     // TCP bounds its descriptor count at 64; the endpoint does the same for UDP.
     debug_assert!(payload.len() <= 64);
@@ -280,8 +251,11 @@ async fn send_vectors(
     vectors[count] = IoSlice::new(header);
     count += 1;
     for part in payload {
-        vectors[count] = IoSlice::new(part);
-        count += 1;
+        let slice = part.as_ref();
+        if !slice.is_empty() {
+            vectors[count] = IoSlice::new(slice);
+            count += 1;
+        }
     }
     let vectors = &vectors[..count];
     loop {

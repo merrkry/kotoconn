@@ -130,39 +130,24 @@ pub trait PacketSend: Send {
         }
     }
 
-    /// Write one complete IP packet split across a header and payload blocks
+    /// Write one complete IP packet split across a header and payload slices
     /// without intermediate concatenation when the device supports vectored I/O.
-    fn send_packet_vectors(
+    fn send_packet_vectors<T: AsRef<[u8]> + Sync>(
         &mut self,
         header: &[u8],
-        payload: &[Bytes],
+        payload: &[T],
     ) -> impl Future<Output = io::Result<()>> + Send {
         async move {
-            let total = header.len() + payload.iter().map(Bytes::len).sum::<usize>();
+            let total = header.len()
+                + payload
+                    .iter()
+                    .map(|part| part.as_ref().len())
+                    .sum::<usize>();
             let mut packet = Vec::with_capacity(total);
             packet.extend_from_slice(header);
             for part in payload {
-                packet.extend_from_slice(part);
+                packet.extend_from_slice(part.as_ref());
             }
-            let len = poll_fn(|cx| self.poll_send(cx, &packet)).await?;
-            if len != packet.len() {
-                return Err(io::Error::other("partial TUN packet write"));
-            }
-            Ok(())
-        }
-    }
-
-    /// Write one complete IP packet split into a header and payload slice
-    /// without intermediate concatenation when the device supports vectored I/O.
-    fn send_packet_parts(
-        &mut self,
-        header: &[u8],
-        payload: &[u8],
-    ) -> impl Future<Output = io::Result<()>> + Send {
-        async move {
-            let mut packet = Vec::with_capacity(header.len() + payload.len());
-            packet.extend_from_slice(header);
-            packet.extend_from_slice(payload);
             let len = poll_fn(|cx| self.poll_send(cx, &packet)).await?;
             if len != packet.len() {
                 return Err(io::Error::other("partial TUN packet write"));
@@ -352,6 +337,22 @@ where
     result
 }
 
+async fn flush_packets<W: PacketSend>(
+    device: &mut W,
+    packets: &mut Vec<Bytes>,
+    sent_packets: &mut u64,
+    sent_bytes: &mut u64,
+) -> io::Result<()> {
+    if packets.is_empty() {
+        return Ok(());
+    }
+    device.send_batch(packets).await?;
+    *sent_packets += packets.len() as u64;
+    *sent_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
+    packets.clear();
+    Ok(())
+}
+
 async fn transmit<W: PacketSend>(
     id: usize,
     mut device: W,
@@ -363,45 +364,42 @@ async fn transmit<W: PacketSend>(
     let mut parts = Vec::with_capacity(64);
     let mut sent_packets = 0u64;
     let mut sent_bytes = 0u64;
-    let mut sent_since_yield = 0usize;
 
     while input.recv_many(&mut items, 64).await != 0 {
         for item in items.drain(..) {
             match item {
                 Transmit::Packet(packet) => packets.push(packet),
                 Transmit::PacketVectors { packet, payload } => {
-                    if !packets.is_empty() {
-                        device.send_batch(&packets).await?;
-                        sent_packets += packets.len() as u64;
-                        sent_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
-                        sent_since_yield += packets.len();
-                        packets.clear();
-                    }
+                    flush_packets(
+                        &mut device,
+                        &mut packets,
+                        &mut sent_packets,
+                        &mut sent_bytes,
+                    )
+                    .await?;
                     device.send_packet_vectors(&packet, &payload).await?;
                     sent_packets += 1;
                     sent_bytes +=
                         packet.len() as u64 + payload.iter().map(|p| p.len() as u64).sum::<u64>();
-                    sent_since_yield += 1;
                 }
                 Transmit::TcpGso {
                     packet,
                     payload,
                     segment_size,
                 } => {
-                    if !packets.is_empty() {
-                        device.send_batch(&packets).await?;
-                        sent_packets += packets.len() as u64;
-                        sent_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
-                        sent_since_yield += packets.len();
-                        packets.clear();
-                    }
+                    flush_packets(
+                        &mut device,
+                        &mut packets,
+                        &mut sent_packets,
+                        &mut sent_bytes,
+                    )
+                    .await?;
                     device
                         .send_tcp_segments(&packet, &payload, segment_size)
                         .await?;
                     sent_packets += 1;
                     sent_bytes +=
                         packet.len() as u64 + payload.iter().map(|p| p.len() as u64).sum::<u64>();
-                    sent_since_yield += 1;
                 }
                 Transmit::Datagrams {
                     source,
@@ -409,6 +407,7 @@ async fn transmit<W: PacketSend>(
                     payload,
                 } => {
                     let mut pending = payload.into_iter().peekable();
+                    let mut frames_since_yield = 0usize;
                     while let Some(payload) = pending.next() {
                         let size = payload.len();
                         if device.udp_gso()
@@ -429,39 +428,38 @@ async fn transmit<W: PacketSend>(
                             let header = encoder
                                 .header(source, destination, size, size * parts.len())
                                 .expect("validated UDP aggregate");
-                            if !packets.is_empty() {
-                                device.send_batch(&packets).await?;
-                                sent_packets += packets.len() as u64;
-                                sent_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
-                                sent_since_yield += packets.len();
-                                packets.clear();
-                            }
+                            flush_packets(
+                                &mut device,
+                                &mut packets,
+                                &mut sent_packets,
+                                &mut sent_bytes,
+                            )
+                            .await?;
                             device
                                 .send_udp_segments(&header, &parts, size as u16)
                                 .await?;
                             sent_packets += parts.len() as u64;
                             sent_bytes += (header.len() * parts.len() + size * parts.len()) as u64;
-                            sent_since_yield += parts.len();
                             parts.clear();
                             continue;
                         }
                         if let Some(frames) = encoder.frames(source, destination, &payload) {
-                            if !packets.is_empty() {
-                                device.send_batch(&packets).await?;
-                                sent_packets += packets.len() as u64;
-                                sent_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
-                                sent_since_yield += packets.len();
-                                packets.clear();
-                            }
+                            flush_packets(
+                                &mut device,
+                                &mut packets,
+                                &mut sent_packets,
+                                &mut sent_bytes,
+                            )
+                            .await?;
                             for (header, body) in frames {
                                 let head = header.as_slice();
-                                device.send_packet_parts(head, body).await?;
+                                device.send_packet_vectors(head, &[body]).await?;
                                 sent_packets += 1;
                                 sent_bytes += (head.len() + body.len()) as u64;
-                                sent_since_yield += 1;
-                                if sent_since_yield >= 64 {
+                                frames_since_yield += 1;
+                                if frames_since_yield >= 64 {
                                     tokio::task::yield_now().await;
-                                    sent_since_yield = 0;
+                                    frames_since_yield = 0;
                                 }
                             }
                         }
@@ -469,13 +467,13 @@ async fn transmit<W: PacketSend>(
                 }
             }
         }
-        if !packets.is_empty() {
-            device.send_batch(&packets).await?;
-            sent_packets += packets.len() as u64;
-            sent_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
-            packets.clear();
-        }
-        sent_since_yield = 0;
+        flush_packets(
+            &mut device,
+            &mut packets,
+            &mut sent_packets,
+            &mut sent_bytes,
+        )
+        .await?;
         tokio::task::yield_now().await;
     }
     tracing::debug!(
