@@ -14,8 +14,11 @@ use tokio::{
     time::Instant,
 };
 
+const MAX_SERVER_ASSOCIATIONS: usize = 4096;
+
 pub struct Registration {
     pub scope: Scope,
+    pub owner: Box<dyn Send + Sync>,
     pub reply: oneshot::Sender<Result<Datagram>>,
 }
 
@@ -128,10 +131,12 @@ pub async fn client(
                 let id = next as u32;
                 next += 1;
                 let scope = registration.scope;
+                let owner = registration.owner;
                 let (user, mut driver) = packet_pair(scope.clone());
                 let tx = driver.tx.clone();
                 let connection = connection.clone();
                 if let Err(error) = scope.spawn(async move {
+                    let _owner = owner;
                     let mut counter = 0;
                     while let Some(packet) = driver.rx.recv().await {
                         send(&connection, id, &mut counter, &packet)?;
@@ -156,7 +161,12 @@ pub async fn client(
                 let Ok(part) = Fragment::decode(bytes) else {
                     continue;
                 };
-                if !associations.contains_key(&part.session) {
+                if let Some(association) = associations.get(&part.session) {
+                    if association.close.is_closed() {
+                        associations.remove(&part.session);
+                        continue;
+                    }
+                } else {
                     continue;
                 }
                 let Ok(Some((session, packet))) = reassembly.receive(part) else {
@@ -255,7 +265,18 @@ pub async fn server(
                     associations.remove(id);
                 }
                 if !associations.entries.contains_key(&id) {
-                    associations.insert(id, associate(&context, id, connection.remote_address(), responses.clone())?);
+                    if associations.entries.len() >= MAX_SERVER_ASSOCIATIONS {
+                        associations.expire(retention);
+                        if associations.entries.len() >= MAX_SERVER_ASSOCIATIONS {
+                            continue;
+                        }
+                    }
+                    let Ok(association) =
+                        associate(&context, id, connection.remote_address(), responses.clone())
+                    else {
+                        return Ok(());
+                    };
+                    associations.insert(id, association);
                 }
 
                 // SAFETY: The single owner inserted or found this ID immediately above.
@@ -286,10 +307,17 @@ pub async fn server(
 pub async fn register(
     registrations: &mpsc::Sender<Registration>,
     scope: Scope,
+    owner: Box<dyn Send + Sync>,
 ) -> Result<Datagram> {
     ensure!(!scope.is_closed(), "UDP client closed");
     let (reply, receive) = oneshot::channel();
-    registrations.send(Registration { scope, reply }).await?;
+    registrations
+        .send(Registration {
+            scope,
+            owner,
+            reply,
+        })
+        .await?;
     receive.await?
 }
 

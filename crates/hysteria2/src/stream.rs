@@ -12,6 +12,7 @@ type Error = quic::StreamErrorIncoming;
 
 pub struct Receive {
     pub prefix: Bytes,
+    lent: usize,
     inner: h3_quinn::RecvStream,
 }
 
@@ -19,6 +20,7 @@ impl RecvStream for Receive {
     type Buf = Bytes;
 
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, Error>> {
+        debug_assert_eq!(self.lent, 0);
         if !self.prefix.is_empty() {
             return Poll::Ready(Ok(Some(std::mem::take(&mut self.prefix))));
         }
@@ -52,6 +54,7 @@ impl Stream {
             send,
             recv: Receive {
                 prefix: Bytes::new(),
+                lent: 0,
                 inner,
             },
             owner: None,
@@ -65,6 +68,7 @@ impl AsyncRead for Stream {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        debug_assert_eq!(self.recv.lent, 0);
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
@@ -101,7 +105,41 @@ impl AsyncWrite for Stream {
     }
 }
 
-impl kotoconn_protocol::Stream for Stream {}
+impl kotoconn_protocol::Stream for Stream {
+    fn poll_read_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _buffer: &mut kotoconn_protocol::ChunkBuffer,
+    ) -> Poll<io::Result<Bytes>> {
+        debug_assert_eq!(self.recv.lent, 0);
+        if self.recv.prefix.is_empty() {
+            let Some(bytes) = ready!(self.recv.inner.poll_data(cx)).map_err(io::Error::other)?
+            else {
+                return Poll::Ready(Ok(Bytes::new()));
+            };
+            self.recv.prefix = bytes;
+        }
+        self.recv.lent = self.recv.prefix.len();
+        Poll::Ready(Ok(self.recv.prefix.clone()))
+    }
+
+    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
+        debug_assert!(bytes <= self.recv.lent);
+        self.recv.lent -= bytes;
+        self.recv.prefix.advance(bytes);
+    }
+
+    fn poll_write_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Bytes,
+    ) -> Poll<io::Result<usize>> {
+        if bytes.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.send.poll_send(cx, bytes).map_err(io::Error::other)
+    }
+}
 
 impl RecvStream for Stream {
     type Buf = Bytes;
