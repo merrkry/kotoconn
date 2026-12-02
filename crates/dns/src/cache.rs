@@ -60,6 +60,9 @@ impl ResponseCache {
 
         let (mut message, _) = request.clone().into_parts();
         message.metadata.id = 0;
+        for query in &mut message.queries {
+            query.name = query.name.to_lowercase();
+        }
         message.to_vec().ok()
     }
 
@@ -181,6 +184,17 @@ mod tests {
         cache.insert(key.clone(), &DnsResponse::from_message(response).unwrap());
         tokio::time::advance(Duration::from_secs(1)).await;
         request.metadata.id = 42;
+        let mut mixed_case = Message::query();
+        mixed_case.metadata.id = 99;
+        mixed_case.queries.push(Query::query(
+            Name::from_ascii("AlIaS.ExAmPlE.").unwrap(),
+            RecordType::A,
+        ));
+        let mixed_request = DnsRequest::from(mixed_case);
+        assert_eq!(ResponseCache::key(&mixed_request).as_ref(), Some(&key));
+        let mixed_cached = cache.get(&key, &mixed_request).unwrap();
+        assert_eq!(mixed_cached.metadata.id, 99);
+        assert_eq!(mixed_cached.queries[0].name.to_ascii(), "AlIaS.ExAmPlE.");
         let cached = cache.get(&key, &request).unwrap();
         assert_eq!(cached.metadata.id, 42);
         assert_eq!(cached.answers[0].ttl, 1);

@@ -10,7 +10,7 @@ use hickory_net::{
     xfer::{DnsExchange, DnsHandle},
 };
 use kotoconn_config::{DnsServiceConfig, TransportProtocol};
-use kotoconn_protocol::{Connector, Scope, target};
+use kotoconn_protocol::{CloseScope, Connector, Scope, target};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -20,6 +20,7 @@ struct Connection {
     generation: u64,
     handle: DnsExchange<Runtime>,
     finished: CancellationToken,
+    _scope: Arc<CloseScope>,
 }
 
 pub struct Service {
@@ -135,7 +136,7 @@ impl Service {
         };
         let mut reconnected = false;
         loop {
-            let (connection, reused) = tokio::time::timeout_at(deadline, async {
+            let (connection, reused) = {
                 let mut cached = self.connections[slot].lock().await;
                 if cached
                     .as_ref()
@@ -143,47 +144,69 @@ impl Service {
                 {
                     *cached = None;
                 }
-                let reused = cached.is_some();
-                if cached.is_none() {
+                if let Some(existing) = cached.as_ref() {
+                    (existing.clone(), true)
+                } else {
+                    drop(cached);
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        anyhow::bail!("DNS upstream deadline exceeded");
+                    }
+                    let conn_scope = self.runtime.scope.child();
+                    let close_scope = Arc::new(conn_scope.clone().close_on_drop());
                     let runtime = Runtime {
+                        carrier: self.runtime.carrier.clone(),
+                        scope: conn_scope,
                         finished: CancellationToken::new(),
-                        ..self.runtime.clone()
                     };
-                    let connection = match protocol {
-                        TransportProtocol::Tcp => {
-                            TcpClientStream::exchange(
+                    let created = tokio::time::timeout_at(deadline, async {
+                        match protocol {
+                            TransportProtocol::Tcp => {
+                                TcpClientStream::exchange(
+                                    self.config.upstream.server,
+                                    None,
+                                    remaining,
+                                    // Multiplexing is limited by the DNS transaction-ID space.
+                                    Some(usize::from(u16::MAX) + 1),
+                                    runtime.clone(),
+                                )
+                                .await
+                            }
+                            TransportProtocol::Udp => Ok(UdpClientStream::builder(
                                 self.config.upstream.server,
-                                None,
-                                self.config.timeout,
-                                // Multiplexing is limited by the DNS transaction-ID space.
-                                Some(usize::from(u16::MAX) + 1),
                                 runtime.clone(),
                             )
-                            .await?
+                            .with_timeout(Some(self.config.timeout))
+                            .exchange()),
                         }
-                        TransportProtocol::Udp => {
-                            UdpClientStream::builder(self.config.upstream.server, runtime.clone())
-                                .with_timeout(Some(self.config.timeout))
-                                .exchange()
-                        }
-                    };
+                    })
+                    .await
+                    .context("DNS upstream deadline exceeded")??;
+
                     let generation = self
                         .generation
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    *cached = Some(Connection {
+                    let fresh = Connection {
                         generation,
-                        handle: connection,
+                        handle: created,
                         finished: runtime.finished,
-                    });
+                        _scope: close_scope,
+                    };
+                    let mut cached = self.connections[slot].lock().await;
+                    if cached
+                        .as_ref()
+                        .is_some_and(|connection| !connection.finished.is_cancelled())
+                    {
+                        // Another concurrent query finished dialing first; use it and
+                        // let `fresh._scope` close the redundant transport.
+                        // SAFETY: The guard above confirmed `cached` is `Some`.
+                        (cached.as_ref().expect("live DNS connection").clone(), true)
+                    } else {
+                        *cached = Some(fresh.clone());
+                        (fresh, false)
+                    }
                 }
-                // SAFETY: the branch above installs a connection before this access.
-                Ok::<_, NetError>((
-                    cached.as_ref().expect("DNS connection initialized").clone(),
-                    reused,
-                ))
-            })
-            .await
-            .context("DNS upstream deadline exceeded")??;
+            };
 
             let result = match tokio::time::timeout_at(
                 deadline,
@@ -199,20 +222,19 @@ impl Service {
                 Err(_) => Err(NetError::Timeout),
             };
             if let Err(error) = &result {
-                let mut cached = self.connections[slot].lock().await;
-                if cached
-                    .as_ref()
-                    .is_some_and(|current| current.generation == connection.generation)
-                {
-                    *cached = None;
+                let broken = error.is_connection_closed() || connection.finished.is_cancelled();
+                if broken {
+                    let mut cached = self.connections[slot].lock().await;
+                    if cached
+                        .as_ref()
+                        .is_some_and(|current| current.generation == connection.generation)
+                    {
+                        *cached = None;
+                    }
                 }
                 // A server may close an idle pooled TCP connection. Reconnect once
                 // for that failure; deadlines and DNS error responses are not retried.
-                if reused
-                    && !reconnected
-                    && protocol == TransportProtocol::Tcp
-                    && (error.is_connection_closed() || connection.finished.is_cancelled())
-                {
+                if reused && !reconnected && protocol == TransportProtocol::Tcp && broken {
                     reconnected = true;
                     continue;
                 }
