@@ -36,6 +36,14 @@ pub(super) fn open(
     if let Err(error) = crate::udp_batch::enable_gro(&socket) {
         tracing::debug!(%error, "UDP GRO unavailable");
     }
+    #[cfg(target_os = "linux")]
+    let is_ipv4 = matches!(
+        target,
+        Endpoint::Ip {
+            address: std::net::IpAddr::V4(_),
+            ..
+        }
+    );
     let io = packet_io_task(
         scope.clone(),
         Box::new(Native {
@@ -44,7 +52,7 @@ pub(super) fn open(
             pool: Pool::shared(),
             batch: 1,
             #[cfg(target_os = "linux")]
-            sender: crate::udp_batch::Sender::default(),
+            sender: crate::udp_batch::Sender::new(is_ipv4),
         }),
     )?;
     Ok(NativeDatagram { io, scope })
@@ -60,6 +68,13 @@ pub(super) fn start(socket: UdpSocket, target: Endpoint, scope: Scope) -> anyhow
 
 impl PacketIo for Native {
     fn poll_send(&mut self, cx: &mut Context<'_>, packets: &[Packet]) -> Poll<io::Result<usize>> {
+        if packets.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        #[cfg(target_os = "linux")]
+        let packets = &packets[..packets.len().min(crate::udp_batch::MAX_BATCH)];
+        #[cfg(not(target_os = "linux"))]
+        let packets = &packets[..1];
         let valid = packets
             .iter()
             .take_while(|packet| packet.target == self.target)
@@ -277,7 +292,7 @@ mod tests {
                     pool: Pool::shared(),
                     batch: 32,
                     #[cfg(target_os = "linux")]
-                    sender: crate::udp_batch::Sender::default(),
+                    sender: crate::udp_batch::Sender::new(true),
                 },
                 peer,
             ));
@@ -328,6 +343,7 @@ mod tests {
                 }
                 assert_eq!(received[0].payload, b"second"[..]);
                 assert_eq!(received[1].payload, b"third"[..]);
+                assert_eq!(poll_fn(|cx| native.poll_send(cx, &[])).await.unwrap(), 0);
                 let empty = Packet {
                     target: target(b.local_addr().unwrap()),
                     payload: Vec::new().into(),

@@ -2,37 +2,56 @@ use kotoconn_protocol::{Packet, pool::Lease};
 use std::{io, os::fd::AsRawFd};
 use tokio::net::UdpSocket;
 
+pub(super) const MAX_BATCH: usize = 32;
+
+const MAX_IPV4_UDP_PAYLOAD: usize = 65507;
+const MAX_IPV6_UDP_PAYLOAD: usize = 65527;
+
 pub(super) struct Sender {
     gso: bool,
-}
-
-impl Default for Sender {
-    fn default() -> Self {
-        Self { gso: true }
-    }
+    max_gso_payload: usize,
 }
 
 impl Sender {
+    pub fn new(is_ipv4: bool) -> Self {
+        Self {
+            gso: true,
+            max_gso_payload: if is_ipv4 {
+                MAX_IPV4_UDP_PAYLOAD
+            } else {
+                MAX_IPV6_UDP_PAYLOAD
+            },
+        }
+    }
+
     pub fn send(&mut self, socket: &UdpSocket, packets: &[Packet]) -> io::Result<usize> {
+        if packets.is_empty() {
+            return Ok(0);
+        }
+        let packets = &packets[..packets.len().min(MAX_BATCH)];
         if self.gso && packets.len() > 1 && !packets[0].payload.is_empty() {
             let size = packets[0].payload.len();
             let count = packets
                 .iter()
                 .take_while(|packet| packet.payload.len() == size)
                 .count()
-                .min(65535 / size);
+                .min(self.max_gso_payload / size);
             if count > 1 {
                 match send_gso(socket, &packets[..count], size as u16) {
                     Ok(()) => return Ok(count),
                     Err(error)
                         if matches!(
                             error.raw_os_error(),
-                            Some(libc::EINVAL | libc::EIO | libc::ENOPROTOOPT | libc::EMSGSIZE)
+                            Some(libc::EINVAL | libc::EIO | libc::ENOPROTOOPT)
                         ) =>
                     {
                         // No datagram was accepted by this sendmsg. Retry the same
                         // prefix normally and remember unsupported route offload.
                         self.gso = false;
+                    }
+                    Err(error) if error.raw_os_error() == Some(libc::EMSGSIZE) => {
+                        // A single oversized aggregate (e.g. PMTU limit) falls back
+                        // without permanently disabling GSO for smaller batches.
                     }
                     Err(error) => return Err(error),
                 }
@@ -43,7 +62,9 @@ impl Sender {
 }
 
 fn send_gso(socket: &UdpSocket, packets: &[Packet], size: u16) -> io::Result<()> {
-    let mut vectors = std::array::from_fn::<_, 32, _>(|_| libc::iovec {
+    // SAFETY: `vectors` has 32 entries and `msg_iovlen` is set to `packets.len()`.
+    assert!(!packets.is_empty() && packets.len() <= MAX_BATCH);
+    let mut vectors = std::array::from_fn::<_, MAX_BATCH, _>(|_| libc::iovec {
         iov_base: std::ptr::null_mut(),
         iov_len: 0,
     });
@@ -64,9 +85,14 @@ fn send_gso(socket: &UdpSocket, packets: &[Packet], size: u16) -> io::Result<()>
     message.msg_controllen = unsafe { libc::CMSG_SPACE(2) } as _;
     debug_assert!(message.msg_controllen as usize <= std::mem::size_of_val(&control));
     // SAFETY: The control buffer is aligned, initialized and large enough for one
-    // UDP_SEGMENT u16. All packet vectors remain live throughout sendmsg.
+    // UDP_SEGMENT u16; `header` is verified non-null before dereferencing, and all
+    // `packets.len() <= MAX_BATCH` vectors remain live throughout sendmsg.
     let sent = unsafe {
         let header = libc::CMSG_FIRSTHDR(&message);
+        assert!(
+            !header.is_null(),
+            "control buffer too small for UDP_SEGMENT"
+        );
         (*header).cmsg_level = libc::SOL_UDP;
         (*header).cmsg_type = libc::UDP_SEGMENT;
         (*header).cmsg_len = libc::CMSG_LEN(2) as _;
@@ -88,11 +114,12 @@ fn send_gso(socket: &UdpSocket, packets: &[Packet], size: u16) -> io::Result<()>
 }
 
 pub(super) fn send(socket: &UdpSocket, packets: &[Packet]) -> io::Result<usize> {
-    debug_assert!(!packets.is_empty() && packets.len() <= 32);
+    // SAFETY: `headers` and `vectors` hold `MAX_BATCH` entries indexed by `packets`.
+    assert!(!packets.is_empty() && packets.len() <= MAX_BATCH);
     // SAFETY: Zero is a valid empty msghdr/iovec. All used pointers below borrow
     // immutable packets for this synchronous syscall; no pointer crosses await.
-    let mut headers: [libc::mmsghdr; 32] = unsafe { std::mem::zeroed() };
-    let mut vectors = std::array::from_fn::<_, 32, _>(|_| libc::iovec {
+    let mut headers: [libc::mmsghdr; MAX_BATCH] = unsafe { std::mem::zeroed() };
+    let mut vectors = std::array::from_fn::<_, MAX_BATCH, _>(|_| libc::iovec {
         iov_base: std::ptr::null_mut(),
         iov_len: 0,
     });
@@ -237,7 +264,7 @@ mod tests {
                             payload: vec![i; 1024].into(),
                         })
                         .collect();
-                    let mut sender = Sender::default();
+                    let mut sender = Sender::new(b.local_addr().unwrap().is_ipv4());
                     let sent = a
                         .async_io(Interest::WRITABLE, || sender.send(&a, &packets))
                         .await
@@ -338,5 +365,64 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_batches_and_emsgsize_do_not_overflow_or_disable_gso() {
+        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        a.connect(b.local_addr().unwrap()).await.unwrap();
+        b.connect(a.local_addr().unwrap()).await.unwrap();
+        let destination = target(b.local_addr().unwrap());
+
+        let packets: Vec<_> = (0..40u8)
+            .map(|i| Packet {
+                target: destination.clone(),
+                payload: vec![i; 64].into(),
+            })
+            .collect();
+        let mut sender = Sender::new(true);
+        assert_eq!(sender.send(&a, &[]).unwrap(), 0);
+        let first = a
+            .async_io(Interest::WRITABLE, || sender.send(&a, &packets))
+            .await
+            .unwrap();
+        assert_eq!(first, MAX_BATCH);
+        let rest = a
+            .async_io(Interest::WRITABLE, || sender.send(&a, &packets[first..]))
+            .await
+            .unwrap();
+        assert_eq!(rest, 8);
+
+        // Two 32767-byte payloads exceed max IPv4 UDP payload (65507) if aggregated.
+        let large = [
+            Packet {
+                target: destination.clone(),
+                payload: vec![1; 32767].into(),
+            },
+            Packet {
+                target: destination,
+                payload: vec![2; 32767].into(),
+            },
+        ];
+        let sent = a
+            .async_io(Interest::WRITABLE, || sender.send(&a, &large))
+            .await
+            .unwrap();
+        assert_eq!(sent, 2);
+        assert!(sender.gso);
+
+        // Also exercise a real kernel EMSGSIZE from `send_gso` and verify fallback
+        // succeeds without permanently disabling GSO for later batches.
+        let mut oversized = Sender {
+            gso: true,
+            max_gso_payload: 65535,
+        };
+        let sent = a
+            .async_io(Interest::WRITABLE, || oversized.send(&a, &large))
+            .await
+            .unwrap();
+        assert_eq!(sent, 2);
+        assert!(oversized.gso);
     }
 }
