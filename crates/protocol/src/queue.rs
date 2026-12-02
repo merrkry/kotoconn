@@ -38,14 +38,6 @@ impl Capacity {
         }
     }
 
-    pub fn epoch(&self) -> Instant {
-        self.epoch
-    }
-
-    pub fn next_update(&self) -> Instant {
-        self.epoch + FEEDBACK_INTERVAL
-    }
-
     pub fn target(&mut self, now: Instant) -> usize {
         let elapsed = now.saturating_duration_since(self.epoch);
         if elapsed >= FEEDBACK_INTERVAL {

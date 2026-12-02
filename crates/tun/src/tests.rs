@@ -1160,7 +1160,7 @@ fn idle_reassembly_releases_shared_storage_on_expiry_or_pressure() {
 
 #[test]
 fn reassembly_learns_allowance_from_assembled_bytes_not_hints() {
-    let admits_200k = |protocol: IpProtocol, first_len: usize, udp_len: Option<u16>| {
+    let admits = |protocol: IpProtocol, first_len: usize, udp_len: Option<u16>, probe: usize| {
         let limits = packet::ReassemblyLimits::new(64 * 1024);
         let mut decoder = Decoder::new(limits.clone());
         let t1 = Instant::now() + kotoconn_protocol::queue::FEEDBACK_INTERVAL;
@@ -1184,11 +1184,11 @@ fn reassembly_learns_allowance_from_assembled_bytes_not_hints() {
             );
         }
         let t2 = t1 + kotoconn_protocol::queue::FEEDBACK_INTERVAL;
-        limits.reserve(200 * 1024, t2).is_some()
+        limits.reserve(probe, t2).is_some()
     };
-    assert!(!admits_200k(IpProtocol::Udp, 1232, Some(1248)));
-    assert!(!admits_200k(IpProtocol::Udp, 1232, Some(9856)));
-    // Fragmented TCP uses power-of-two growth (2048 -> 4096) on the second chunk;
-    // completion must still teach only the assembled ~2064 bytes, not 4096.
-    assert!(!admits_200k(IpProtocol::Tcp, 2048, None));
+    // Bogus 9856-byte UDP hint on 1248 assembled bytes would teach >200 KiB if charged as reserved.
+    assert!(!admits(IpProtocol::Udp, 1232, Some(9856), 200 * 1024));
+    // Fragmented TCP grows 2048 -> 4096 via power-of-two hint; assembled ~2064B teaches ~71 KiB
+    // whereas reserved 4096B would teach ~136 KiB.
+    assert!(!admits(IpProtocol::Tcp, 2048, None, 100 * 1024));
 }

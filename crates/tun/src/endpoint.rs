@@ -58,12 +58,21 @@ impl ReceiveBuffer {
         debug_assert!(len <= lease.as_ref().len());
 
         // Keep private scratch for short frames; only large frames take it.
-        if len < lease.as_ref().len() / 4 {
+        // Non-GSO MTU leases require filling over half the backing power-of-two
+        // pool class so mid-size packets do not inflate downstream queue memory
+        // beyond ~2x their payload length.
+        let lease_len = lease.as_ref().len();
+        let allocation_size = lease_len.max(256).next_power_of_two();
+        let compact = if lease_len >= 65575 {
+            len < lease_len / 4
+        } else {
+            len <= allocation_size / 2
+        };
+        if compact {
             let bytes = self.pool.copy(&lease.as_ref()[..len]);
             self.lease = Some(lease);
             (bytes, len.max(256).next_power_of_two())
         } else {
-            let allocation_size = lease.as_ref().len().max(256).next_power_of_two();
             (lease.freeze(len), allocation_size)
         }
     }
@@ -232,6 +241,8 @@ where
     // Local failure cancels this endpoint's connections, without closing other inbounds.
     context.scope = context.scope.child();
     let _connections = ConnectionGuard(context.scope.clone());
+    // Match the default reassembly budget so multi-fragment datagrams spread
+    // across RX queues do not overflow a peer inbox during its TX batch.
     let (inboxes, receivers): (Vec<_>, Vec<_>) = (0..queues.len())
         .map(|_| queue::channel(4 * queue::INITIAL_BYTES, worker::Forwarded::size))
         .unzip();

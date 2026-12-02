@@ -1,22 +1,20 @@
 //! Shared accounting for incomplete IP datagrams. Successful assemblies teach
 //! the working set; expiry and malformed traffic cannot inflate its allowance.
 use kotoconn_protocol::queue::{Capacity, INITIAL_BYTES};
-use std::sync::{
-    Arc, Mutex, MutexGuard,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
-};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::{sync::watch, time::Instant};
 
 #[derive(Clone)]
 pub(crate) struct Limits(Arc<Shared>);
 
 struct Shared {
-    base: Instant,
-    used: AtomicUsize,
-    target: AtomicUsize,
-    next_refresh_ns: AtomicU64,
-    capacity: Mutex<Capacity>,
+    state: Mutex<State>,
     pressure: watch::Sender<()>,
+}
+
+struct State {
+    used: usize,
+    capacity: Capacity,
 }
 
 impl Default for Limits {
@@ -27,15 +25,11 @@ impl Default for Limits {
 
 impl Limits {
     pub fn new(initial: usize) -> Self {
-        let capacity = Capacity::new(initial);
-        let base = capacity.epoch();
-        let next_refresh_ns = Self::offset_ns(base, capacity.next_update());
         Self(Arc::new(Shared {
-            base,
-            used: AtomicUsize::new(0),
-            target: AtomicUsize::new(initial),
-            next_refresh_ns: AtomicU64::new(next_refresh_ns),
-            capacity: Mutex::new(capacity),
+            state: Mutex::new(State {
+                used: 0,
+                capacity: Capacity::new(initial),
+            }),
             pressure: watch::channel(()).0,
         }))
     }
@@ -45,65 +39,15 @@ impl Limits {
     }
 
     pub fn needs_headroom(&self, now: Instant) -> bool {
-        let target = self.refresh_target(now);
-        self.0.used.load(Ordering::Acquire) > target - target / 4
+        let mut state = self.lock();
+        let target = state.capacity.target(now);
+        state.used > target - target / 4
     }
 
-    fn lock(&self) -> MutexGuard<'_, Capacity> {
+    fn lock(&self) -> MutexGuard<'_, State> {
         // SAFETY: Only accounting operations run under this lock. Poisoning
         // makes the shared ownership totals unreliable and must stop processing.
-        self.0
-            .capacity
-            .lock()
-            .expect("reassembly accounting poisoned")
-    }
-
-    fn offset_ns(base: Instant, at: Instant) -> u64 {
-        at.saturating_duration_since(base)
-            .as_nanos()
-            .min(u64::MAX as u128) as u64
-    }
-
-    fn sync_target(&self, capacity: &mut Capacity, now: Instant) -> usize {
-        let target = capacity.target(now);
-        let next_ns = Self::offset_ns(self.0.base, capacity.next_update());
-        self.0.target.store(target, Ordering::Release);
-        self.0.next_refresh_ns.store(next_ns, Ordering::Release);
-        target
-    }
-
-    fn current_target(&self, now: Instant) -> usize {
-        if Self::offset_ns(self.0.base, now) < self.0.next_refresh_ns.load(Ordering::Acquire) {
-            self.0.target.load(Ordering::Acquire)
-        } else {
-            self.refresh_target(now)
-        }
-    }
-
-    fn refresh_target(&self, now: Instant) -> usize {
-        let mut capacity = self.lock();
-        self.sync_target(&mut capacity, now)
-    }
-
-    fn try_reserve_delta(&self, delta: usize, limit: usize) -> bool {
-        let mut current = self.0.used.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = current.checked_add(delta) else {
-                return false;
-            };
-            if next > limit {
-                return false;
-            }
-            match self.0.used.compare_exchange_weak(
-                current,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
-        }
+        self.0.state.lock().expect("reassembly accounting poisoned")
     }
 
     pub fn reserve(&self, bytes: usize, now: Instant) -> Option<Lease> {
@@ -128,60 +72,57 @@ impl Lease {
         if bytes <= self.bytes {
             return true;
         }
-        let delta = bytes - self.bytes;
-        let limit = self.limits.current_target(now) / 2;
-        if self.limits.try_reserve_delta(delta, limit) {
-            self.bytes = bytes;
-            true
-        } else {
-            false
+        let mut state = self.limits.lock();
+        debug_assert!(state.used >= self.bytes);
+        let rest = state.used - self.bytes;
+        let Some(total) = rest.checked_add(bytes) else {
+            return false;
+        };
+        if total > state.capacity.target(now) / 2 {
+            return false;
         }
+        state.used = total;
+        self.bytes = bytes;
+        true
     }
 
     pub fn resize(&mut self, bytes: usize, now: Instant) -> bool {
         if bytes == self.bytes {
             return true;
         }
-        if bytes < self.bytes {
-            let release = self.bytes - bytes;
-            let previous = self.limits.0.used.fetch_sub(release, Ordering::AcqRel);
-            debug_assert!(previous >= release);
-            self.bytes = bytes;
-            return true;
+        let mut state = self.limits.lock();
+        debug_assert!(state.used >= self.bytes);
+        let rest = state.used - self.bytes;
+        let Some(total) = rest.checked_add(bytes) else {
+            return false;
+        };
+        if bytes > self.bytes && total > state.capacity.target(now) {
+            drop(state);
+            // Wake even idle owners. Their incomplete datagrams must not hold
+            // the shared allowance until timeout while other workers drop input.
+            self.limits.0.pressure.send_replace(());
+            return false;
         }
-
-        let delta = bytes - self.bytes;
-        let target = self.limits.current_target(now);
-        if self.limits.try_reserve_delta(delta, target) {
-            self.bytes = bytes;
-            return true;
-        }
-
-        let refreshed = self.limits.refresh_target(now);
-        if refreshed > target && self.limits.try_reserve_delta(delta, refreshed) {
-            self.bytes = bytes;
-            return true;
-        }
-
-        // Wake even idle owners. Their incomplete datagrams must not hold
-        // the shared allowance until timeout while other workers drop input.
-        self.limits.0.pressure.send_replace(());
-        false
+        state.used = total;
+        self.bytes = bytes;
+        true
     }
 
     pub fn complete(&self, bytes: usize, now: Instant) {
         debug_assert!(bytes <= self.bytes);
-        let mut capacity = self.limits.lock();
-        capacity.complete(bytes.min(self.bytes), now);
-        self.limits.sync_target(&mut capacity, now);
+        self.limits
+            .lock()
+            .capacity
+            .complete(bytes.min(self.bytes), now);
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.bytes != 0 {
-            let previous = self.limits.0.used.fetch_sub(self.bytes, Ordering::AcqRel);
-            debug_assert!(previous >= self.bytes);
+            let mut state = self.limits.lock();
+            debug_assert!(state.used >= self.bytes);
+            state.used -= self.bytes;
         }
     }
 }

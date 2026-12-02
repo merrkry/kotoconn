@@ -538,8 +538,6 @@ impl Decoder {
                 let udp_len = usize::from(u16::from_be_bytes([data[4], data[5]]));
                 let cap_limit = data.len().saturating_mul(8).min(16384).min(max_payload);
                 (udp_len >= length && udp_len <= cap_limit).then_some(udp_len)
-            } else if let Some(total) = assembly.total {
-                (total >= length && total <= max_payload).then_some(total)
             } else if !assembly.data.is_empty() {
                 Some(length.next_power_of_two().min(max_payload))
             } else {
