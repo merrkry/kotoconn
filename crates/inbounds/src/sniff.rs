@@ -26,14 +26,15 @@ pub async fn tcp(
     interruption: &Scope,
 ) -> io::Result<(BoxStream, Option<SniffResult>)> {
     let mut bytes = Vec::new();
-    let mut acceptor = rustls::server::Acceptor::default();
+    let mut acceptor = None;
     let mut fed = 0;
 
     let inspecting = async {
         let mut buffer = [0; 4096];
         loop {
             let outcome = if bytes.first() == Some(&22) {
-                tls::records(&mut acceptor, &bytes[fed..])
+                let acceptor = acceptor.get_or_insert_with(rustls::server::Acceptor::default);
+                tls::records(acceptor, &bytes[fed..])
             } else {
                 http(&bytes)
             };
@@ -109,28 +110,48 @@ pub async fn udp(
 }
 
 fn http(bytes: &[u8]) -> Outcome {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut request = httparse::Request::new(&mut headers);
-    match request.parse(bytes) {
-        Ok(httparse::Status::Partial) => Outcome::NeedMore,
-        Err(_) => Outcome::Unknown,
-        Ok(httparse::Status::Complete(_)) => {
-            let domain = request
-                .headers
-                .iter()
-                .find(|header| header.name.eq_ignore_ascii_case("host"))
-                .and_then(|header| std::str::from_utf8(header.value).ok())
-                .and_then(domain_from_authority);
+    fn parse_with<const N: usize>(bytes: &[u8]) -> Result<Outcome, httparse::Error> {
+        let mut headers = [httparse::EMPTY_HEADER; N];
+        let mut request = httparse::Request::new(&mut headers);
+        match request.parse(bytes)? {
+            httparse::Status::Partial => Ok(Outcome::NeedMore),
+            httparse::Status::Complete(_) => {
+                let host = request
+                    .headers
+                    .iter()
+                    .find(|header| header.name.eq_ignore_ascii_case("host"))
+                    .and_then(|header| std::str::from_utf8(header.value).ok())
+                    .and_then(|value| domain_from_authority(value.trim()));
+                let domain = host.or_else(|| {
+                    let path = request.path?;
+                    if request.method == Some("CONNECT") {
+                        return domain_from_authority(path.trim());
+                    }
+                    let uri = path.parse::<::http::Uri>().ok()?;
+                    domain_from_authority(uri.authority()?.as_str())
+                });
 
-            Outcome::Found(SniffResult {
-                protocol: SniffProtocol::Http,
-                domain,
-            })
+                Ok(Outcome::Found(SniffResult {
+                    protocol: SniffProtocol::Http,
+                    domain,
+                }))
+            }
         }
+    }
+
+    match parse_with::<64>(bytes) {
+        Ok(outcome) => outcome,
+        Err(httparse::Error::TooManyHeaders) => {
+            parse_with::<256>(bytes).unwrap_or(Outcome::Unknown)
+        }
+        Err(_) => Outcome::Unknown,
     }
 }
 
 fn domain_from_authority(authority: &str) -> Option<String> {
+    if authority.contains('@') {
+        return None;
+    }
     let authority = authority.parse::<::http::uri::Authority>().ok()?;
     let host = authority
         .host()

@@ -16,9 +16,7 @@ impl p::Server for Server {
         context: ServerContext,
     ) -> BoxFuture<'_, Result<BoundServer>> {
         Box::pin(async move {
-            let listener = TcpListener::bind(address).await?;
-            let local_addr = listener.local_addr()?;
-            let socket = UdpSocket::bind(local_addr).await?;
+            let (listener, local_addr, socket) = bind_sockets(address).await?;
             let target = self.0.clone();
 
             Ok(BoundServer {
@@ -42,6 +40,26 @@ impl p::Server for Server {
             })
         })
     }
+}
+
+async fn bind_sockets(address: SocketAddr) -> Result<(TcpListener, SocketAddr, UdpSocket)> {
+    for attempt in 0..8 {
+        let listener = TcpListener::bind(address).await?;
+        let local_addr = listener.local_addr()?;
+        match UdpSocket::bind(local_addr).await {
+            Ok(socket) => return Ok((listener, local_addr, socket)),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AddrInUse
+                    && address.port() == 0
+                    && attempt < 7 =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    // SAFETY: Every iteration returns except retryable port-zero collisions on attempts 0..7.
+    unreachable!("final bind attempt returns its result")
 }
 
 struct SessionEntry {
@@ -71,10 +89,14 @@ impl Drop for Completion {
 
 async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Result<()> {
     let mut peers = HashMap::<SocketAddr, SessionEntry>::new();
-    let (responses, mut replies) = mpsc::channel::<(SocketAddr, u64, Packet)>(64);
+    let (responses, mut replies) = queue::channel(
+        queue::INITIAL_BYTES,
+        |(_, _, packet): &(SocketAddr, u64, Packet)| packet.payload.len(),
+    );
     let (completed, mut completions) = mpsc::unbounded_channel();
     let mut generation = 0u64;
     let mut buffer = vec![0; 65536];
+    let pool = pool::Pool::shared();
 
     loop {
         tokio::select! {
@@ -87,7 +109,19 @@ async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Res
                 }
             }
             received = socket.recv_from(&mut buffer) => {
-                let (n, peer) = received?;
+                let (n, peer) = match received {
+                    Ok(received) => received,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if peers.get(&peer).is_some_and(|entry| entry.scope.is_closed()) {
                     peers.remove(&peer);
                 }
@@ -110,23 +144,30 @@ async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Res
                     let responses = responses.clone();
                     let completion = Completion { peer, generation, sender: completed.clone() };
 
-                    scope.spawn(async move {
-                        let _completion = completion;
-                        lifetime.run(async {
-                            let work = handler.udp(peer, association);
-                            tokio::pin!(work);
+                    if scope
+                        .spawn(async move {
+                            let _completion = completion;
+                            lifetime
+                                .run(async {
+                                    let work = handler.udp(peer, association);
+                                    tokio::pin!(work);
 
-                            loop {
-                                tokio::select! {
-                                    result = &mut work => return result,
-                                    reply = driver.rx.recv() => {
-                                        let Some(reply) = reply else { return Ok(()); };
-                                        let _ = responses.try_send((peer, generation, reply));
+                                    loop {
+                                        tokio::select! {
+                                            result = &mut work => return result,
+                                            reply = driver.rx.recv() => {
+                                                let Some(reply) = reply else { return Ok(()); };
+                                                let _ = responses.try_send((peer, generation, reply));
+                                            }
+                                        }
                                     }
-                                }
-                            }
-                        }).await
-                    })?;
+                                })
+                                .await
+                        })
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
 
                     peers.insert(peer, SessionEntry { tx, scope, activity, generation });
                 }
@@ -136,7 +177,7 @@ async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Res
                 let association = peers.get(&peer).expect("admitted direct UDP session");
                 let _ = association.tx.try_send(Packet {
                     target: target.clone(),
-                    payload: buffer[..n].to_vec().into(),
+                    payload: pool.copy(&buffer[..n]),
                 });
             }
             reply = replies.recv() => {

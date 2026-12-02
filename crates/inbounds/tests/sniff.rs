@@ -40,10 +40,24 @@ fn tls_hello(sni: bool) -> Vec<u8> {
 async fn tcp_inspects_fragmented_headers_and_replays_every_byte() {
     let cases = [
         (
-            b"GET / HTTP/1.1\r\nhOsT: Sniff.Example:8080\r\n\r\nbody".to_vec(),
+            b"GET / HTTP/1.1\r\nhOsT: \t Sniff.Example:8080 \r\n\r\nbody".to_vec(),
             Some(SniffResult {
                 protocol: SniffProtocol::Http,
                 domain: Some("sniff.example".into()),
+            }),
+        ),
+        (
+            b"GET http://Proxy.Example:8080/path HTTP/1.1\r\n\r\n".to_vec(),
+            Some(SniffResult {
+                protocol: SniffProtocol::Http,
+                domain: Some("proxy.example".into()),
+            }),
+        ),
+        (
+            b"CONNECT Tunnel.Example:443 HTTP/1.1\r\n\r\n".to_vec(),
+            Some(SniffResult {
+                protocol: SniffProtocol::Http,
+                domain: Some("tunnel.example".into()),
             }),
         ),
         (
@@ -258,7 +272,20 @@ async fn udp_reassembles_authenticated_quic_crypto_and_replays_packets_in_order(
         let hello = quic_hello(version);
         let half = hello.len() / 2;
         let tail = initial(version, 1, half, &hello[half..]);
-        let head = initial(version, 0, 0, &hello[..half]);
+        let mut head = initial(version, 0, 0, &hello[..half]);
+        // Append a coalesced 0-RTT long-header packet to the first Initial datagram.
+        let (zero_rtt_first, wire_version) = match version {
+            Version::V1 => (0xd0, 1u32),
+            Version::V2 => (0xe0, 0x6b3343cf),
+            _ => unreachable!(),
+        };
+        head.push(zero_rtt_first);
+        head.extend_from_slice(&wire_version.to_be_bytes());
+        head.push(8);
+        head.extend_from_slice(b"sniffcid");
+        head.push(0);
+        varint(4, &mut head);
+        head.extend_from_slice(&[1, 2, 3, 4]);
         let packets = [tail.clone(), tail, head, Vec::new()];
         let destination = target("127.0.0.1:443".parse().unwrap());
         let (sender, mut receiver) =
