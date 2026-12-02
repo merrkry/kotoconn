@@ -184,13 +184,18 @@ impl Client {
             }
         });
         let handle = Session::client(tls, &session_scope, self.padding.clone(), idle)?;
-        self.pool.lock().sessions.insert(
-            sequence,
-            Slot {
-                handle: handle.clone(),
-                idle_since: None,
-            },
-        );
+        {
+            let mut pool = self.pool.lock();
+            if !pool.draining {
+                pool.sessions.insert(
+                    sequence,
+                    Slot {
+                        handle: handle.clone(),
+                        idle_since: None,
+                    },
+                );
+            }
+        }
         closing.0 = None;
         Ok(handle)
     }

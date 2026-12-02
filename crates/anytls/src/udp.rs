@@ -1,6 +1,6 @@
 use crate::wire;
 use anyhow::{Result, bail, ensure};
-use kotoconn_protocol::{BoxStream, Datagram, Endpoint, Packet, Scope, packet_pair};
+use kotoconn_protocol::{BoxStream, Datagram, Endpoint, Packet, Scope, packet_pair, pool::Pool};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const SENTINEL: &str = "sp.v2.udp-over-tcp.arpa";
@@ -40,14 +40,18 @@ pub(crate) fn start(
         let (mut reader, mut writer) = tokio::io::split(stream);
         let mut driver = driver;
         let read = async {
+            let mut buffer = Vec::new();
+            let pool = Pool::shared();
             loop {
-                let packet = read_packet(&mut reader, destination.as_ref()).await?;
+                let packet =
+                    read_packet(&mut reader, destination.as_ref(), &mut buffer, &pool).await?;
                 // An association has no per-packet acknowledgement; preserve the
                 // runtime's drop-on-overflow policy without blocking other flows.
                 let _ = driver.tx.try_send(packet);
             }
         };
         let write = async {
+            let mut buffer = Vec::new();
             while let Some(packet) = driver.rx.recv().await {
                 if destination
                     .as_ref()
@@ -56,7 +60,7 @@ pub(crate) fn start(
                     tracing::warn!("UoT packet target differs from connected destination");
                     continue;
                 }
-                write_packet(&mut writer, &packet, destination.is_some()).await?;
+                write_packet(&mut writer, &packet, destination.is_some(), &mut buffer).await?;
             }
             Ok(())
         };
@@ -71,6 +75,8 @@ pub(crate) fn start(
 async fn read_packet(
     reader: &mut (impl AsyncRead + Unpin),
     connected: Option<&Endpoint>,
+    buffer: &mut Vec<u8>,
+    pool: &Pool,
 ) -> Result<Packet> {
     let target = if let Some(destination) = connected {
         destination.clone()
@@ -85,12 +91,12 @@ async fn read_packet(
         };
         wire::read_target_family(reader, family).await?
     };
-    let length = reader.read_u16().await?;
-    let mut payload = vec![0; usize::from(length)];
-    reader.read_exact(&mut payload).await?;
+    let length = usize::from(reader.read_u16().await?);
+    buffer.resize(length, 0);
+    reader.read_exact(buffer).await?;
     Ok(Packet {
         target,
-        payload: payload.into(),
+        payload: pool.copy(buffer),
     })
 }
 
@@ -98,26 +104,25 @@ async fn write_packet(
     writer: &mut (impl AsyncWrite + Unpin),
     packet: &Packet,
     connected: bool,
+    buffer: &mut Vec<u8>,
 ) -> Result<()> {
     let length = u16::try_from(packet.payload.len())?;
-    let mut bytes = if connected {
-        Vec::new()
-    } else {
-        wire::address(&packet.target)?
-    };
+    buffer.clear();
     if !connected {
+        let addr = wire::address(&packet.target)?;
         // SAFETY: fast-socks5 serializes every address with an initial family byte.
-        debug_assert!(!bytes.is_empty());
-        bytes[0] = match bytes[0] {
+        debug_assert!(!addr.is_empty());
+        let family = match addr[0] {
             1 => 0,
             4 => 1,
             3 => 2,
             _ => bail!("invalid SOCKS address family"),
         };
+        buffer.push(family);
+        buffer.extend_from_slice(&addr[1..]);
     }
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(&packet.payload);
-    writer.write_all(&bytes).await?;
-    writer.flush().await?;
+    buffer.extend_from_slice(&length.to_be_bytes());
+    buffer.extend_from_slice(&packet.payload);
+    writer.write_all(buffer).await?;
     Ok(())
 }
