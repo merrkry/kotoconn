@@ -816,6 +816,16 @@ impl transmit::Transmit {
     fn packet(self) -> Vec<u8> {
         match self {
             Self::Packet(packet) => packet.to_vec(),
+            Self::PacketVectors { packet, payload } => {
+                let mut out = Vec::with_capacity(
+                    packet.len() + payload.iter().map(bytes::Bytes::len).sum::<usize>(),
+                );
+                out.extend_from_slice(&packet);
+                for part in payload {
+                    out.extend_from_slice(&part);
+                }
+                out
+            }
             Self::Datagrams { .. } | Self::TcpGso { .. } => panic!("expected ordinary TCP packet"),
         }
     }

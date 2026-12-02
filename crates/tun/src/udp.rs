@@ -14,6 +14,159 @@ struct Identifiers {
     ipv6: AtomicU32,
 }
 
+/// Fixed stack buffer for one packet's IP (+ optional IPv6 fragment + UDP) header.
+/// Maximum length is 40 (IPv6) + 8 (IPv6 fragment) + 8 (UDP) = 56 bytes.
+pub(crate) struct FrameHeader {
+    bytes: [u8; 56],
+    len: usize,
+}
+
+impl FrameHeader {
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: Constructors always set `len <= 56`.
+        debug_assert!(self.len <= self.bytes.len());
+        &self.bytes[..self.len]
+    }
+}
+
+enum FramePlan {
+    Single {
+        ip: IpRepr,
+        emitted: bool,
+    },
+    Ipv4Fragments {
+        repr: Ipv4Repr,
+        id: u16,
+        chunk_size: usize,
+        index: usize,
+        count: usize,
+    },
+    Ipv6Fragments {
+        repr: Ipv6Repr,
+        id: u32,
+        chunk_size: usize,
+        index: usize,
+        count: usize,
+    },
+}
+
+pub(crate) struct Frames<'a> {
+    udp_header: [u8; 8],
+    payload: &'a [u8],
+    plan: FramePlan,
+}
+
+impl<'a> Iterator for Frames<'a> {
+    type Item = (FrameHeader, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let total = 8 + self.payload.len();
+        match &mut self.plan {
+            FramePlan::Single { ip, emitted } => {
+                if *emitted {
+                    return None;
+                }
+                *emitted = true;
+                let ip_len = ip.header_len();
+                let mut bytes = [0u8; 56];
+                ip.emit(&mut bytes[..ip_len], &ChecksumCapabilities::default());
+                bytes[ip_len..ip_len + 8].copy_from_slice(&self.udp_header);
+                Some((
+                    FrameHeader {
+                        bytes,
+                        len: ip_len + 8,
+                    },
+                    self.payload,
+                ))
+            }
+            FramePlan::Ipv4Fragments {
+                repr,
+                id,
+                chunk_size,
+                index,
+                count,
+            } => {
+                if *index >= *count {
+                    return None;
+                }
+                let current = *index;
+                *index += 1;
+                let offset = current * *chunk_size;
+                let len = (total - offset).min(*chunk_size);
+                repr.payload_len = len;
+                let mut bytes = [0u8; 56];
+                // SAFETY: `bytes[..20]` holds the fixed IPv4 header; validated
+                // UDP length bounds the 13-bit fragment offset field.
+                debug_assert!(offset <= 0xfff8 && offset.is_multiple_of(8));
+                let mut ipv4 = Ipv4Packet::new_unchecked(&mut bytes[..20]);
+                repr.emit(&mut ipv4, &ChecksumCapabilities::ignored());
+                ipv4.set_ident(*id);
+                ipv4.set_dont_frag(false);
+                ipv4.set_more_frags(current + 1 < *count);
+                ipv4.set_frag_offset(offset as u16);
+                ipv4.fill_checksum();
+                if offset == 0 {
+                    // SAFETY: MTU >= 1280 ensures the first fragment chunk holds
+                    // the 8-byte UDP header and `len <= 8 + payload.len()`.
+                    debug_assert!(len >= 8 && len - 8 <= self.payload.len());
+                    bytes[20..28].copy_from_slice(&self.udp_header);
+                    Some((FrameHeader { bytes, len: 28 }, &self.payload[..len - 8]))
+                } else {
+                    let start = offset - 8;
+                    debug_assert!(start + len <= self.payload.len());
+                    Some((
+                        FrameHeader { bytes, len: 20 },
+                        &self.payload[start..start + len],
+                    ))
+                }
+            }
+            FramePlan::Ipv6Fragments {
+                repr,
+                id,
+                chunk_size,
+                index,
+                count,
+            } => {
+                if *index >= *count {
+                    return None;
+                }
+                let current = *index;
+                *index += 1;
+                let offset = current * *chunk_size;
+                let len = (total - offset).min(*chunk_size);
+                repr.next_header = IpProtocol::Ipv6Frag;
+                repr.payload_len = len + 8;
+                let mut bytes = [0u8; 56];
+                // SAFETY: `bytes[..48]` holds the IPv6 header and 8-byte
+                // fragment extension; validated UDP length bounds `offset / 8`.
+                debug_assert!(offset / 8 <= 0x1fff && offset.is_multiple_of(8));
+                repr.emit(&mut Ipv6Packet::new_unchecked(&mut bytes[..40]));
+                bytes[40] = u8::from(IpProtocol::Udp);
+                Ipv6FragmentRepr {
+                    frag_offset: (offset / 8) as u16,
+                    more_frags: current + 1 < *count,
+                    ident: *id,
+                }
+                .emit(&mut Ipv6FragmentHeader::new_unchecked(&mut bytes[42..48]));
+                if offset == 0 {
+                    // SAFETY: MTU >= 1280 ensures the first fragment chunk holds
+                    // the 8-byte UDP header and `len <= 8 + payload.len()`.
+                    debug_assert!(len >= 8 && len - 8 <= self.payload.len());
+                    bytes[48..56].copy_from_slice(&self.udp_header);
+                    Some((FrameHeader { bytes, len: 56 }, &self.payload[..len - 8]))
+                } else {
+                    let start = offset - 8;
+                    debug_assert!(start + len <= self.payload.len());
+                    Some((
+                        FrameHeader { bytes, len: 48 },
+                        &self.payload[start..start + len],
+                    ))
+                }
+            }
+        }
+    }
+}
+
 /// Each writer packs its own packets. Only fragment identifiers cross writers.
 pub(crate) struct Encoder {
     mtu: usize,
@@ -94,12 +247,14 @@ impl Encoder {
         )
     }
 
-    pub fn encode(
-        &mut self,
+    /// Produce wire frames as stack headers paired with borrowed payload slices
+    /// so callers with vectored I/O can transmit without copying the payload.
+    pub fn frames<'a>(
+        &self,
         source: SocketAddr,
         destination: SocketAddr,
-        payload: &[u8],
-    ) -> Option<Vec<Bytes>> {
+        payload: &'a [u8],
+    ) -> Option<Frames<'a>> {
         if source.is_ipv4() != destination.is_ipv4()
             || source.port() == 0
             || payload.len() > if source.is_ipv4() { 65507 } else { 65527 }
@@ -107,47 +262,15 @@ impl Encoder {
             return None;
         }
 
-        let udp = UdpRepr {
-            src_port: source.port(),
-            dst_port: destination.port(),
-        };
         let source_ip = source.ip().into();
         let destination_ip = destination.ip().into();
-        let ip = IpRepr::new(
-            source_ip,
-            destination_ip,
-            IpProtocol::Udp,
-            8 + payload.len(),
-            64,
-        );
-        if ip.buffer_len() <= self.mtu {
-            let mut no_udp_checksum = ChecksumCapabilities::default();
-            no_udp_checksum.udp = smoltcp::phy::Checksum::None;
-            let (_, bytes) = self.arena.encode(ip.buffer_len(), |bytes| {
-                let (header, body) = bytes.split_at_mut(ip.header_len());
-                ip.emit(header, &ChecksumCapabilities::default());
-                // SAFETY: The arena allocated the IP header, UDP header and complete payload.
-                let mut packet = UdpPacket::new_unchecked(body);
-                udp.emit(
-                    &mut packet,
-                    &source_ip,
-                    &destination_ip,
-                    payload.len(),
-                    |bytes| bytes.copy_from_slice(payload),
-                    &no_udp_checksum,
-                );
-                crate::checksum::fill_udp(&mut packet, &source_ip, &destination_ip);
-            });
-            return Some(vec![bytes]);
-        }
-
-        // Checksum the header and borrowed payload separately. All fragment
-        // offsets are eight-byte aligned, so only the first includes this header.
         let length = 8 + payload.len();
-        let mut header = [0; 8];
-        // SAFETY: The fixed storage holds a UDP header; validated payload length
-        // fits its wire field. No header method below accesses the payload.
-        let mut transport = UdpPacket::new_unchecked(&mut header);
+        let ip = IpRepr::new(source_ip, destination_ip, IpProtocol::Udp, length, 64);
+
+        let mut udp_header = [0u8; 8];
+        // SAFETY: The fixed 8-byte array holds a complete UDP header; validated
+        // payload length fits its wire length field.
+        let mut transport = UdpPacket::new_unchecked(&mut udp_header);
         transport.set_src_port(source.port());
         transport.set_dst_port(destination.port());
         transport.set_len(length as u16);
@@ -157,78 +280,65 @@ impl Encoder {
             crate::checksum::data(payload),
         ]);
         transport.set_checksum(if sum == 0 { 0xffff } else { sum });
-        if let IpRepr::Ipv4(mut repr) = ip {
-            let size = (self.mtu - 20) / 8 * 8;
+
+        let plan = if ip.buffer_len() <= self.mtu {
+            FramePlan::Single { ip, emitted: false }
+        } else if let IpRepr::Ipv4(repr) = ip {
+            let chunk_size = (self.mtu - 20) / 8 * 8;
             let id = self.identifiers.ipv4.fetch_add(1, Ordering::Relaxed);
-            let count = length.div_ceil(size);
-            let mut frames = Vec::with_capacity(count);
-            for index in 0..count {
-                let len = (length - index * size).min(size);
-                repr.payload_len = len;
-                let (_, bytes) = self.arena.encode(20 + len, |bytes| {
-                    // SAFETY: The frame contains the header and complete chunk;
-                    // validated UDP length bounds the byte offset.
-                    debug_assert!(index * size <= 0xfff8);
-                    let mut ipv4 = Ipv4Packet::new_unchecked(&mut *bytes);
-                    repr.emit(&mut ipv4, &ChecksumCapabilities::default());
-                    ipv4.set_ident(id);
-                    ipv4.set_dont_frag(false);
-                    ipv4.set_more_frags(index + 1 < count);
-                    ipv4.set_frag_offset((index * size) as u16);
-                    ipv4.fill_checksum();
-                    copy_fragment(&header, payload, index * size, &mut bytes[20..]);
-                });
-                frames.push(bytes);
+            FramePlan::Ipv4Fragments {
+                repr,
+                id,
+                chunk_size,
+                index: 0,
+                count: length.div_ceil(chunk_size),
             }
-            return Some(frames);
-        }
-
-        // SAFETY: Matching address families constructed IpRepr; IPv4 returned
-        // above, so only the IPv6 variant can reach this branch.
-        debug_assert!(source.is_ipv6() && destination.is_ipv6());
-        let IpRepr::Ipv6(mut repr) = ip else {
-            unreachable!()
+        } else {
+            // SAFETY: Matching address families constructed IpRepr; IPv4
+            // handled above, so only IPv6 can reach this branch.
+            debug_assert!(source.is_ipv6() && destination.is_ipv6());
+            let IpRepr::Ipv6(repr) = ip else {
+                unreachable!()
+            };
+            let chunk_size = (self.mtu - 48) / 8 * 8;
+            debug_assert!(chunk_size > 0 && chunk_size.is_multiple_of(8));
+            let id = self.identifiers.ipv6.fetch_add(1, Ordering::Relaxed);
+            FramePlan::Ipv6Fragments {
+                repr,
+                id,
+                chunk_size,
+                index: 0,
+                count: length.div_ceil(chunk_size),
+            }
         };
-        let size = (self.mtu - 48) / 8 * 8;
-        debug_assert!(size > 0 && size.is_multiple_of(8));
-        let id = self.identifiers.ipv6.fetch_add(1, Ordering::Relaxed);
-        let count = length.div_ceil(size);
-        let mut frames = Vec::with_capacity(count);
-        for index in 0..count {
-            let len = (length - index * size).min(size);
-            repr.next_header = IpProtocol::Ipv6Frag;
-            repr.payload_len = len + 8;
-            let (_, bytes) = self.arena.encode(48 + len, |bytes| {
-                // SAFETY: Each frame includes both headers and this chunk.
-                debug_assert!(index * size / 8 <= 0x1fff);
-                repr.emit(&mut Ipv6Packet::new_unchecked(&mut *bytes));
-                bytes[40] = u8::from(IpProtocol::Udp);
-                Ipv6FragmentRepr {
-                    frag_offset: (index * size / 8) as u16,
-                    more_frags: index + 1 < count,
-                    ident: id,
-                }
-                .emit(&mut Ipv6FragmentHeader::new_unchecked(&mut bytes[42..48]));
-                copy_fragment(&header, payload, index * size, &mut bytes[48..]);
-            });
-            frames.push(bytes);
-        }
-        Some(frames)
-    }
-}
 
-fn copy_fragment(header: &[u8; 8], payload: &[u8], offset: usize, out: &mut [u8]) {
-    // SAFETY: Fragment lengths cover the validated UDP datagram exactly. MTU
-    // guarantees the first fragment holds its complete eight-byte UDP header.
-    debug_assert!(offset.is_multiple_of(8));
-    debug_assert!(offset + out.len() <= header.len() + payload.len());
-    if offset == 0 {
-        let (first, rest) = out.split_at_mut(header.len());
-        first.copy_from_slice(header);
-        rest.copy_from_slice(&payload[..rest.len()]);
-    } else {
-        let start = offset - header.len();
-        out.copy_from_slice(&payload[start..start + out.len()]);
+        Some(Frames {
+            udp_header,
+            payload,
+            plan,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn encode(
+        &mut self,
+        source: SocketAddr,
+        destination: SocketAddr,
+        payload: &[u8],
+    ) -> Option<Vec<Bytes>> {
+        let frames = self.frames(source, destination, payload)?;
+        Some(
+            frames
+                .map(|(header, body)| {
+                    let head = header.as_slice();
+                    let (_, bytes) = self.arena.encode(head.len() + body.len(), |out| {
+                        out[..head.len()].copy_from_slice(head);
+                        out[head.len()..].copy_from_slice(body);
+                    });
+                    bytes
+                })
+                .collect(),
+        )
     }
 }
 

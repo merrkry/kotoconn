@@ -88,7 +88,7 @@ pub fn bind(options: TunInboundConfig, context: ServerContext) -> Result<BoundTu
     Ok(BoundTun {
         name,
         run: Box::pin(crate::endpoint::run_workers(
-            crate::offload::queues(device)?,
+            crate::offload::queues(device, usize::from(options.mtu))?,
             usize::from(options.mtu),
             context,
             true,
