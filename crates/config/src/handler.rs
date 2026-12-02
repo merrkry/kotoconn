@@ -24,6 +24,27 @@ pub type ResolvePolicy = Handler<Resolve>;
 
 pub type DnsPolicy = Handler<Dns>;
 
+macro_rules! policy_ts {
+    ($kind:ty, $name:literal) => {
+        impl ts_rs::TS for Handler<$kind> {
+            type WithoutGenerics = Self;
+            type OptionInnerType = Self;
+
+            fn name(_: &ts_rs::Config) -> String {
+                $name.into()
+            }
+
+            fn inline(cfg: &ts_rs::Config) -> String {
+                Self::name(cfg)
+            }
+        }
+    };
+}
+
+policy_ts!(Route, "RoutePolicy");
+policy_ts!(Resolve, "ResolvePolicy");
+policy_ts!(Dns, "DnsPolicy");
+
 impl<K> Handler<K> {
     /// `registration` keeps the function registered until it drops.
     pub fn new(id: NonZeroU64, registration: Arc<dyn Any + Send + Sync>) -> Self {

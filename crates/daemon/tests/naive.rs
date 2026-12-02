@@ -24,10 +24,10 @@ async fn daemon(implementation: String, outbound: String) -> Result<Daemon> {
         import {{ lookup }} from 'node:dns/promises';
         export default async function (daemon) {{
             const resolver = async name => (await lookup(name, {{ all: true }})).map(r => k.ip(r.address));
-            const outbound = await daemon.outbound({{ via: k.host_network({{}}), resolve_server: resolver, protocol: {outbound} }});
+            const outbound = await daemon.outbound({{ via: k.hostNetwork({{}}), resolveServer: resolver, protocol: {outbound} }});
             const routing = flow => k.route(outbound, flow.destination);
             const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
-            await daemon.inbound({{ implementation: {implementation}, route: routing, udp_idle_timeout: {{ seconds: 1 }} }});
+            await daemon.inbound({{ implementation: {implementation}, route: routing, udpIdleTimeout: {{ seconds: 1 }} }});
             await daemon.serve();
         }}
     "#
@@ -57,13 +57,13 @@ async fn shutdown_drains_active_h2_streams_then_closes_idle_pools() -> Result<()
         let certificate = serde_json::to_string(&cert.self_signed(&key)?.pem())?;
         let private_key = serde_json::to_string(&key.serialize_pem())?;
         let server = daemon(
-            format!("k.naive_inbound({{listen, username: 'user', password: 'secret', certificate: {certificate}, private_key: {private_key}}})"),
-            "k.direct_outbound({})".into(),
+            format!("k.naiveInbound({{listen, username: 'user', password: 'secret', certificate: {certificate}, privateKey: {private_key}}})"),
+            "k.directOutbound()".into(),
         ).await?;
         let server_port = server.listen_addresses().values().next().unwrap().port();
         let client = daemon(
-            "k.socks5_inbound({listen})".into(),
-            format!("k.naive_outbound({{server: k.ip_endpoint(k.ip('127.0.0.1'), {server_port}), server_name: 'proxy.test', username: 'user', password: 'secret', certificate: {certificate}}})"),
+            "k.socks5Inbound({listen})".into(),
+            format!("k.naiveOutbound({{server: k.ipEndpoint(k.ip('127.0.0.1'), {server_port}), serverName: 'proxy.test', username: 'user', password: 'secret', certificate: {certificate}}})"),
         ).await?;
 
         let entry = Outbound::new(

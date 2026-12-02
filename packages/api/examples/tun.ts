@@ -1,17 +1,17 @@
-import { ip, route, route_dns, route_udp, tun_inbound, type Daemon } from "@kotoconn/bindings";
-import { auto_route, dns_service, host_direct_outbound } from "@kotoconn/api";
+import { ip, route, routeDns, routeUdp, tunInbound, type Daemon } from "@kotoconn/bindings";
+import { autoRoute, dnsService, hostDirectOutbound } from "@kotoconn/api";
 
 export default async function (daemon: Daemon) {
   // The mark lets the daemon's own sockets bypass the TUN routes.
   const mark = 0x2022;
-  const direct = await host_direct_outbound(daemon, { mark, label: "direct" });
-  const dns = await dns_service(daemon, {
+  const direct = await hostDirectOutbound(daemon, { mark, label: "direct" });
+  const dns = await dnsService(daemon, {
     upstream: { protocol: "udp", server: { address: ip("1.1.1.1"), port: 53 } },
     outbound: direct,
   });
 
   const tun = await daemon.inbound({
-    implementation: tun_inbound({
+    implementation: tunInbound({
       name: "kototun0",
       mtu: 1500,
       addresses: [
@@ -21,13 +21,13 @@ export default async function (daemon: Daemon) {
     }),
     // DNS captured by the TUN reaches DNS policy instead of being forwarded as is.
     route: (flow) => {
-      if (flow.destination.port === 53) return route_dns(dns.handler);
-      return flow.protocol === "udp" ? route_udp(direct) : route(direct, flow.destination);
+      if (flow.destination.port === 53) return routeDns(dns.handler);
+      return flow.protocol === "udp" ? routeUdp(direct) : route(direct, flow.destination);
     },
-    udp_idle_timeout: { seconds: 60 },
+    udpIdleTimeout: { seconds: 60 },
   });
 
-  await using _routes = await auto_route({
+  await using _routes = await autoRoute({
     interface: "kototun0",
     inbound: tun,
     mark,

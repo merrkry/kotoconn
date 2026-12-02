@@ -1,9 +1,7 @@
 use crate::IpAddr;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, ts_rs::TS)]
-#[ts(
-    type = "{ readonly port: number; readonly domain: string | undefined; readonly ip: IpAddr | undefined; readonly __brand: unique symbol }"
-)]
+#[ts(type = "Endpoint")]
 pub enum Endpoint {
     Domain { name: String, port: u16 },
     Ip { address: IpAddr, port: u16 },

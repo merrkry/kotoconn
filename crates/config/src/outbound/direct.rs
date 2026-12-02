@@ -1,2 +1,2 @@
-#[derive(Debug, Clone, Default, PartialEq, Eq, ts_rs::TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DirectOutboundConfig {}

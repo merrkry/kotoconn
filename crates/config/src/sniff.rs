@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
+#[ts(rename_all = "camelCase")]
 pub struct SniffConfig {
     #[ts(type = "Temporal.DurationLike")]
     pub timeout: Duration,
@@ -15,6 +16,7 @@ pub enum SniffProtocol {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
+#[ts(rename_all = "camelCase")]
 pub struct SniffResult {
     pub protocol: SniffProtocol,
     #[ts(type = "string | undefined")]

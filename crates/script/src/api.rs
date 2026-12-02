@@ -1,7 +1,8 @@
-//! Declares the native API object: JavaScript bindings and TypeScript declarations
-//! from one list, so names and signatures cannot drift apart.
+//! Declares the native API objects: JavaScript bindings and TypeScript declarations
+//! from one list, with automatic `snake_case` to `camelCase` conversion so names and
+//! signatures cannot drift apart.
 
-use crate::convert::{FromJs, IntoJs, Result, within};
+use crate::convert::{FromJs, IntoJs, Result, camel_case, within};
 use napi::{
     Env, JsValue,
     bindgen_prelude::{FunctionCallContext, ToNapiValue, Unknown},
@@ -25,11 +26,11 @@ macro_rules! api {
         pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
             let functions: Vec<String> = vec![$({
                 let args: Vec<String> = vec![$(
-                    format!("{}: {}", stringify!($arg), <$ty as ts_rs::TS>::name(cfg))
+                    <$ty as $crate::convert::Param>::ts_param(stringify!($arg), cfg)
                 ),*];
                 format!(
                     "export declare function {}({}): {};",
-                    stringify!($name),
+                    $crate::convert::camel_case(stringify!($name)),
                     args.join(", "),
                     <$ret as ts_rs::TS>::name(cfg),
                 )
@@ -50,11 +51,11 @@ macro_rules! api {
         pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
             let methods: Vec<String> = vec![$({
                 let args: Vec<String> = vec![$(
-                    format!("{}: {}", stringify!($arg), <$ty as ts_rs::TS>::name(cfg))
+                    <$ty as $crate::convert::Param>::ts_param(stringify!($arg), cfg)
                 ),*];
                 format!(
                     "{}({}): {};",
-                    stringify!($name),
+                    $crate::convert::camel_case(stringify!($name)),
                     args.join(", "),
                     <$ret as ts_rs::TS>::name(cfg),
                 )
@@ -79,8 +80,9 @@ macro_rules! api_install {
         ) -> crate::convert::Result<()> {
             $({
                 let host = host.clone();
+                let js_name = $crate::convert::camel_case(stringify!($name));
                 let function = env.create_function_from_closure::<(), napi::sys::napi_value, _>(
-                    stringify!($name),
+                    &js_name,
                     move |context| {
                         #[allow(unused_variables)]
                         fn $name($host: &Host, $env: &napi::Env $(, $arg: $ty)*) -> crate::convert::Result<$ret> $body
@@ -95,7 +97,7 @@ macro_rules! api_install {
                         crate::api::returned(env, result)
                     },
                 )?;
-                napi::bindgen_prelude::JsObjectValue::set_named_property(object, stringify!($name), function)?;
+                napi::bindgen_prelude::JsObjectValue::set_named_property(object, &js_name, function)?;
             })*
             Ok(())
         }
@@ -116,7 +118,7 @@ pub(crate) fn argument<T: FromJs>(
     } else {
         ().into_unknown(env)?
     };
-    T::from_js(env, value).map_err(|error| within(name, error))
+    T::from_js(env, value).map_err(|error| within(&camel_case(name), error))
 }
 
 pub(crate) fn returned(env: &Env, value: impl IntoJs) -> Result<sys::napi_value> {
@@ -126,7 +128,6 @@ pub(crate) fn returned(env: &Env, value: impl IntoJs) -> Result<sys::napi_value>
 /// The result of a method that returns no value.
 pub(crate) struct Void;
 
-// Named only inline: a declared alias would export a `Void` type.
 impl TS for Void {
     type WithoutGenerics = Self;
     type OptionInnerType = Self;
@@ -162,7 +163,6 @@ impl<T> Started<T> {
     }
 }
 
-// Named only inline: a declared alias would export a `Started` type.
 impl<T: TS> TS for Started<T> {
     type WithoutGenerics = Self;
     type OptionInnerType = Self;

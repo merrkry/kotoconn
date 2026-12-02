@@ -29,7 +29,7 @@ fn listener(handler: &str) -> String {
         r#"
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {{
-            await daemon.dns_listener({{label: 'dns-in', listen: {{address: k.ip('127.0.0.1'), port: 0}}, protocols: ['udp'], answer: {handler}}});
+            await daemon.dnsListener({{label: 'dns-in', listen: {{address: k.ip('127.0.0.1'), port: 0}}, protocols: ['udp'], answer: {handler}}});
             await daemon.serve();
         }}
         "#
@@ -48,21 +48,21 @@ async fn policy_requests_are_recursive_internet_queries_with_read_only_views() {
 
             for (const type of ['aaaa', '*', 'IXFR', 65536, 1.5]) {
                 let rejected = false;
-                try { k.dns_request('example.com', type); } catch { rejected = true; }
+                try { k.dnsRequest('example.com', type); } catch { rejected = true; }
                 if (!rejected) throw Error(`accepted record type ${type}`);
             }
             let empty = false;
-            try { k.dns_request('', 'A'); } catch { empty = true; }
+            try { k.dnsRequest('', 'A'); } catch { empty = true; }
             if (!empty) throw Error('accepted an empty name');
 
-            const unknown = k.dns_request('.', 65280);
+            const unknown = k.dnsRequest('.', 65280);
             if (unknown.query.name !== '.' || unknown.query.type !== 65280) throw Error('unknown query');
-            const fresh = k.dns_request('WWW.Example.com', 28);
+            const fresh = k.dnsRequest('WWW.Example.com', 28);
             if (fresh.inbound !== undefined || fresh.source !== undefined || fresh.protocol !== undefined) throw Error('fresh context');
-            const wire = k.request_bytes(fresh);
+            const wire = k.requestBytes(fresh);
             // A response echoes the question with the QR flag set.
             wire[2] |= 0x80;
-            return k.respond(k.dns_response(wire));
+            return k.respond(k.dnsResponse(wire));
         }"#,
     ))
     .await;
@@ -151,7 +151,7 @@ async fn answer_views_expose_addresses_names_and_uncompressed_data() {
         r#"
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {{
-            const response = k.dns_response({answers});
+            const response = k.dnsResponse({answers});
             if (response.code !== 'NXDOMAIN') throw Error('code');
             const [alias, v4, v6, mx, soa] = response.answers;
             if (alias.name !== 'www.example.com' || alias.type !== 'CNAME' || alias.data !== 'edge.example.net') throw Error('cname');
@@ -166,7 +166,7 @@ async fn answer_views_expose_addresses_names_and_uncompressed_data() {
             if (bytes(soa) !== JSON.stringify([...names, ...counters])) throw Error('soa');
 
             let rejected = false;
-            try {{ k.dns_response({empty}).answers; }} catch {{ rejected = true; }}
+            try {{ k.dnsResponse({empty}).answers; }} catch {{ rejected = true; }}
             if (!rejected) throw Error('empty address data was accepted');
             await daemon.serve();
         }}
@@ -200,11 +200,11 @@ async fn dns_resolver_turns_a_custom_query_function_into_a_resolve_policy() {
     load(&format!(
         r#"
         import * as k from '@kotoconn/bindings';
-        import {{ dns_resolver }} from '@kotoconn/api';
+        import {{ dnsResolver }} from '@kotoconn/api';
         export default async function (daemon) {{
-            const resolve = dns_resolver(async (request) => {{
-                if (request.query.type === 'A') return k.dns_response({a});
-                return k.dns_response({aaaa});
+            const resolve = dnsResolver(async (request) => {{
+                if (request.query.type === 'A') return k.dnsResponse({a});
+                return k.dnsResponse({aaaa});
             }});
             const addresses = await resolve('app.example');
             const list = addresses.map(a => a.toString()).join(',');

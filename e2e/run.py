@@ -88,7 +88,7 @@ const listenPort: number = await Promise.resolve(1080);
         shared = {key: value for key, value in naive.items() if key != "private_key"}
         source += f"const naive = {json.dumps(shared)};\n"
 
-    previous = "k.host_network({})"
+    previous = "k.hostNetwork({})"
     for index, hop in enumerate(chain):
         kind, server = hop[:2]
         port = hop[2] if len(hop) == 3 else 1080
@@ -96,12 +96,12 @@ const listenPort: number = await Promise.resolve(1080);
             config = "{}"
         else:
             source += f"const address{index} = (await lookup('{server}'))[0];\n"
-            config = f"{{server: k.ip_endpoint(address{index}, {port})"
+            config = f"{{server: k.ipEndpoint(address{index}, {port})"
             if kind == "shadowsocks2022":
                 config += f", password: '{KEY}'"
             if kind == "naive":
                 config += (
-                    f", ...naive, server_name: 'proxy.test', quic: {str(quic).lower()}"
+                    f", ...naive, serverName: 'proxy.test', quic: {str(quic).lower()}"
                 )
             config += hysteria2.policy_options(
                 kind, outbound=True, obfuscated=obfuscated
@@ -109,7 +109,7 @@ const listenPort: number = await Promise.resolve(1080);
             config += "}"
         source += (
             f"const d{index} = await daemon.outbound({{via: {previous}, "
-            f"protocol: k.{kind}_outbound({config})}});\n"
+            f"protocol: k.{kind}Outbound({config})}});\n"
         )
         previous = f"d{index}"
 
@@ -117,18 +117,18 @@ const listenPort: number = await Promise.resolve(1080);
     if inbound == "shadowsocks2022":
         extra += f", password: '{KEY}'"
     elif inbound == "naive" and naive is not None:
-        extra = f", ...naive, private_key: {json.dumps(naive['private_key'])}"
+        extra = f", ...naive, privateKey: {json.dumps(naive['private_key'])}"
     source += f"""const routing = async flow => {{
     {"if (flow.destination.port === 9002) return k.reject();" if rewrite else ""}
     const target = await destination(flow.destination);
     return flow.protocol === 'udp'
-        ? k.route_udp({previous}) : k.route({previous}, target);
+        ? k.routeUdp({previous}) : k.route({previous}, target);
 }};
 await daemon.inbound({{
-    implementation: k.{inbound}_inbound({{
+    implementation: k.{inbound}Inbound({{
         listen: {{address: k.ip('0.0.0.0'), port: listenPort}}{extra}
     }}),
-    route: routing, udp_idle_timeout: {{ seconds: 30 }}
+    route: routing, udpIdleTimeout: {{ seconds: 30 }}
 }});
 await daemon.serve();
 }}
@@ -140,7 +140,7 @@ export async function destination(target: {ip: ReturnType<typeof k.ip>, port: nu
     if (target.port === 9003) throw new Error('e2e handler failure');
     const port: number = REWRITE ? 9001 : target.port;
     const address = REWRITE ? k.ip((await lookup('echo')).address) : target.ip;
-    return await Promise.resolve(k.ip_endpoint(address, port));
+    return await Promise.resolve(k.ipEndpoint(address, port));
 }
 """.replace("REWRITE", "true" if rewrite else "false")
     return source, routing

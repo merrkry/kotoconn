@@ -17,7 +17,7 @@ async fn pending_policy_calls_do_not_block_the_policy_that_releases_them() {
             let ready, release;
             const allEntered = new Promise(resolve => ready = resolve);
             const gate = new Promise(resolve => release = resolve);
-            await daemon.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: async name => {
+            await daemon.outbound({via: k.hostNetwork({}), protocol: k.directOutbound(), resolveServer: async name => {
                 if (name === 'release') {
                     await allEntered;
                     release();
@@ -90,7 +90,7 @@ async fn shutdown_drains_accepted_calls_and_closes_existing_handles() {
         import {{ writeFileSync }} from 'node:fs';
         import {{ readFile }} from 'node:fs/promises';
         export default async function (daemon) {{
-            await daemon.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: async () => {{
+            await daemon.outbound({{via: k.hostNetwork({{}}), protocol: k.directOutbound(), resolveServer: async () => {{
                 writeFileSync({entered:?}, '');
                 // Reading the FIFO completes once the test writes to it.
                 await readFile({gate:?});
@@ -156,7 +156,7 @@ async fn shutdown_unwinds_policy_before_admission_closes_and_release_pending_sle
             (async () => {{ while (true) await delay(3_600_000, undefined, {{ signal: daemon.signal }}); }})().catch(() => {{}});
             let served;
             const handled = new Promise(resolve => served = resolve);
-            await daemon.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: () => {{ served(); return [k.ip('192.0.2.1')]; }}}});
+            await daemon.outbound({{via: k.hostNetwork({{}}), protocol: k.directOutbound(), resolveServer: () => {{ served(); return [k.ip('192.0.2.1')]; }}}});
             await using _cleanup = {{
                 async [Symbol.asyncDispose]() {{
                     await handled;
@@ -212,9 +212,9 @@ async fn shutdown_unwinds_policy_when_an_inbound_fails_to_bind() {
                 }},
             }};
             await daemon.inbound({{
-                implementation: k.socks5_inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: {port} }} }}),
+                implementation: k.socks5Inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: {port} }} }}),
                 route: () => null,
-                udp_idle_timeout: {{ seconds: 1 }},
+                udpIdleTimeout: {{ seconds: 1 }},
             }});
             await daemon.serve();
         }}
@@ -237,7 +237,7 @@ async fn deadline_cancels_unsettled_promises_and_interrupts_running_js() {
             r#"
             import * as k from '@kotoconn/bindings';
             export default async function (daemon) {{
-                await daemon.outbound({{via: k.host_network({{}}), protocol: k.direct_outbound({{}}), resolve_server: async () => {{ {body} return []; }}}});
+                await daemon.outbound({{via: k.hostNetwork({{}}), protocol: k.directOutbound(), resolveServer: async () => {{ {body} return []; }}}});
                 await daemon.serve();
             }}
         "#
@@ -340,9 +340,9 @@ async fn voluntary_exit_drains_cleanly_and_runtime_throw_fails_wait() {
                 let trigger;
                 const crash = new Promise((resolve) => {{ trigger = resolve; }});
                 await daemon.outbound({{
-                    via: k.host_network({{}}),
-                    protocol: k.direct_outbound({{}}),
-                    resolve_server: () => {{ trigger(); return []; }},
+                    via: k.hostNetwork({{}}),
+                    protocol: k.directOutbound(),
+                    resolveServer: () => {{ trigger(); return []; }},
                 }});
                 daemon.ready();
                 await crash;

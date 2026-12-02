@@ -71,7 +71,7 @@ async fn native_references_cannot_be_manufactured() {
         r#"
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {{
-            const outbound = await daemon.outbound({{via: k.host_network({{}}), resolve_server: () => [], protocol: k.direct_outbound({{}})}});
+            const outbound = await daemon.outbound({{via: k.hostNetwork({{}}), resolveServer: () => [], protocol: k.directOutbound()}});
             const rejects = (create, message) => {{
                 try {{ create(); }} catch (error) {{
                     if (String(error).includes(message)) return;
@@ -82,9 +82,18 @@ async fn native_references_cannot_be_manufactured() {
             rejects(() => k.route({{ value: 1 }}, k.domain('example.com', 80)), 'outbound: expected Outbound');
             rejects(() => k.route(k.ip('192.0.2.1'), k.domain('example.com', 80)), 'outbound: expected Outbound');
             rejects(() => k.route(outbound, Object.create(k.domain('a.example', 80))), 'to: expected Endpoint');
+            rejects(() => new outbound.constructor(), 'cannot be constructed directly');
+            rejects(() => new (k.ip('192.0.2.1').constructor)(), 'cannot be constructed directly');
             rejects(() => outbound.drain({{ timeout: {{ seconds: -1 }} }}), 'duration must not be negative');
             rejects(() => outbound.drain({{ timeout: {{ years: 1 }} }}), 'calendar units');
-            rejects(() => k.http_inbound({{}}), 'options: listen: expected an object');
+            rejects(() => k.httpInbound({{}}), 'options: listen: expected an object');
+            const shared = {{ listen: {{ address: k.ip('127.0.0.1'), port: 8080 }}, label: 'web' }};
+            k.httpInbound(shared);
+            k.hostNetwork();
+            const addr = k.ip('127.0.0.1');
+            addr.isPrivate = () => false;
+            if (addr.isPrivate() !== false) throw Error('expected overridden native method');
+            rejects(() => {{ addr.version = 6; }}, 'Cannot set property version');
             {}
             await daemon.serve();
         }}
@@ -246,7 +255,7 @@ async fn stopping_cancels_native_work_that_policy_started() {
         r#"
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {
-            const outbound = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
+            const outbound = await daemon.outbound({via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound()});
             daemon.probe(outbound, {target: k.domain('example.com', 80), timeout: { seconds: 1 }}).catch(() => {});
             await daemon.serve();
         }
@@ -263,4 +272,75 @@ async fn stopping_cancels_native_work_that_policy_started() {
         .unwrap();
     // Hold the release sender until cancellation is observed.
     drop(release);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_and_bindings_exports_match_declarations() {
+    let decls = kotoconn_script::typescript_declarations();
+    let mut expected_exports: Vec<String> = decls
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("export declare function ")?;
+            Some(rest.split('(').next()?.to_owned())
+        })
+        .collect();
+    expected_exports.sort();
+
+    let mut expected_daemon = Vec::new();
+    let mut in_daemon = false;
+    for line in decls.lines() {
+        if line == "export interface Daemon {" {
+            in_daemon = true;
+            continue;
+        }
+        if in_daemon && line == "}" {
+            in_daemon = false;
+            continue;
+        }
+        if in_daemon {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('*') {
+                continue;
+            }
+            let without_readonly = trimmed.strip_prefix("readonly ").unwrap_or(trimmed);
+            let name = without_readonly
+                .split(['(', ':'])
+                .next()
+                .unwrap()
+                .trim_end_matches('?');
+            expected_daemon.push(name.to_owned());
+        }
+    }
+    expected_daemon.sort();
+
+    let expected_exports = expected_exports
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let expected_daemon = expected_daemon
+        .iter()
+        .map(|name| format!("'{name}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    load(&format!(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            const actualExports = Object.keys(k).sort().join(',');
+            const expectedExports = [{expected_exports}].join(',');
+            if (actualExports !== expectedExports) {{
+                throw Error(`bindings mismatch: ${{actualExports}} !== ${{expectedExports}}`);
+            }}
+            const actualDaemon = Object.keys(daemon).sort().join(',');
+            const expectedDaemon = [{expected_daemon}].join(',');
+            if (actualDaemon !== expectedDaemon) {{
+                throw Error(`daemon mismatch: ${{actualDaemon}} !== ${{expectedDaemon}}`);
+            }}
+            await daemon.serve();
+        }}
+        "#
+    ))
+    .await;
 }

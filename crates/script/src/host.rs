@@ -2,11 +2,14 @@
 
 use crate::Resources;
 use crate::api::{Started, Void, api};
-use crate::convert::{FromJs, IntoJs, Result, Undefined, invalid};
+use crate::class::Classes;
+use crate::convert::{Bytes, FromJs, IntoJs, Optional, Result, Undefined, invalid};
+use crate::data::{ProbeOptions, ProbeResult};
+use crate::dns::{RecordType, Request, Response};
 use crate::executor::{Deferred, Executor};
-use crate::handler::{Callback, Handler};
+use crate::handler::Callback;
 use crate::log::LogLevel;
-use crate::{data::*, dns::*, native::*};
+use crate::native::{Cidr, HostNetwork, IpAddr, ResourceHandle};
 use kotoconn_config as config;
 use napi::{
     Env, ValueType,
@@ -22,12 +25,6 @@ use std::{
 };
 use tokio_util::sync::{CancellationToken, DropGuard};
 use tracing::Instrument;
-
-pub(crate) type RoutePolicy = Handler<SessionInfo, Decision>;
-
-pub(crate) type ResolvePolicy = Handler<String, Vec<IpAddr>>;
-
-pub(crate) type DnsPolicy = Handler<Request, DnsResult>;
 
 /// Receives the settled result of a call through `Host::invoke`: the value, or a
 /// description of what the call threw or rejected with.
@@ -50,6 +47,7 @@ pub(crate) struct Bootstrap {
 /// Lives on the environment's JavaScript thread for as long as the environment.
 pub(crate) struct Host {
     pub resources: Arc<dyn Resources>,
+    pub classes: Classes,
     runtime: tokio::runtime::Handle,
     pub executor: Executor,
     bootstrap: Bootstrap,
@@ -85,6 +83,7 @@ impl Drop for Registration {
 impl Host {
     pub fn new(
         resources: Arc<dyn Resources>,
+        classes: Classes,
         runtime: tokio::runtime::Handle,
         executor: Executor,
         bootstrap: Bootstrap,
@@ -92,6 +91,7 @@ impl Host {
         let tasks = CancellationToken::new();
         Self {
             resources,
+            classes,
             runtime,
             executor,
             bootstrap,
@@ -312,13 +312,13 @@ api! {
     exports (install_exports, exports_declaration) {
         fn ip(host, env, text: String) -> IpAddr {
             text.parse::<config::IpAddr>()
-                .map(Into::into)
+                .map(IpAddr)
                 .map_err(|e| invalid(format!("invalid IP address: {e}")))
         }
 
         fn cidr(host, env, text: String) -> Cidr {
             text.parse::<ipnet::IpNet>()
-                .map(Into::into)
+                .map(Cidr)
                 .map_err(|e| invalid(format!("invalid CIDR: {e}")))
         }
 
@@ -330,121 +330,110 @@ api! {
             matches_domain_suffix(&name, &parent, false)
         }
 
-        fn domain(host, env, name: String, port: Port) -> Endpoint {
-            Ok(config::Endpoint::Domain { name, port: port.0 }.into())
+        fn domain(host, env, name: String, port: u16) -> config::Endpoint {
+            Ok(config::Endpoint::Domain { name, port })
         }
 
-        fn ip_endpoint(host, env, address: IpAddr, port: Port) -> Endpoint {
-            Ok(config::Endpoint::Ip {
-                address: address.value,
-                port: port.0,
-            }
-            .into())
+        fn ip_endpoint(host, env, address: IpAddr, port: u16) -> config::Endpoint {
+            Ok(config::Endpoint::Ip { address: address.0, port })
         }
 
-        fn route(host, env, outbound: Outbound, to: Endpoint) -> Decision {
-            Ok(config::RouteDecision::ForwardTcp {
-                outbound: outbound.value,
-                to: to.value,
-            }
-            .into())
+        fn route(host, env, outbound: config::OutboundId, to: config::Endpoint) -> config::RouteDecision {
+            Ok(config::RouteDecision::ForwardTcp { outbound, to })
         }
 
-        fn route_udp(host, env, outbound: Outbound) -> Decision {
-            Ok(config::RouteDecision::ForwardUdp { outbound: outbound.value }.into())
+        fn route_udp(host, env, outbound: config::OutboundId) -> config::RouteDecision {
+            Ok(config::RouteDecision::ForwardUdp { outbound })
         }
 
-        fn route_dns(host, env, answer: DnsPolicy) -> Decision {
-            Ok(config::RouteDecision::Dns {
-                answer: host.register(answer.callback)?,
-            }
-            .into())
+        fn route_dns(host, env, answer: config::DnsPolicy) -> config::RouteDecision {
+            Ok(config::RouteDecision::Dns { answer })
         }
 
-        fn reject(host, env) -> Decision {
-            Ok(config::RouteDecision::Reject.into())
+        fn reject(host, env) -> config::RouteDecision {
+            Ok(config::RouteDecision::Reject)
         }
 
-        fn respond(host, env, response: Response) -> DnsResult {
-            Ok(config::DnsHandlerResult::Response(response.value).into())
+        fn respond(host, env, response: Response) -> config::DnsHandlerResult {
+            Ok(config::DnsHandlerResult::Response(response.0))
         }
 
-        fn drop(host, env) -> DnsResult {
-            Ok(config::DnsHandlerResult::Drop.into())
+        fn drop(host, env) -> config::DnsHandlerResult {
+            Ok(config::DnsHandlerResult::Drop)
         }
 
-        fn hysteria2_inbound(host, env, options: Hysteria2InboundConfig) -> InboundImpl {
-            Ok(config::InboundImpl::Hysteria2(options.into()).into())
+        fn hysteria2_inbound(host, env, options: config::Hysteria2InboundConfig) -> config::InboundImpl {
+            Ok(config::InboundImpl::Hysteria2(options))
         }
 
-        fn hysteria2_outbound(host, env, options: Hysteria2OutboundConfig) -> OutboundProtocol {
-            Ok(config::OutboundProtocol::Hysteria2(options.into()).into())
+        fn hysteria2_outbound(host, env, options: config::Hysteria2OutboundConfig) -> config::OutboundProtocol {
+            Ok(config::OutboundProtocol::Hysteria2(options))
         }
 
-        fn http_inbound(host, env, options: HttpInboundConfig) -> InboundImpl {
-            Ok(config::InboundImpl::Http(options.into()).into())
+        fn http_inbound(host, env, options: config::HttpInboundConfig) -> config::InboundImpl {
+            Ok(config::InboundImpl::Http(options))
         }
 
-        fn anytls_inbound(host, env, options: AnyTlsInboundConfig) -> InboundImpl {
-            Ok(config::InboundImpl::AnyTls(options.into()).into())
+        fn anytls_inbound(host, env, options: config::AnyTlsInboundConfig) -> config::InboundImpl {
+            Ok(config::InboundImpl::AnyTls(options))
         }
 
-        fn anytls_outbound(host, env, options: AnyTlsOutboundConfig) -> OutboundProtocol {
-            Ok(config::OutboundProtocol::AnyTls(options.into()).into())
+        fn anytls_outbound(host, env, options: config::AnyTlsOutboundConfig) -> config::OutboundProtocol {
+            Ok(config::OutboundProtocol::AnyTls(options))
         }
 
-        fn socks5_inbound(host, env, options: Socks5InboundConfig) -> InboundImpl {
-            Ok(config::InboundImpl::Socks5(options.into()).into())
+        fn socks5_inbound(host, env, options: config::Socks5InboundConfig) -> config::InboundImpl {
+            Ok(config::InboundImpl::Socks5(options))
         }
 
-        fn shadowsocks2022_inbound(host, env, options: Shadowsocks2022InboundConfig) -> InboundImpl {
-            Ok(config::InboundImpl::Shadowsocks2022(options.into()).into())
+        fn shadowsocks2022_inbound(host, env, options: config::Shadowsocks2022InboundConfig) -> config::InboundImpl {
+            Ok(config::InboundImpl::Shadowsocks2022(options))
         }
 
-        fn http_outbound(host, env, options: HttpOutboundConfig) -> OutboundProtocol {
-            Ok(config::OutboundProtocol::Http(options.into()).into())
+        fn http_outbound(host, env, options: config::HttpOutboundConfig) -> config::OutboundProtocol {
+            Ok(config::OutboundProtocol::Http(options))
         }
 
-        fn naive_inbound(host, env, options: NaiveInboundConfig) -> InboundImpl {
-            Ok(config::InboundImpl::Naive(options.into()).into())
+        fn naive_inbound(host, env, options: config::NaiveInboundConfig) -> config::InboundImpl {
+            Ok(config::InboundImpl::Naive(options))
         }
 
-        fn naive_outbound(host, env, options: NaiveOutboundConfig) -> OutboundProtocol {
-            Ok(config::OutboundProtocol::Naive(options.into()).into())
+        fn naive_outbound(host, env, options: config::NaiveOutboundConfig) -> config::OutboundProtocol {
+            Ok(config::OutboundProtocol::Naive(options))
         }
 
-        fn shadowsocks2022_outbound(host, env, options: Shadowsocks2022OutboundConfig) -> OutboundProtocol {
-            Ok(config::OutboundProtocol::Shadowsocks2022(options.into()).into())
+        fn shadowsocks2022_outbound(host, env, options: config::Shadowsocks2022OutboundConfig) -> config::OutboundProtocol {
+            Ok(config::OutboundProtocol::Shadowsocks2022(options))
         }
 
-        fn direct_inbound(host, env, options: DirectInboundConfig) -> InboundImpl {
-            Ok(config::InboundImpl::Direct(options.into()).into())
+        fn direct_inbound(host, env, options: config::DirectInboundConfig) -> config::InboundImpl {
+            Ok(config::InboundImpl::Direct(options))
         }
 
-        fn tun_inbound(host, env, options: TunInboundConfig) -> InboundImpl {
-            Ok(config::InboundImpl::Tun(options.into()).into())
+        fn tun_inbound(host, env, options: config::TunInboundConfig) -> config::InboundImpl {
+            Ok(config::InboundImpl::Tun(options))
         }
 
-        fn direct_outbound(host, env, options: DirectOutboundConfig) -> OutboundProtocol {
-            Ok(config::OutboundProtocol::Direct(options.into()).into())
+        fn direct_outbound(host, env) -> config::OutboundProtocol {
+            Ok(config::OutboundProtocol::Direct(config::DirectOutboundConfig {}))
         }
 
-        fn socks5_outbound(host, env, options: Socks5OutboundConfig) -> OutboundProtocol {
-            Ok(config::OutboundProtocol::Socks5(options.into()).into())
+        fn socks5_outbound(host, env, options: config::Socks5OutboundConfig) -> config::OutboundProtocol {
+            Ok(config::OutboundProtocol::Socks5(options))
         }
 
-        fn host_network(host, env, options: HostNetworkConfig) -> HostNetwork {
-            Ok(config::HostNetworkConfig::from(options).into())
+        fn host_network(host, env, options: Optional<config::HostNetworkConfig>) -> HostNetwork {
+            Ok(HostNetwork(options.0.unwrap_or_default()))
         }
 
         fn dns_response(host, env, bytes: Bytes) -> Response {
             config::DnsResponse::from_buffer(bytes.0)
-                .map(Into::into)
+                .map(Response)
                 .map_err(|e| invalid(e.to_string()))
         }
 
         fn dns_request(host, env, name: String, record_type: RecordType) -> Request {
-            crate::dns::request(&name, record_type).map(Into::into)
+            crate::dns::request(&name, record_type).map(Request::from)
         }
 
         fn request_bytes(host, env, request: Request) -> Bytes {
@@ -452,7 +441,7 @@ api! {
         }
 
         fn response_bytes(host, env, response: Response) -> Bytes {
-            response.value.to_vec().map(Bytes).map_err(|e| invalid(e.to_string()))
+            response.0.to_vec().map(Bytes).map_err(|e| invalid(e.to_string()))
         }
 
         fn log(host, env, level: LogLevel, message: String) -> Void {
@@ -464,43 +453,43 @@ api! {
 
 api! {
     interface Daemon (install_daemon, daemon_declaration) {
-        fn outbound(host, env, options: OutboundConfig) -> Started<Outbound> {
-            let config = config::ResourceConfig::Outbound(options.register(host)?);
-            host.create(env, config, |id, label| Outbound::new(config::OutboundId(id.0), label))
+        fn outbound(host, env, options: config::OutboundConfig) -> Started<ResourceHandle<config::OutboundId>> {
+            let config = config::ResourceConfig::Outbound(options);
+            host.create(env, config, |id, label| ResourceHandle::new(config::OutboundId(id.0), label))
         }
 
-        fn inbound(host, env, options: InboundConfig) -> Started<Inbound> {
-            let config = config::ResourceConfig::Inbound(options.register(host)?);
-            host.create(env, config, |id, label| Inbound::new(config::InboundId(id.0), label))
+        fn inbound(host, env, options: config::InboundConfig) -> Started<ResourceHandle<config::InboundId>> {
+            let config = config::ResourceConfig::Inbound(options);
+            host.create(env, config, |id, label| ResourceHandle::new(config::InboundId(id.0), label))
         }
 
-        fn dns_service(host, env, options: DnsServiceConfig) -> Started<DnsServiceRef> {
-            let config = config::ResourceConfig::DnsService(options.into());
-            host.create(env, config, |id, label| DnsServiceRef::new(config::DnsServiceId(id.0), label))
+        fn dns_service(host, env, options: config::DnsServiceConfig) -> Started<ResourceHandle<config::DnsServiceId>> {
+            let config = config::ResourceConfig::DnsService(options);
+            host.create(env, config, |id, label| ResourceHandle::new(config::DnsServiceId(id.0), label))
         }
 
-        fn dns_listener(host, env, options: DnsListenerConfig) -> Started<Inbound> {
-            let config = config::ResourceConfig::DnsListener(options.register(host)?);
-            host.create(env, config, |id, label| Inbound::new(config::InboundId(id.0), label))
+        fn dns_listener(host, env, options: config::DnsListenerConfig) -> Started<ResourceHandle<config::InboundId>> {
+            let config = config::ResourceConfig::DnsListener(options);
+            host.create(env, config, |id, label| ResourceHandle::new(config::InboundId(id.0), label))
         }
 
-        fn dns_query(host, env, service: DnsServiceRef, request: Request) -> Started<Response> {
-            let query = host.resources.dns_query(service.value, request.value);
-            host.spawn(env, query, |_, response| response.map(Response::from).map_err(invalid))
+        fn dns_query(host, env, service: config::DnsServiceId, request: Request) -> Started<Response> {
+            let query = host.resources.dns_query(service, request.value);
+            host.spawn(env, query, |_, response| response.map(Response).map_err(invalid))
         }
 
-        fn probe(host, env, outbound: Outbound, options: ProbeOptions) -> Started<ProbeResult> {
+        fn probe(host, env, outbound: config::OutboundId, options: ProbeOptions) -> Started<ProbeResult> {
             let probe = config::Probe {
-                target: options.target.value,
+                target: options.target,
                 request: options.request.map(|request| request.0).unwrap_or_default(),
-                length: options.length.map_or(1, |length| usize::from(length.0)),
-                timeout: options.timeout.0,
+                length: options.length.map_or(1, usize::from),
+                timeout: options.timeout,
             };
-            let probing = host.resources.probe(outbound.value, probe);
+            let probing = host.resources.probe(outbound, probe);
             host.spawn(env, probing, |_, result| {
                 let result = result.map_err(invalid)?;
                 Ok(ProbeResult {
-                    latency: Duration(result.latency),
+                    latency: result.latency,
                     response: Bytes(result.response),
                 })
             })

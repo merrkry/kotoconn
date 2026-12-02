@@ -170,6 +170,6 @@ pub async fn load(source: &str) -> (Script, Arc<Recorder>) {
 /// Registers `handler` as the resolve handler of an outbound, so tests can call it.
 pub fn with_resolver(handler: &str) -> String {
     format!(
-        "await daemon.outbound({{via: k.host_network({{}}), resolve_server: {handler}, protocol: k.direct_outbound({{}})}});"
+        "await daemon.outbound({{via: k.hostNetwork({{}}), resolveServer: {handler}, protocol: k.directOutbound()}});"
     )
 }

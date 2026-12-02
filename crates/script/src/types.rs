@@ -1,125 +1,25 @@
-use crate::{data::*, dns::*, host, native::*};
+use crate::{
+    data,
+    dns::{DnsRecord, RecordType, ResponseCode},
+    handler, host, native,
+};
+use kotoconn_config as config;
 use ts_rs::TS;
 
 pub(crate) fn declarations() -> String {
-    // These fail compilation when a handwritten native view no longer matches its methods.
-    let _: fn(&IpAddr) -> u8 = IpAddr::version;
-    let _: fn(&IpAddr, &IpAddr) -> bool = IpAddr::equals;
-    let _: fn(&IpAddr) -> bool = IpAddr::is_private;
-    let _: fn(&IpAddr) -> bool = IpAddr::is_loopback;
-    let _: fn(&IpAddr) -> bool = IpAddr::is_link_local;
-    let _: fn(&IpAddr) -> bool = IpAddr::is_multicast;
-    let _: fn(&IpAddr) -> bool = IpAddr::is_unspecified;
-    let _: fn(&IpAddr) -> String = IpAddr::display;
-    let _: fn(&Cidr, &IpAddr) -> bool = Cidr::contains;
-    let _: fn(&Cidr) -> String = Cidr::display;
-    let _: fn(&Inbound, &Inbound) -> bool = Inbound::equals;
-    let _: fn(&Outbound, &Outbound) -> bool = Outbound::equals;
-    let _: fn(&DnsServiceRef, &DnsServiceRef) -> bool = DnsServiceRef::equals;
-    let _: fn(&Outbound) -> f64 = Outbound::id;
-    let _: fn(&Outbound) -> napi::Either<String, ()> = Outbound::label;
-    let _: fn(&Outbound, napi::Env) -> crate::convert::Result<()> = Outbound::close;
-    let _: for<'a> fn(
-        &Outbound,
-        napi::Env,
-        Option<napi::bindgen_prelude::Unknown<'a>>,
-    ) -> crate::convert::Result<()> = Outbound::drain;
-    let _: fn(&Outbound, napi::Env) -> crate::convert::Result<napi::sys::napi_value> =
-        Outbound::wait;
-
-    let _: fn(&Endpoint) -> u16 = Endpoint::port;
-    let _: fn(&Endpoint) -> napi::Either<String, ()> = Endpoint::domain;
-    let _: fn(&Endpoint) -> napi::Either<IpAddr, ()> = Endpoint::ip;
-
     let cfg = ts_rs::Config::default();
-    let declarations = [
-        IpAddr::decl(&cfg),
-        Cidr::decl(&cfg),
-        Endpoint::decl(&cfg),
-        Port::decl(&cfg),
-        Mtu::decl(&cfg),
-        Length::decl(&cfg),
-        Byte::decl(&cfg),
-        Bytes::decl(&cfg),
-        Outbound::decl(&cfg),
-        Inbound::decl(&cfg),
-        concat!(
-            "interface Resource extends AsyncDisposable {\n",
-            "  /** Unique numeric identifier for this resource. */\n",
-            "  readonly id: number;\n",
-            "  /** Non-unique human-readable label for logs and diagnostics. */\n",
-            "  readonly label: string | undefined;\n",
-            "  /**\n",
-            "   * Stops admission and aborts in-flight work immediately.\n",
-            "   * Throws while another open resource still depends on this one; close dependents first.\n",
-            "   */\n",
-            "  close(): void;\n",
-            "  /**\n",
-            "   * Stops admission and lets accepted work finish. Without `options.timeout`, accepted\n",
-            "   * work runs until it completes on its own (bounded by the daemon's shutdown deadline).\n",
-            "   * Throws while another open resource still depends on this one; close dependents first.\n",
-            "   */\n",
-            "  drain(options?: DrainOptions): void;\n",
-            "  /** Resolves once the native resource and all of its accepted work have been released. */\n",
-            "  wait(): Promise<void>;\n",
-            "  /**\n",
-            "   * Calls `drain()` with no timeout and awaits `wait()`. Declare dependent resources after\n",
-            "   * their dependencies so `await using` disposes them in reverse order.\n",
-            "   */\n",
-            "  [Symbol.asyncDispose](): Promise<void>;\n",
-            "}",
-        ).into(),
-        DrainOptions::decl(&cfg),
-        ProbeOptions::decl(&cfg),
-        ProbeResult::decl(&cfg),
-        format!("type RoutePolicy = {};", host::RoutePolicy::name(&cfg)),
-        format!("type ResolvePolicy = {};", host::ResolvePolicy::name(&cfg)),
-        format!("type DnsPolicy = {};", host::DnsPolicy::name(&cfg)),
-        DnsServiceRef::decl(&cfg),
-        DnsServiceConfig::decl(&cfg),
-        DnsUpstreamConfig::decl(&cfg),
-        DnsListenerConfig::decl(&cfg),
+    let mut declarations = native::class_declarations(&cfg);
+    declarations.extend(data::object_declarations(&cfg));
+    declarations.extend(handler::policy_declarations(&cfg));
+    declarations.extend([
         RecordType::decl(&cfg),
         ResponseCode::decl(&cfg),
         DnsRecord::decl(&cfg),
-        Request::decl(&cfg),
-        Response::decl(&cfg),
-        Decision::decl(&cfg),
-        DnsResult::decl(&cfg),
-        InboundImpl::decl(&cfg),
-        OutboundProtocol::decl(&cfg),
-        Hysteria2InboundConfig::decl(&cfg),
-        Hysteria2OutboundConfig::decl(&cfg),
-        TlsClientConfig::decl(&cfg),
-        TlsServerConfig::decl(&cfg),
-        AnyTlsInboundConfig::decl(&cfg),
-        AnyTlsOutboundConfig::decl(&cfg),
-        HttpInboundConfig::decl(&cfg),
-        Socks5InboundConfig::decl(&cfg),
-        Shadowsocks2022InboundConfig::decl(&cfg),
-        HttpOutboundConfig::decl(&cfg),
-        NaiveInboundConfig::decl(&cfg),
-        NaiveOutboundConfig::decl(&cfg),
-        Shadowsocks2022OutboundConfig::decl(&cfg),
-        SessionInfo::decl(&cfg),
-        SniffConfig::decl(&cfg),
-        SniffProtocol::decl(&cfg),
-        SniffResult::decl(&cfg),
-        TransportProtocol::decl(&cfg),
-        SocketAddr::decl(&cfg),
-        DirectInboundConfig::decl(&cfg),
-        TunAddress::decl(&cfg),
-        TunInboundConfig::decl(&cfg),
-        DirectOutboundConfig::decl(&cfg),
-        Socks5OutboundConfig::decl(&cfg),
-        InboundConfig::decl(&cfg),
-        OutboundConfig::decl(&cfg),
-        OutboundVia::decl(&cfg),
-        HostNetwork::decl(&cfg),
-        HostNetworkConfig::decl(&cfg),
-        crate::handler::Handler::<(), ()>::decl(&cfg),
+        config::SniffProtocol::decl(&cfg),
+        config::TransportProtocol::decl(&cfg),
+        config::OutboundVia::decl(&cfg),
         crate::log::LogLevel::decl(&cfg),
-    ];
+    ]);
 
     format!(
         "// Generated by kotoconn-script. Run pnpm run generate-bindings to update.\n{}\n{}{}{}",
@@ -132,4 +32,119 @@ pub(crate) fn declarations() -> String {
         host::daemon_declaration(&cfg),
         host::daemon_lifecycle_declaration(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::convert::{JsStringEnumSpec, camel_case};
+    use std::collections::BTreeSet;
+
+    fn extract_ts_object_fields(decl: &str) -> BTreeSet<String> {
+        let body = decl
+            .split_once('{')
+            .and_then(|(_, rest)| rest.rsplit_once('}'))
+            .map(|(body, _)| body)
+            .unwrap_or_else(|| panic!("expected object type declaration, got:\n{decl}"));
+
+        // Strip `/* ... */` doc comments before splitting top-level comma-separated entries.
+        let mut stripped = String::with_capacity(body.len());
+        let mut rest = body;
+        while let Some((before, after)) = rest.split_once("/*") {
+            stripped.push_str(before);
+            rest = after
+                .split_once("*/")
+                .map(|(_, tail)| tail)
+                .unwrap_or_default();
+        }
+        stripped.push_str(rest);
+
+        let mut fields = BTreeSet::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (index, ch) in stripped.char_indices() {
+            match ch {
+                '{' | '<' | '(' | '[' => depth += 1,
+                '}' | '>' | ')' | ']' => depth = depth.saturating_sub(1),
+                ',' | ';' if depth == 0 => {
+                    if let Some(key) = stripped[start..index].split(':').next() {
+                        let key = key.trim().trim_end_matches('?');
+                        if !key.is_empty() {
+                            fields.insert(key.to_owned());
+                        }
+                    }
+                    start = index + 1;
+                }
+                _ => {}
+            }
+        }
+        if let Some(key) = stripped[start..].split(':').next() {
+            let key = key.trim().trim_end_matches('?');
+            if !key.is_empty() {
+                fields.insert(key.to_owned());
+            }
+        }
+        fields
+    }
+
+    fn assert_string_enum_matches_ts<T: JsStringEnumSpec>() {
+        let cfg = ts_rs::Config::default();
+        let decl = T::ts_decl(&cfg);
+        let expected_rhs = T::js_variants()
+            .iter()
+            .map(|variant| format!("\"{variant}\""))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let rhs = decl
+            .split_once('=')
+            .map(|(_, rhs)| rhs.trim().trim_end_matches(';'))
+            .expect("enum alias declaration");
+        assert_eq!(rhs, expected_rhs, "string enum mismatch in:\n{decl}");
+    }
+
+    #[test]
+    fn camel_case_conversion_handles_snake_and_preserved_names() {
+        assert_eq!(camel_case("resolve_server"), "resolveServer");
+        assert_eq!(camel_case("is_link_local"), "isLinkLocal");
+        assert_eq!(camel_case("hysteria2_outbound"), "hysteria2Outbound");
+        assert_eq!(
+            camel_case("shadowsocks2022_inbound"),
+            "shadowsocks2022Inbound"
+        );
+        assert_eq!(camel_case("toString"), "toString");
+        assert_eq!(camel_case("ip"), "ip");
+    }
+
+    #[test]
+    fn native_class_type_tags_are_unique() {
+        let tags = native::class_tags();
+        let unique: BTreeSet<(u64, u64)> =
+            tags.iter().map(|(_, tag)| (tag.lower, tag.upper)).collect();
+        assert_eq!(unique.len(), tags.len());
+    }
+
+    #[test]
+    fn object_bindings_match_typescript_declarations() {
+        for (name, input_only, js_fields, decl) in data::object_specs() {
+            let ts_fields = extract_ts_object_fields(&decl);
+            let js_fields: BTreeSet<String> = js_fields.into_iter().collect();
+            assert_eq!(
+                ts_fields, js_fields,
+                "field mismatch for {name} in:\n{decl}"
+            );
+            if input_only {
+                assert!(
+                    !decl.contains("| null"),
+                    "input config struct {name} has nullable field instead of optional:\n{decl}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn string_enum_bindings_match_typescript_declarations() {
+        assert_string_enum_matches_ts::<config::SniffProtocol>();
+        assert_string_enum_matches_ts::<config::TransportProtocol>();
+        assert_string_enum_matches_ts::<crate::log::LogLevel>();
+    }
 }

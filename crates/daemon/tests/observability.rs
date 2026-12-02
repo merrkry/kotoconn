@@ -42,7 +42,7 @@ async fn concurrent_calls_and_spawned_work_keep_their_parent_spans() {
         policy::entry(
             "import * as k from '@kotoconn/bindings';
             export default async function (daemon) {
-                await daemon.outbound({via: k.host_network({}), resolve_server: async () => [], protocol: k.direct_outbound({})});
+                await daemon.outbound({via: k.hostNetwork({}), resolveServer: async () => [], protocol: k.directOutbound()});
                 await daemon.serve();
             }",
         ),

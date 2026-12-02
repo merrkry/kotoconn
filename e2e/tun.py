@@ -138,9 +138,9 @@ def lifecycle(args: argparse.Namespace):
     path = directory / "main.ts"
     policy(path, 1500)
     duplicate = (
-        "await daemon.inbound({implementation: k.tun_inbound({"
+        "await daemon.inbound({implementation: k.tunInbound({"
         "name: 'ktest0', mtu: 1500, addresses: []}), "
-        "route: routing, udp_idle_timeout: { seconds: 30 }});\n"
+        "route: routing, udpIdleTimeout: { seconds: 30 }});\n"
     )
     path.write_text(
         path.read_text().replace(

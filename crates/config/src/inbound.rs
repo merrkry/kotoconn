@@ -20,18 +20,15 @@ pub use tun::{TunAddress, TunInboundConfig};
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ts_rs::TS)]
-#[ts(rename = "Inbound")]
-#[ts(type = "Resource & { equals(other: Inbound): boolean; readonly __brand: unique symbol }")]
+#[ts(rename = "Inbound", type = "Inbound")]
 pub struct InboundId(pub NonZeroU64);
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
+#[ts(rename_all = "camelCase", optional_fields)]
 pub struct InboundConfig {
     /// Non-unique human-readable label for logs and diagnostics.
-    #[ts(optional)]
     pub label: Option<String>,
-    #[ts(type = "RoutePolicy")]
     pub route: RoutePolicy,
-    #[ts(optional)]
     pub sniff: Option<crate::SniffConfig>,
     #[ts(type = "Temporal.DurationLike")]
     pub udp_idle_timeout: Duration,
@@ -39,7 +36,7 @@ pub struct InboundConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
-#[ts(type = "{ readonly __brand: unique symbol }")]
+#[ts(type = "InboundImpl")]
 pub enum InboundImpl {
     Hysteria2(Hysteria2InboundConfig),
     AnyTls(crate::AnyTlsInboundConfig),
