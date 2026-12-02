@@ -1,0 +1,182 @@
+//! RFC 1071 Internet checksum with runtime-dispatched SIMD.
+use fearless_simd::{Level, Simd, dispatch, prelude::*};
+use smoltcp::wire::{IpAddress, IpProtocol, TcpPacket, UdpPacket, checksum as smol_checksum};
+
+const SIMD_THRESHOLD: usize = 64;
+
+/// Compute an RFC 1071 one's-complement sum (without final bitwise complement),
+/// matching `smoltcp::wire::checksum::data`.
+pub(crate) fn data(bytes: &[u8]) -> u16 {
+    if bytes.len() < SIMD_THRESHOLD {
+        return data_scalar(bytes);
+    }
+    dispatch!(Level::new(), simd => data_simd(simd, bytes))
+}
+
+pub(crate) fn verify_tcp(packet: &TcpPacket<&[u8]>, src: &IpAddress, dst: &IpAddress) -> bool {
+    let bytes = packet.as_ref();
+    smol_checksum::combine(&[
+        smol_checksum::pseudo_header(src, dst, IpProtocol::Tcp, bytes.len() as u32),
+        data(bytes),
+    ]) == 0xffff
+}
+
+pub(crate) fn fill_tcp(packet: &mut TcpPacket<&mut [u8]>, src: &IpAddress, dst: &IpAddress) {
+    packet.set_checksum(0);
+    let bytes = packet.as_ref();
+    let sum = !smol_checksum::combine(&[
+        smol_checksum::pseudo_header(src, dst, IpProtocol::Tcp, bytes.len() as u32),
+        data(bytes),
+    ]);
+    packet.set_checksum(sum);
+}
+
+pub(crate) fn verify_udp(packet: &UdpPacket<&[u8]>, src: &IpAddress, dst: &IpAddress) -> bool {
+    if packet.checksum() == 0 {
+        // RFC 8200 section 8.1 forbids a zero checksum for ordinary UDP over IPv6.
+        return matches!(src, IpAddress::Ipv4(_));
+    }
+    let len = usize::from(packet.len());
+    // SAFETY: Callers construct `packet` with `UdpPacket::new_checked`, which
+    // verifies `packet.len() >= 8` and `packet.len() <= packet.as_ref().len()`.
+    debug_assert!(len <= packet.as_ref().len());
+    let bytes = &packet.as_ref()[..len];
+    smol_checksum::combine(&[
+        smol_checksum::pseudo_header(src, dst, IpProtocol::Udp, len as u32),
+        data(bytes),
+    ]) == 0xffff
+}
+
+pub(crate) fn fill_udp(packet: &mut UdpPacket<&mut [u8]>, src: &IpAddress, dst: &IpAddress) {
+    packet.set_checksum(0);
+    let len = usize::from(packet.len());
+    // SAFETY: Callers emit the UDP header with `UdpRepr::emit` into an arena
+    // buffer sized to `8 + payload.len()`, matching `packet.len()`.
+    debug_assert!(len <= packet.as_ref().len());
+    let bytes = &packet.as_ref()[..len];
+    let sum = !smol_checksum::combine(&[
+        smol_checksum::pseudo_header(src, dst, IpProtocol::Udp, len as u32),
+        data(bytes),
+    ]);
+    packet.set_checksum(if sum == 0 { 0xffff } else { sum });
+}
+
+fn data_scalar(bytes: &[u8]) -> u16 {
+    let mut sum = 0u64;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_ne_bytes(*chunk);
+        sum = fold_add(sum, (word & 0xffff_ffff) + (word >> 32));
+    }
+    fold(fold_add(sum, tail_sum(rem)))
+}
+
+fn data_simd<S: Simd>(simd: S, bytes: &[u8]) -> u16 {
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let width = S::u8s::LEN;
+            let mut acc0 = S::u64s::splat(simd, 0);
+            let mut acc1 = S::u64s::splat(simd, 0);
+
+            // Process 32-bit native words widened into 64-bit lanes. Because
+            // 2^32 == 1 (mod 0xffff), summing u32 lanes into u64 preserves the
+            // exact RFC 1071 one's-complement sum without inner-loop carry folding.
+            let mut chunks = bytes.chunks_exact(width * 2);
+            for chunk in &mut chunks {
+                let (a, b) = chunk.split_at(width);
+                let va = S::u8s::from_slice(simd, a).bitcast::<S::u32s>();
+                let vb = S::u8s::from_slice(simd, b).bitcast::<S::u32s>();
+                acc0 += va.pairwise_widening_add();
+                acc1 += vb.pairwise_widening_add();
+            }
+
+            let mut rem = chunks.remainder();
+            if let Some((head, tail)) = rem.split_at_checked(width) {
+                let v = S::u8s::from_slice(simd, head).bitcast::<S::u32s>();
+                acc0 += v.pairwise_widening_add();
+                rem = tail;
+            }
+
+            let mut sum = 0u64;
+            for &lane in acc0.as_slice() {
+                sum = fold_add(sum, lane);
+            }
+            for &lane in acc1.as_slice() {
+                sum = fold_add(sum, lane);
+            }
+            fold(fold_add(sum, tail_sum(rem)))
+        },
+    )
+}
+
+#[inline(always)]
+fn tail_sum(rem: &[u8]) -> u64 {
+    let mut sum = 0u64;
+    let (chunks, mut rem) = rem.as_chunks::<4>();
+    for chunk in chunks {
+        sum += u32::from_ne_bytes(*chunk) as u64;
+    }
+    if rem.len() >= 2 {
+        sum += u16::from_ne_bytes([rem[0], rem[1]]) as u64;
+        rem = &rem[2..];
+    }
+    if let Some(&byte) = rem.first() {
+        sum += u16::from_ne_bytes([byte, 0]) as u64;
+    }
+    sum
+}
+
+#[inline(always)]
+fn fold_add(a: u64, b: u64) -> u64 {
+    let (sum, carry) = a.overflowing_add(b);
+    sum + u64::from(carry)
+}
+
+#[inline(always)]
+fn fold(acc: u64) -> u16 {
+    let sum = (acc & 0xffff_ffff) + (acc >> 32);
+    let sum = (sum & 0xffff) + (sum >> 16);
+    let sum = (sum & 0xffff) + (sum >> 16);
+    u16::to_be(((sum & 0xffff) + (sum >> 16)) as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_smoltcp_across_lengths_alignments_and_carry_patterns() {
+        let mut pattern = Vec::with_capacity(65600);
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for _ in 0..65600 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            pattern.push((state >> 56) as u8);
+        }
+
+        for len in (0..=260).chain([511, 512, 1400, 1401, 8192, 60000, 65535]) {
+            assert_eq!(
+                data(&pattern[..len]),
+                smol_checksum::data(&pattern[..len]),
+                "len={len}"
+            );
+        }
+
+        for offset in 1..=64 {
+            let slice = &pattern[offset..offset + 1403];
+            assert_eq!(data(slice), smol_checksum::data(slice), "offset={offset}");
+        }
+
+        for fill in [0x00u8, 0xff, 0x80, 0x7f] {
+            let buf = vec![fill; 65535];
+            assert_eq!(data(&buf), smol_checksum::data(&buf), "fill={fill:#x}");
+            assert_eq!(
+                data(&buf[..65534]),
+                smol_checksum::data(&buf[..65534]),
+                "fill={fill:#x} even"
+            );
+        }
+    }
+}

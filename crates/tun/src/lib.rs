@@ -1,4 +1,5 @@
 //! Linux TUN packet processing and worker-owned TCP connections.
+mod checksum;
 mod endpoint;
 mod fragments;
 mod linux;
