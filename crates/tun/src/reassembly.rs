@@ -4,6 +4,8 @@ use kotoconn_protocol::queue::{Capacity, INITIAL_BYTES};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::{sync::watch, time::Instant};
 
+pub(crate) const DEFAULT_BYTES: usize = 4 * INITIAL_BYTES;
+
 #[derive(Clone)]
 pub(crate) struct Limits(Arc<Shared>);
 
@@ -19,7 +21,7 @@ struct State {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self::new(4 * INITIAL_BYTES)
+        Self::new(DEFAULT_BYTES)
     }
 }
 
@@ -65,27 +67,6 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
-    /// Opportunistically grow the reservation only while total usage stays in
-    /// the lower half of the current allowance, so optional preallocation never
-    /// crowds out actual arriving fragments or triggers pressure.
-    pub fn try_resize_hint(&mut self, bytes: usize, now: Instant) -> bool {
-        if bytes <= self.bytes {
-            return true;
-        }
-        let mut state = self.limits.lock();
-        debug_assert!(state.used >= self.bytes);
-        let rest = state.used - self.bytes;
-        let Some(total) = rest.checked_add(bytes) else {
-            return false;
-        };
-        if total > state.capacity.target(now) / 2 {
-            return false;
-        }
-        state.used = total;
-        self.bytes = bytes;
-        true
-    }
-
     pub fn resize(&mut self, bytes: usize, now: Instant) -> bool {
         if bytes == self.bytes {
             return true;
@@ -108,12 +89,8 @@ impl Lease {
         true
     }
 
-    pub fn complete(&self, bytes: usize, now: Instant) {
-        debug_assert!(bytes <= self.bytes);
-        self.limits
-            .lock()
-            .capacity
-            .complete(bytes.min(self.bytes), now);
+    pub fn complete(&self, now: Instant) {
+        self.limits.lock().capacity.complete(self.bytes, now);
     }
 }
 

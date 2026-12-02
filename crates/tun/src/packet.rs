@@ -525,53 +525,22 @@ impl Decoder {
         }
 
         let length = assembly.data.len().max(end);
-        if length > assembly.data.capacity() {
-            let max_payload = 65535 - prefix_len;
-            // For in-order UDP datagrams, the first fragment carries the final
-            // UDP length so one allocation avoids per-fragment reallocations.
-            // Bound the hint to prevent memory amplification from tiny frames.
-            let hint = if offset == 0
-                && assembly.data.is_empty()
-                && protocol == IpProtocol::Udp
-                && data.len() >= 8
-            {
-                let udp_len = usize::from(u16::from_be_bytes([data[4], data[5]]));
-                let cap_limit = data.len().saturating_mul(8).min(16384).min(max_payload);
-                (udp_len >= length && udp_len <= cap_limit).then_some(udp_len)
-            } else if !assembly.data.is_empty() {
-                Some(length.next_power_of_two().min(max_payload))
-            } else {
-                None
-            };
+        // Reject growth before allocating or zeroing attacker-selected offsets.
+        let required = assembly.data.capacity().max(length);
+        if !assembly.lease.resize(ASSEMBLY_METADATA + required, now) {
+            self.fragments.remove(&key);
+            return None;
+        }
 
-            let reserve_target = if let Some(hint) = hint
-                && hint > length
-                && assembly
-                    .lease
-                    .try_resize_hint(ASSEMBLY_METADATA + hint, now)
-            {
-                hint
-            } else {
-                // Reject growth before allocating or zeroing attacker-selected offsets.
-                if !assembly.lease.resize(ASSEMBLY_METADATA + length, now) {
-                    self.fragments.remove(&key);
-                    return None;
-                }
-                length
-            };
-
-            // Avoid Vec's geometric growth exceeding the reserved allowance. The
-            // allocator may still supply extra capacity, which must also be charged.
-            assembly
-                .data
-                .reserve_exact(reserve_target - assembly.data.len());
-            if !assembly
-                .lease
-                .resize(ASSEMBLY_METADATA + assembly.data.capacity(), now)
-            {
-                self.fragments.remove(&key);
-                return None;
-            }
+        // Avoid Vec's geometric growth exceeding the reserved allowance. The
+        // allocator may still supply extra capacity, which must also be charged.
+        assembly.data.reserve_exact(length - assembly.data.len());
+        if !assembly
+            .lease
+            .resize(ASSEMBLY_METADATA + assembly.data.capacity(), now)
+        {
+            self.fragments.remove(&key);
+            return None;
         }
 
         if assembly.ranges.add(offset, data.len()).is_err() {
@@ -604,11 +573,9 @@ impl Decoder {
             return None;
         }
         let assembly = self.fragments.remove(&key)?;
-        assembly
-            .lease
-            .complete(ASSEMBLY_METADATA + assembly.data.len(), now);
-        // Drop any spare capacity from preallocation or power-of-two growth so
-        // downstream queues charging `payload.len()` account for actual storage.
+        assembly.lease.complete(now);
+        // Drop any spare capacity from allocator rounding so downstream queues
+        // charging `payload.len()` account for actual retained storage.
         Some(Bytes::from(assembly.data.into_boxed_slice()))
     }
 }

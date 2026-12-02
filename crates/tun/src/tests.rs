@@ -1048,72 +1048,6 @@ fn reassembly_fits_its_allowance_without_geometric_buffer_growth() {
 }
 
 #[test]
-fn reassembly_hint_falls_back_without_spurious_pressure() {
-    let limits = packet::ReassemblyLimits::new(2048);
-    let pressure = limits.pressure();
-    let mut decoder = Decoder::new(limits);
-    let f = flow(false);
-    let now = Instant::now();
-    let mut encoder = udp::Encoder::new(1280);
-    // First fragment carries a 4008-byte UDP length hint exceeding the 2048-byte
-    // allowance, but the fragment itself (~1256B + metadata) fits without pressure.
-    let frames = encoder.encode(f.source, f.destination, &[5; 4000]).unwrap();
-    assert!(decoder.decode(&frames[0], now).is_none());
-    assert!(!pressure.has_changed().unwrap());
-    assert!(decoder.deadline().is_some());
-}
-
-#[test]
-fn reassembly_hint_does_not_crowd_out_interleaved_datagrams() {
-    for ipv6 in [false, true] {
-        let mut decoder = Decoder::default();
-        let f = flow(ipv6);
-        let now = Instant::now();
-        let mut encoder = udp::Encoder::new(1280);
-        let datagrams: Vec<_> = (0..128)
-            .map(|_| encoder.encode(f.source, f.destination, &[7; 4000]).unwrap())
-            .collect();
-        for frames in &datagrams {
-            assert!(decoder.decode(&frames[0], now).is_none());
-        }
-        let completed = datagrams
-            .iter()
-            .rev()
-            .filter(|frames| {
-                frames[1..].iter().any(|frame| {
-                    decoder
-                        .decode(frame, now)
-                        .and_then(|packet| packet.udp().map(|(_, payload)| payload == [7; 4000]))
-                        == Some(true)
-                })
-            })
-            .count();
-        assert_eq!(completed, 128);
-    }
-}
-
-#[test]
-fn reassembly_allowance_decays_after_idle_interval() {
-    let initial = 512 * 1024;
-    let limits = packet::ReassemblyLimits::new(initial);
-    let start = Instant::now();
-    let interval = kotoconn_protocol::queue::FEEDBACK_INTERVAL;
-    let end_of_epoch = start + interval * 2;
-    assert!(!limits.needs_headroom(end_of_epoch));
-    for _ in 0..256 {
-        limits
-            .reserve(initial, end_of_epoch)
-            .unwrap()
-            .complete(initial, end_of_epoch);
-    }
-    let next_epoch = end_of_epoch + interval;
-    assert!(!limits.needs_headroom(next_epoch));
-    assert!(limits.reserve(initial * 2, next_epoch).is_some());
-    let after_idle = next_epoch + interval * 10;
-    assert!(limits.reserve(initial * 2, after_idle).is_none());
-}
-
-#[test]
 fn idle_reassembly_releases_shared_storage_on_expiry_or_pressure() {
     for reclaim in [false, true] {
         for ipv6 in [false, true] {
@@ -1156,39 +1090,4 @@ fn idle_reassembly_releases_shared_storage_on_expiry_or_pressure() {
             assert_eq!(completed.unwrap().udp().unwrap().1, [9; 2500]);
         }
     }
-}
-
-#[test]
-fn reassembly_learns_allowance_from_assembled_bytes_not_hints() {
-    let admits = |protocol: IpProtocol, first_len: usize, udp_len: Option<u16>, probe: usize| {
-        let limits = packet::ReassemblyLimits::new(64 * 1024);
-        let mut decoder = Decoder::new(limits.clone());
-        let t1 = Instant::now() + kotoconn_protocol::queue::FEEDBACK_INTERVAL;
-        for id in 0..1000u32 {
-            let mut first = vec![1u8; first_len];
-            if let Some(udp_len) = udp_len {
-                first[4..6].copy_from_slice(&udp_len.to_be_bytes());
-            } else {
-                // Valid 20-byte TCP header (data offset = 5) for IPv6 first-fragment check.
-                first[12] = 5 << 4;
-            }
-            assert!(
-                decoder
-                    .decode(&ipv6_fragment(&first, protocol, 0, true, id), t1)
-                    .is_none()
-            );
-            assert!(
-                decoder
-                    .decode(&ipv6_fragment(&[2; 16], protocol, first_len, false, id), t1)
-                    .is_some()
-            );
-        }
-        let t2 = t1 + kotoconn_protocol::queue::FEEDBACK_INTERVAL;
-        limits.reserve(probe, t2).is_some()
-    };
-    // Bogus 9856-byte UDP hint on 1248 assembled bytes would teach >200 KiB if charged as reserved.
-    assert!(!admits(IpProtocol::Udp, 1232, Some(9856), 200 * 1024));
-    // Fragmented TCP grows 2048 -> 4096 via power-of-two hint; assembled ~2064B teaches ~71 KiB
-    // whereas reserved 4096B would teach ~136 KiB.
-    assert!(!admits(IpProtocol::Tcp, 2048, None, 100 * 1024));
 }

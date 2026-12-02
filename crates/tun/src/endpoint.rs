@@ -241,10 +241,10 @@ where
     // Local failure cancels this endpoint's connections, without closing other inbounds.
     context.scope = context.scope.child();
     let _connections = ConnectionGuard(context.scope.clone());
-    // Match the default reassembly budget so multi-fragment datagrams spread
+    // Match `reassembly::DEFAULT_BYTES` so multi-fragment datagrams spread
     // across RX queues do not overflow a peer inbox during its TX batch.
     let (inboxes, receivers): (Vec<_>, Vec<_>) = (0..queues.len())
-        .map(|_| queue::channel(4 * queue::INITIAL_BYTES, worker::Forwarded::size))
+        .map(|_| queue::channel(crate::reassembly::DEFAULT_BYTES, worker::Forwarded::size))
         .unzip();
     let (drained, mut drains) = mpsc::unbounded_channel();
     let reassembly = crate::packet::ReassemblyLimits::default();
