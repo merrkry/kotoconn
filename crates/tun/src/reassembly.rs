@@ -4,6 +4,8 @@ use kotoconn_protocol::queue::{Capacity, INITIAL_BYTES};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::{sync::watch, time::Instant};
 
+pub(crate) const DEFAULT_BYTES: usize = 4 * INITIAL_BYTES;
+
 #[derive(Clone)]
 pub(crate) struct Limits(Arc<Shared>);
 
@@ -19,7 +21,7 @@ struct State {
 
 impl Default for Limits {
     fn default() -> Self {
-        Self::new(4 * INITIAL_BYTES)
+        Self::new(DEFAULT_BYTES)
     }
 }
 
@@ -66,6 +68,9 @@ pub(crate) struct Lease {
 
 impl Lease {
     pub fn resize(&mut self, bytes: usize, now: Instant) -> bool {
+        if bytes == self.bytes {
+            return true;
+        }
         let mut state = self.limits.lock();
         debug_assert!(state.used >= self.bytes);
         let rest = state.used - self.bytes;
@@ -91,8 +96,10 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut state = self.limits.lock();
-        debug_assert!(state.used >= self.bytes);
-        state.used -= self.bytes;
+        if self.bytes != 0 {
+            let mut state = self.limits.lock();
+            debug_assert!(state.used >= self.bytes);
+            state.used -= self.bytes;
+        }
     }
 }

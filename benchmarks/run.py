@@ -272,14 +272,15 @@ def run(args: argparse.Namespace):
                             metrics=metrics(sample),
                             resources=resource_metrics(sample),
                         )
+                        delivered = entry["metrics"]["confirmed_bidirectional_bytes"]
                         goodput = entry["metrics"][
                             "confirmed_bidirectional_bytes_per_second"
                         ]
                         entry["resources"]["daemon"]["cpu_ns_per_confirmed_byte"] = (
                             entry["resources"]["daemon"]["cpu_seconds"]
                             * 1e9
-                            / (goodput * sample["wall_seconds"])
-                            if goodput
+                            / delivered
+                            if delivered
                             else None
                         )
                         daemon.finish()

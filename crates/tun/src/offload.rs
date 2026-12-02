@@ -16,6 +16,7 @@ const MAX_IP_PACKET: usize = 65575;
 
 pub(crate) struct Receiver {
     device: Arc<AsyncDevice>,
+    mtu: usize,
 }
 
 pub(crate) struct Sender {
@@ -51,11 +52,12 @@ pub(super) fn tcp_gso_header(
     Ok(bytes)
 }
 
-fn split(device: AsyncDevice) -> (Receiver, Sender) {
+fn split(device: AsyncDevice, mtu: usize) -> (Receiver, Sender) {
     let device = Arc::new(device);
     (
         Receiver {
             device: device.clone(),
+            mtu,
         },
         Sender { device },
     )
@@ -63,6 +65,7 @@ fn split(device: AsyncDevice) -> (Receiver, Sender) {
 
 pub(crate) fn queues(
     device: SyncDevice,
+    mtu: usize,
 ) -> io::Result<Vec<impl FnOnce() -> io::Result<(Receiver, Sender)> + Send>> {
     let count = match std::thread::available_parallelism() {
         Ok(count) => count.get(),
@@ -79,7 +82,7 @@ pub(crate) fn queues(
     queues.insert(0, device);
     Ok(queues
         .into_iter()
-        .map(|device| move || Ok(split(AsyncDevice::new(device)?)))
+        .map(move |device| move || Ok(split(AsyncDevice::new(device)?, mtu)))
         .collect())
 }
 
@@ -102,7 +105,11 @@ impl PacketReceive for Receiver {
         buffer: &mut ReceiveBuffer,
     ) -> Poll<io::Result<Received>> {
         let offload = self.device.tcp_gso();
-        let length = MAX_IP_PACKET + if offload { VIRTIO_NET_HDR_LEN } else { 0 };
+        let length = if offload {
+            MAX_IP_PACKET + VIRTIO_NET_HDR_LEN
+        } else {
+            self.mtu
+        };
         let lease = buffer
             .lease
             .get_or_insert_with(|| buffer.pool.acquire(length));
@@ -160,7 +167,7 @@ impl PacketSend for Sender {
             csum_offset: 6,
         }
         .encode(&mut virtio)?;
-        send_vectors(&self.device, &virtio, header, payload).await
+        send_vectors(&self.device, Some(&virtio), header, payload).await
     }
 
     async fn send_tcp_gso(&mut self, packet: &[u8], segment_size: u16) -> io::Result<()> {
@@ -188,7 +195,20 @@ impl PacketSend for Sender {
         segment_size: u16,
     ) -> io::Result<()> {
         let virtio = tcp_gso_header(header, segment_size)?;
-        send_vectors(&self.device, &virtio, header, payload).await
+        send_vectors(&self.device, Some(&virtio), header, payload).await
+    }
+
+    async fn send_packet_vectors<T: AsRef<[u8]> + Sync>(
+        &mut self,
+        header: &[u8],
+        payload: &[T],
+    ) -> io::Result<()> {
+        if self.device.tcp_gso() {
+            let virtio = [0; VIRTIO_NET_HDR_LEN];
+            send_vectors(&self.device, Some(&virtio), header, payload).await
+        } else {
+            send_vectors(&self.device, None, header, payload).await
+        }
     }
 
     fn poll_send(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
@@ -214,21 +234,30 @@ impl PacketSend for Sender {
     }
 }
 
-async fn send_vectors(
+async fn send_vectors<T: AsRef<[u8]>>(
     device: &AsyncDevice,
-    virtio: &[u8],
+    virtio: Option<&[u8]>,
     header: &[u8],
-    payload: &[Bytes],
+    payload: &[T],
 ) -> io::Result<()> {
     // TCP bounds its descriptor count at 64; the endpoint does the same for UDP.
     debug_assert!(payload.len() <= 64);
     let mut vectors = [IoSlice::new(&[]); 66];
-    vectors[0] = IoSlice::new(virtio);
-    vectors[1] = IoSlice::new(header);
-    for (out, part) in vectors[2..].iter_mut().zip(payload) {
-        *out = IoSlice::new(part);
+    let mut count = 0;
+    if let Some(virtio) = virtio {
+        vectors[count] = IoSlice::new(virtio);
+        count += 1;
     }
-    let vectors = &vectors[..payload.len() + 2];
+    vectors[count] = IoSlice::new(header);
+    count += 1;
+    for part in payload {
+        let slice = part.as_ref();
+        if !slice.is_empty() {
+            vectors[count] = IoSlice::new(slice);
+            count += 1;
+        }
+    }
+    let vectors = &vectors[..count];
     loop {
         std::future::poll_fn(|cx| device.poll_writable(cx)).await?;
         match device.try_send_vectored(vectors) {

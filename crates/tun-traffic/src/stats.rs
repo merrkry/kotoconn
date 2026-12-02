@@ -2,6 +2,7 @@ use anyhow::Result;
 use hdrhistogram::Histogram;
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::time::Instant;
 
 pub struct Stats {
     pub sent_bytes: u64,
@@ -13,6 +14,7 @@ pub struct Stats {
     pub duplicates: u64,
     pub reordered: u64,
     pub missing_sequence_sample: Vec<u64>,
+    pub completed_at: Option<Instant>,
     pub connect: Histogram<u64>,
     pub first_response: Histogram<u64>,
     pub latency: Histogram<u64>,
@@ -31,6 +33,7 @@ impl Stats {
             duplicates: 0,
             reordered: 0,
             missing_sequence_sample: Vec::new(),
+            completed_at: None,
             connect: Histogram::new(3)?,
             first_response: Histogram::new(3)?,
             latency: Histogram::new(3)?,

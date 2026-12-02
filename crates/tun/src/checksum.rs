@@ -31,6 +31,40 @@ pub(crate) fn fill_tcp(packet: &mut TcpPacket<&mut [u8]>, src: &IpAddress, dst: 
     packet.set_checksum(sum);
 }
 
+/// Fill a TCP header checksum whose payload remains split across `Bytes` slices.
+pub(crate) fn fill_tcp_parts(
+    header: &mut TcpPacket<&mut [u8]>,
+    payload: &[bytes::Bytes],
+    src: &IpAddress,
+    dst: &IpAddress,
+) {
+    header.set_checksum(0);
+    let header_bytes = header.as_ref();
+    let payload_len: usize = payload.iter().map(bytes::Bytes::len).sum();
+    let total_len = header_bytes.len() + payload_len;
+    let mut sum = combine_u16(
+        smol_checksum::pseudo_header(src, dst, IpProtocol::Tcp, total_len as u32),
+        data(header_bytes),
+    );
+    let mut odd = header_bytes.len() & 1 != 0;
+    for part in payload {
+        if part.is_empty() {
+            continue;
+        }
+        let part_sum = data(part);
+        sum = combine_u16(sum, if odd { part_sum.swap_bytes() } else { part_sum });
+        odd ^= part.len() & 1 != 0;
+    }
+    header.set_checksum(!sum);
+}
+
+#[inline(always)]
+fn combine_u16(a: u16, b: u16) -> u16 {
+    let sum = u32::from(a) + u32::from(b);
+    let sum = (sum & 0xffff) + (sum >> 16);
+    ((sum & 0xffff) + (sum >> 16)) as u16
+}
+
 pub(crate) fn verify_udp(packet: &UdpPacket<&[u8]>, src: &IpAddress, dst: &IpAddress) -> bool {
     if packet.checksum() == 0 {
         // RFC 8200 section 8.1 forbids a zero checksum for ordinary UDP over IPv6.
@@ -45,20 +79,6 @@ pub(crate) fn verify_udp(packet: &UdpPacket<&[u8]>, src: &IpAddress, dst: &IpAdd
         smol_checksum::pseudo_header(src, dst, IpProtocol::Udp, len as u32),
         data(bytes),
     ]) == 0xffff
-}
-
-pub(crate) fn fill_udp(packet: &mut UdpPacket<&mut [u8]>, src: &IpAddress, dst: &IpAddress) {
-    packet.set_checksum(0);
-    let len = usize::from(packet.len());
-    // SAFETY: Callers emit the UDP header with `UdpRepr::emit` into an arena
-    // buffer sized to `8 + payload.len()`, matching `packet.len()`.
-    debug_assert!(len <= packet.as_ref().len());
-    let bytes = &packet.as_ref()[..len];
-    let sum = !smol_checksum::combine(&[
-        smol_checksum::pseudo_header(src, dst, IpProtocol::Udp, len as u32),
-        data(bytes),
-    ]);
-    packet.set_checksum(if sum == 0 { 0xffff } else { sum });
 }
 
 fn data_scalar(bytes: &[u8]) -> u16 {
@@ -177,6 +197,49 @@ mod tests {
                 smol_checksum::data(&buf[..65534]),
                 "fill={fill:#x} even"
             );
+        }
+    }
+
+    #[test]
+    fn fill_tcp_parts_matches_contiguous_across_odd_and_even_splits() {
+        let src = IpAddress::v4(192, 0, 2, 2);
+        let dst = IpAddress::v4(198, 18, 0, 1);
+        let mut payload = vec![0u8; 4099];
+        for (i, byte) in payload.iter_mut().enumerate() {
+            *byte = ((i * 73 + 19) & 0xff) as u8;
+        }
+        let header_template = [
+            0x30, 0x39, 0x01, 0xbb, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x01, 0x50, 0x18,
+            0xff, 0xff, 0x00, 0x00, 0x00, 0x00,
+        ];
+        for splits in [
+            &[1usize, 2, 3, 65, 137, 513, 1401][..],
+            &[0, 1, 0, 1, 1, 1, 128, 7][..],
+            &[64, 128, 256, 512][..],
+            &[4099][..],
+        ] {
+            let mut parts = Vec::new();
+            let mut offset = 0;
+            for &len in splits {
+                let end = (offset + len).min(payload.len());
+                parts.push(bytes::Bytes::copy_from_slice(&payload[offset..end]));
+                offset = end;
+            }
+            if offset < payload.len() {
+                parts.push(bytes::Bytes::copy_from_slice(&payload[offset..]));
+            }
+
+            let mut contiguous = Vec::with_capacity(header_template.len() + payload.len());
+            contiguous.extend_from_slice(&header_template);
+            contiguous.extend_from_slice(&payload);
+            let mut expected = TcpPacket::new_unchecked(contiguous.as_mut_slice());
+            fill_tcp(&mut expected, &src, &dst);
+            let expected_sum = expected.checksum();
+
+            let mut header = header_template;
+            let mut actual = TcpPacket::new_unchecked(header.as_mut_slice());
+            fill_tcp_parts(&mut actual, &parts, &src, &dst);
+            assert_eq!(actual.checksum(), expected_sum, "splits={splits:?}");
         }
     }
 }

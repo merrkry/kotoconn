@@ -233,21 +233,38 @@ async fn run(args: Args) -> Result<()> {
             .with_context(|| format!("flow={flow} {kind} socket deadline"))?
             .with_context(|| format!("flow={flow} {kind}"))?;
             ensure!(stats.operations > 0, "flow={flow} {kind} made no progress");
-            Ok::<_, anyhow::Error>(stats.json(flow, &kind, started.elapsed().as_secs_f64()))
+            let completed_at = stats.completed_at.unwrap_or_else(Instant::now);
+            let seconds = completed_at
+                .saturating_duration_since(started)
+                .as_secs_f64();
+            Ok::<_, anyhow::Error>((completed_at, stats.json(flow, &kind, seconds)))
         });
     }
     let mut flows = Vec::new();
+    let mut last_completed: Option<Instant> = None;
     while let Some(result) = tasks.join_next().await {
-        flows.push(result??);
+        let (completed_at, flow) = result??;
+        last_completed = Some(last_completed.map_or(completed_at, |prev| prev.max(completed_at)));
+        flows.push(flow);
     }
     let _ = stop.send(());
     let _ = udp_stop.send(());
     server.await??;
     let positive_controls = udp_server.await??;
     flows.sort_by_key(|v| v["flow"].as_u64());
-    emit(
-        json!({"event": "complete", "schema_version": 1, "seconds": started.elapsed().as_secs_f64(), "flows": flows, "positive_controls": positive_controls, "settings": settings}),
-    )?;
+    let elapsed = started.elapsed();
+    let active = last_completed
+        .map_or(elapsed, |at| at.saturating_duration_since(started))
+        .min(elapsed);
+    emit(json!({
+        "event": "complete",
+        "schema_version": 1,
+        "seconds": elapsed.as_secs_f64(),
+        "active_seconds": active.as_secs_f64(),
+        "flows": flows,
+        "positive_controls": positive_controls,
+        "settings": settings,
+    }))?;
     if args.controlled {
         ensure!(
             input.next_line().await?.as_deref() == Some("finish"),

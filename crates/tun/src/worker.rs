@@ -328,8 +328,11 @@ impl Worker {
     }
 
     fn packet(&mut self, packet: Packet<'_>, frame: Option<&crate::Received>) -> Result<()> {
-        let verified = frame.is_some_and(|frame| frame.checksum_verified);
-        let backing = frame.map(|frame| &frame.bytes);
+        let verified =
+            frame.is_some_and(|frame| frame.checksum_verified) && packet.owned_bytes().is_none();
+        let backing = packet
+            .owned_bytes()
+            .or_else(|| frame.map(|frame| &frame.bytes));
         match packet.ip.next_header() {
             IpProtocol::Tcp => {
                 let Some((flow, repr)) = packet.tcp_with_checksum(verified) else {

@@ -20,14 +20,16 @@ a throughput limit to the proxy. These are verified application exchanges, so
 payload generation and verification can limit throughput.
 
 Read completion rate together with loss and latency. Offered-load duration differs
-from completion time under overload because receive drain remains in the measured
-window. Paced UDP allows reported loss; strict request/reply cases require every
+from completion time under overload because receive drain up to the last verified
+reply remains in the measured window, while post-loss idle timeout waiting does
+not. Paced UDP allows reported loss; strict request/reply cases require every
 reply. UDP churn counts client sockets, which may reuse existing proxy associations.
 
 Important metric interpretations:
 
 - Payload throughput counts verified traffic in both directions, excluding headers
-  and malformed bytes. Its window includes connection setup and receive drain.
+  and malformed bytes. Its window includes connection setup and receive drain up
+  to the last verified reply, excluding post-loss idle timeout.
 - Scheduled latency includes generator delay; operation RTT starts at the actual
   request attempt. Keep latency distributions for different workloads separate.
 - Merge histogram counts when aggregating samples, rather than averaging percentiles.

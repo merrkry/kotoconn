@@ -7,6 +7,10 @@ use std::net::SocketAddr;
 #[derive(Debug)]
 pub(crate) enum Transmit {
     Packet(Bytes),
+    PacketVectors {
+        packet: Bytes,
+        payload: Vec<Bytes>,
+    },
     TcpGso {
         packet: Bytes,
         payload: Vec<Bytes>,
@@ -23,7 +27,8 @@ impl Transmit {
     pub(crate) fn size(&self) -> usize {
         match self {
             Self::Packet(packet) => storage::charge(packet.len()),
-            Self::TcpGso {
+            Self::PacketVectors { packet, payload }
+            | Self::TcpGso {
                 packet, payload, ..
             } => {
                 storage::charge(packet.len() + payload.iter().map(Bytes::len).sum::<usize>())

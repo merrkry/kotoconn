@@ -762,7 +762,11 @@ fn emit_scattered(
     let permit = output.try_reserve(cost).map_err(|e| (e, cost))?;
     let count = storage.segments(range);
     let header_len = ip.header_len() + repr.header_len();
-    let len = if segment_size.is_some() {
+    // Small non-GSO segments pack cheaply into PacketArena's shared block and
+    // avoid writev/Vec<Bytes> per-packet overhead; large frames (e.g. jumbo MTU)
+    // benefit from skipping the payload copy.
+    let scattered = segment_size.is_some() || (ip.buffer_len() > 4096 && count.len() <= 64);
+    let len = if scattered {
         header_len
     } else {
         ip.buffer_len()
@@ -790,6 +794,13 @@ fn emit_scattered(
                 ip.payload_len() as u32,
             );
             TcpPacket::new_unchecked(tcp).set_checksum(seed);
+        } else if scattered {
+            crate::checksum::fill_tcp_parts(
+                &mut TcpPacket::new_unchecked(tcp),
+                &count,
+                &ip.src_addr(),
+                &ip.dst_addr(),
+            );
         } else {
             let mut at = repr.header_len();
             for part in &count {
@@ -808,6 +819,10 @@ fn emit_scattered(
             packet,
             payload: count,
             segment_size: size.get(),
+        },
+        None if scattered => Transmit::PacketVectors {
+            packet,
+            payload: count,
         },
         None => Transmit::Packet(packet),
     });

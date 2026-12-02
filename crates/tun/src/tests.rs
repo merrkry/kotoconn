@@ -816,6 +816,16 @@ impl transmit::Transmit {
     fn packet(self) -> Vec<u8> {
         match self {
             Self::Packet(packet) => packet.to_vec(),
+            Self::PacketVectors { packet, payload } => {
+                let mut out = Vec::with_capacity(
+                    packet.len() + payload.iter().map(bytes::Bytes::len).sum::<usize>(),
+                );
+                out.extend_from_slice(&packet);
+                for part in payload {
+                    out.extend_from_slice(&part);
+                }
+                out
+            }
             Self::Datagrams { .. } | Self::TcpGso { .. } => panic!("expected ordinary TCP packet"),
         }
     }
@@ -1026,7 +1036,13 @@ fn reassembly_fits_its_allowance_without_geometric_buffer_growth() {
                     .map(Packet::into_owned)
                     .or(completed);
             }
-            assert_eq!(completed.unwrap().udp().unwrap().1, [7; 4000]);
+            let packet = completed.unwrap();
+            let (_, payload) = packet.udp().unwrap();
+            assert_eq!(payload, [7; 4000]);
+            let backing = packet.owned_bytes().unwrap();
+            let view = crate::storage::view(backing, payload).unwrap();
+            assert_eq!(view.as_ptr(), payload.as_ptr());
+            assert_eq!(view.len(), payload.len());
         }
     }
 }
