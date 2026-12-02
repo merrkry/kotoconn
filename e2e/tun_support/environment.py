@@ -252,40 +252,40 @@ def policy(
 ):
     imports = "import * as k from '@kotoconn/bindings';\n"
     if auto_route:
-        imports += "import { auto_route } from '@kotoconn/api';\n"
+        imports += "import { autoRoute } from '@kotoconn/api';\n"
 
     body = """const direct = await daemon.outbound({
-    via: k.host_network({}),
-    protocol: k.direct_outbound({})
+    via: k.hostNetwork({}),
+    protocol: k.directOutbound()
 });
 const routing = flow => flow.protocol === 'udp'
-    ? k.route_udp(direct) : k.route(direct, flow.destination);
+    ? k.routeUdp(direct) : k.route(direct, flow.destination);
 """
     tun_route = "routing"
     if outbound == "socks5":
         body += """await daemon.inbound({
-    implementation: k.socks5_inbound({listen: {
+    implementation: k.socks5Inbound({listen: {
         address: k.ip('127.0.0.1'), port: 9100
     }}),
-    route: routing, udp_idle_timeout: { seconds: 30 }
+    route: routing, udpIdleTimeout: { seconds: 30 }
 });
 const proxy = await daemon.outbound({
-    via: k.host_network({}),
-    protocol: k.socks5_outbound({server: k.ip_endpoint(k.ip('127.0.0.1'), 9100)})
+    via: k.hostNetwork({}),
+    protocol: k.socks5Outbound({server: k.ipEndpoint(k.ip('127.0.0.1'), 9100)})
 });
 const tunRouting = flow => flow.protocol === 'udp'
-    ? k.route_udp(proxy) : k.route(proxy, flow.destination);
+    ? k.routeUdp(proxy) : k.route(proxy, flow.destination);
 """
         tun_route = "tunRouting"
 
-    body += f"""const tun = await daemon.inbound({{implementation: k.tun_inbound({{
+    body += f"""const tun = await daemon.inbound({{implementation: k.tunInbound({{
     name: '{NAME}', mtu: {mtu}, addresses: [
     {{address: k.ip('192.0.2.1'), prefix: 30}},
     {{address: k.ip('fd00::1'), prefix: 126}}
-]}}), route: {tun_route}, udp_idle_timeout: {{ milliseconds: {idle_ms} }}}});
+]}}), route: {tun_route}, udpIdleTimeout: {{ milliseconds: {idle_ms} }}}});
 """
     if auto_route:
-        body += f"""await using _routes = await auto_route({{
+        body += f"""await using _routes = await autoRoute({{
     interface: '{NAME}', inbound: tun, mark: 0x2022,
     table: {ROUTE_TABLE}, priority: {ROUTE_PRIORITIES[0]},
     signal: daemon.signal,

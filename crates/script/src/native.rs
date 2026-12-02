@@ -1,429 +1,354 @@
 //! Native values remain native; TypeScript cannot manufacture resource references.
 
-use crate::convert::{FromJs, IntoJs, Result, invalid, js_object};
+use crate::api::{Started, Void};
+use crate::class::{
+    Classes, NativeClass, PropertySpec, class_members, native_class, type_tag, unwrap_clone, wrap,
+};
+use crate::convert::{FromJs, IntoJs, Optional, OrUndefined, Result, invalid};
+use crate::data::DrainOptions;
+use crate::dns::{Request, Response};
 use crate::host::Host;
 use kotoconn_config as config;
 use napi::{
-    Either, Env, JsValue,
-    bindgen_prelude::{FromNapiValue, ToNapiValue, Uint8Array, Unknown},
+    Env,
+    bindgen_prelude::{Array, Unknown},
     sys,
 };
-use napi_derive::napi;
+use std::num::NonZeroU64;
 use ts_rs::TS;
 
-/// Converts a class instance by cloning its native value; other values are rejected.
-macro_rules! js_class {
-    ($($class:ident),* $(,)?) => {
-        $(
-            impl FromJs for $class {
-                fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
-                    let expected = || invalid(concat!("expected ", stringify!($class)));
-                    let tag = <$class as napi::bindgen_prelude::TypeTag>::type_tag();
-                    // SAFETY: `value` belongs to `env` and lives for this call.
-                    unsafe {
-                        napi::bindgen_prelude::validate_type_tag(
-                            env.raw(),
-                            value.raw(),
-                            &tag,
-                            stringify!($class),
-                        )
-                    }
-                    .map_err(|_| expected())?;
+/// A native carrier representing the host network; distinct from `HostNetworkConfig` options.
+#[derive(Clone, TS)]
+#[ts(type = "HostNetwork")]
+pub(crate) struct HostNetwork(pub config::HostNetworkConfig);
 
-                    let mut wrapped = std::ptr::null_mut();
-                    // SAFETY: as above; `wrapped` is a valid output location.
-                    let status = unsafe { sys::napi_unwrap(env.raw(), value.raw(), &mut wrapped) };
-                    if status != sys::Status::napi_ok || wrapped.is_null() {
-                        return Err(expected());
-                    }
-                    // SAFETY: only instances of this class carry its type tag, and their
-                    // wrapped pointer is the instance's native value, which lives as long
-                    // as the object. It is cloned before any JavaScript can run.
-                    Ok(unsafe { &*wrapped.cast::<$class>() }.clone())
-                }
+/// Native IP address view (`TS` name is `IpAddr`).
+#[derive(Clone, Copy, TS)]
+#[ts(type = "IpAddr")]
+pub(crate) struct IpAddr(pub config::IpAddr);
+
+impl FromJs for config::IpAddr {
+    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        IpAddr::from_js(env, value).map(|ip| ip.0)
+    }
+}
+
+impl IntoJs for config::IpAddr {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        IpAddr(self).into_js(env)
+    }
+}
+
+/// Native CIDR view (`TS` name is `Cidr`).
+#[derive(Clone, Copy, TS)]
+#[ts(type = "Cidr")]
+pub(crate) struct Cidr(pub ipnet::IpNet);
+
+native_class!(InboundImpl(config::InboundImpl));
+native_class!(OutboundProtocol(config::OutboundProtocol));
+native_class!(HostNetwork(HostNetwork));
+native_class!(Decision(config::RouteDecision));
+native_class!(DnsResult(config::DnsHandlerResult));
+
+native_class! {
+    IpAddr(IpAddr)
+    prefix = "({ readonly version: 4 } | { readonly version: 6 }) & " {
+        #[ts(skip)]
+        get version(this, _env) -> u8 {
+            Ok(if this.0.is_ipv4() { 4 } else { 6 })
+        }
+
+        fn equals(this, _env, other: IpAddr) -> bool {
+            Ok(this.0 == other.0)
+        }
+
+        fn is_private(this, _env) -> bool {
+            Ok(match this.0 {
+                config::IpAddr::V4(address) => address.is_private(),
+                config::IpAddr::V6(address) => address.is_unique_local(),
+            })
+        }
+
+        fn is_loopback(this, _env) -> bool {
+            Ok(this.0.is_loopback())
+        }
+
+        fn is_link_local(this, _env) -> bool {
+            Ok(match this.0 {
+                config::IpAddr::V4(address) => address.is_link_local(),
+                config::IpAddr::V6(address) => address.is_unicast_link_local(),
+            })
+        }
+
+        fn is_multicast(this, _env) -> bool {
+            Ok(this.0.is_multicast())
+        }
+
+        fn is_unspecified(this, _env) -> bool {
+            Ok(this.0.is_unspecified())
+        }
+
+        fn display as toString(this, _env) -> String {
+            Ok(this.0.to_string())
+        }
+    }
+}
+
+native_class! {
+    Cidr(Cidr) {
+        fn contains(this, _env, address: IpAddr) -> bool {
+            Ok(this.0.contains(&address.0))
+        }
+
+        fn display as toString(this, _env) -> String {
+            Ok(this.0.to_string())
+        }
+    }
+}
+
+native_class! {
+    Endpoint(config::Endpoint) {
+        get port(this, _env) -> u16 {
+            Ok(this.port())
+        }
+
+        get domain(this, _env) -> OrUndefined<String> {
+            Ok(OrUndefined(match this {
+                config::Endpoint::Domain { name, .. } => Some(name.clone()),
+                config::Endpoint::Ip { .. } => None,
+            }))
+        }
+
+        get ip(this, _env) -> OrUndefined<IpAddr> {
+            Ok(OrUndefined(match this {
+                config::Endpoint::Ip { address, .. } => Some(IpAddr(*address)),
+                config::Endpoint::Domain { .. } => None,
+            }))
+        }
+    }
+}
+
+/// Identifies one native resource handle type (`OutboundId`, `InboundId`, `DnsServiceId`).
+pub(crate) trait ResourceIdKind: Copy + Eq + Into<config::ResourceId> + 'static {
+    fn raw_id(self) -> NonZeroU64;
+}
+
+impl ResourceIdKind for config::OutboundId {
+    fn raw_id(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl ResourceIdKind for config::InboundId {
+    fn raw_id(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+impl ResourceIdKind for config::DnsServiceId {
+    fn raw_id(self) -> NonZeroU64 {
+        self.0
+    }
+}
+
+/// Native state wrapped inside `Outbound`, `Inbound`, and `DnsServiceRef` JS objects.
+#[derive(Clone)]
+pub(crate) struct ResourceHandle<Id> {
+    pub id: Id,
+    pub label: Option<String>,
+}
+
+impl<Id> ResourceHandle<Id> {
+    pub fn new(id: Id, label: Option<String>) -> Self {
+        Self { id, label }
+    }
+}
+
+impl<Id: TS> TS for ResourceHandle<Id> {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+
+    fn name(cfg: &ts_rs::Config) -> String {
+        Id::name(cfg)
+    }
+
+    fn inline(cfg: &ts_rs::Config) -> String {
+        Self::name(cfg)
+    }
+}
+
+/// Passes the shared `Resource` member list to `class_members!` for both runtime
+/// registration and `interface Resource` generation.
+macro_rules! with_resource_members {
+    ($mode:tt $($args:tt)*) => {
+        class_members!($mode $($args)*;
+            /// Unique numeric identifier for this resource.
+            get id(this, _env) -> f64 {
+                Ok(this.id.raw_id().get() as f64)
             }
 
-            impl IntoJs for $class {
-                fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
-                    ToNapiValue::into_unknown(self, env)
-                }
+            /// Non-unique human-readable label for logs and diagnostics.
+            get label(this, _env) -> OrUndefined<String> {
+                Ok(OrUndefined(this.label.clone()))
             }
-        )*
+
+            /// Stops admission and aborts in-flight work immediately.
+            /// Throws while another open resource still depends on this one; close dependents first.
+            fn close(this, env) -> Void {
+                Host::get(env)?
+                    .resources
+                    .close(this.id.into())
+                    .map_err(invalid)?;
+                Ok(Void)
+            }
+
+            /// Stops admission and lets accepted work finish. Without `options.timeout`, accepted
+            /// work runs until it completes on its own (bounded by the daemon's shutdown deadline).
+            /// Throws while another open resource still depends on this one; close dependents first.
+            fn drain(this, env, options: Optional<DrainOptions>) -> Void {
+                let timeout = options.0.and_then(|options| options.timeout);
+                Host::get(env)?
+                    .resources
+                    .drain(this.id.into(), timeout)
+                    .map_err(invalid)?;
+                Ok(Void)
+            }
+
+            /// Resolves once the native resource and all of its accepted work have been released.
+            fn wait(this, env) -> Started<Void> {
+                let host = Host::get(env)?;
+                let released = host.resources.released(this.id.into());
+                host.spawn(
+                    env,
+                    async move {
+                        released.await;
+                        Ok::<_, String>(())
+                    },
+                    |_, _| Ok(Void),
+                )
+            }
+        )
     };
 }
 
-pub(crate) use js_class;
-
-#[duplicate::duplicate_item(
-    Wrapper Native TypeScript;
-    [Outbound] [config::OutboundId] [ts(as = "config::OutboundId")];
-    [Inbound] [config::InboundId] [ts(as = "config::InboundId")];
-    [DnsServiceRef] [config::DnsServiceId] [ts(as = "config::DnsServiceId")];
-)]
-#[napi]
-#[derive(Clone, TS)]
-#[TypeScript]
-pub struct Wrapper {
-    pub(crate) value: Native,
-    pub(crate) label: Option<String>,
+pub(crate) fn resource_declaration(cfg: &ts_rs::Config) -> String {
+    let mut members = with_resource_members!(@ts cfg);
+    members.push(
+        "/**\n   * Calls `drain()` with no timeout and awaits `wait()`. Declare dependent resources after\n   * their dependencies so `await using` disposes them in reverse order.\n   */\n  [Symbol.asyncDispose](): Promise<void>;"
+            .into(),
+    );
+    format!(
+        "interface Resource extends AsyncDisposable {{\n  {}\n}}",
+        members.join("\n  "),
+    )
 }
 
-#[duplicate::duplicate_item(
-    Wrapper Native;
-    [Outbound] [config::OutboundId];
-    [Inbound] [config::InboundId];
-    [DnsServiceRef] [config::DnsServiceId];
-)]
-impl Wrapper {
-    pub(crate) fn new(value: Native, label: Option<String>) -> Self {
-        Self { value, label }
-    }
-}
-
-#[duplicate::duplicate_item(
-    Wrapper Native;
-    [Outbound] [config::OutboundId];
-    [Inbound] [config::InboundId];
-    [DnsServiceRef] [config::DnsServiceId];
-)]
-impl From<Native> for Wrapper {
-    fn from(value: Native) -> Self {
-        Self { value, label: None }
-    }
-}
-
-#[duplicate::duplicate_item(
-    Wrapper Native;
-    [Outbound] [config::OutboundId];
-    [Inbound] [config::InboundId];
-    [DnsServiceRef] [config::DnsServiceId];
-)]
-impl From<Wrapper> for Native {
-    fn from(wrapper: Wrapper) -> Self {
-        wrapper.value
-    }
-}
-
-#[duplicate::duplicate_item(
-    Wrapper Native TypeScript;
-    [InboundImpl] [config::InboundImpl] [ts(as = "config::InboundImpl")];
-    [OutboundProtocol] [config::OutboundProtocol] [ts(as = "config::OutboundProtocol")];
-    [HostNetwork] [config::HostNetworkConfig] [ts(type = "{ readonly __brand: unique symbol }")];
-    [Decision] [config::RouteDecision] [ts(as = "config::RouteDecision")];
-    [DnsResult] [config::DnsHandlerResult] [ts(as = "config::DnsHandlerResult")];
-)]
-#[napi]
-#[derive(Clone, derive_more::From, derive_more::Into, TS)]
-#[TypeScript]
-pub struct Wrapper {
-    pub(crate) value: Native,
-}
-
-js_class!(
-    Outbound,
-    Inbound,
-    DnsServiceRef,
-    InboundImpl,
-    OutboundProtocol,
-    HostNetwork,
-    Decision,
-    DnsResult,
-    IpAddr,
-    Cidr,
-    Endpoint,
-);
-
-/// Accepts any `Temporal.DurationLike` (a `Temporal.Duration`, duration object, or ISO 8601 string).
-#[derive(Clone, Copy, derive_more::From, derive_more::Into)]
-pub(crate) struct DurationLike(pub std::time::Duration);
-
-impl FromJs for DurationLike {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
-        Host::get(env)?.parse_duration(env, value).map(Self)
-    }
-}
-
-/// Returned to JavaScript as a `Temporal.Duration`.
-#[derive(Clone, Copy, derive_more::From, derive_more::Into)]
-pub(crate) struct Duration(pub std::time::Duration);
-
-impl IntoJs for Duration {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
-        Host::get(env)?.make_duration(env, self.0)
-    }
-}
-
-#[napi]
-#[derive(Clone, derive_more::From, derive_more::Into, TS)]
-#[ts(type = "({ readonly version: 4 } | { readonly version: 6 }) & {
-        equals(other: IpAddr): boolean;
-        is_private(): boolean;
-        is_loopback(): boolean;
-        is_link_local(): boolean;
-        is_multicast(): boolean;
-        is_unspecified(): boolean;
-        toString(): string;
-        readonly __brand: unique symbol;
-    }")]
-pub struct IpAddr {
-    pub(crate) value: config::IpAddr,
-}
-
-#[napi]
-impl IpAddr {
-    #[napi(getter)]
-    pub fn version(&self) -> u8 {
-        if self.value.is_ipv4() { 4 } else { 6 }
-    }
-
-    #[napi]
-    pub fn equals(&self, other: &IpAddr) -> bool {
-        self.value == other.value
-    }
-
-    #[napi(js_name = "is_private")]
-    pub fn is_private(&self) -> bool {
-        match self.value {
-            config::IpAddr::V4(address) => address.is_private(),
-            config::IpAddr::V6(address) => address.is_unique_local(),
-        }
-    }
-
-    #[napi(js_name = "is_loopback")]
-    pub fn is_loopback(&self) -> bool {
-        self.value.is_loopback()
-    }
-
-    #[napi(js_name = "is_link_local")]
-    pub fn is_link_local(&self) -> bool {
-        match self.value {
-            config::IpAddr::V4(address) => address.is_link_local(),
-            config::IpAddr::V6(address) => address.is_unicast_link_local(),
-        }
-    }
-
-    #[napi(js_name = "is_multicast")]
-    pub fn is_multicast(&self) -> bool {
-        self.value.is_multicast()
-    }
-
-    #[napi(js_name = "is_unspecified")]
-    pub fn is_unspecified(&self) -> bool {
-        self.value.is_unspecified()
-    }
-
-    #[napi(js_name = "toString")]
-    pub fn display(&self) -> String {
-        self.value.to_string()
-    }
-}
-
-#[napi]
-#[derive(Clone, derive_more::From, derive_more::Into, TS)]
-#[ts(
-    type = "{ contains(address: IpAddr): boolean; toString(): string; readonly __brand: unique symbol }"
-)]
-pub struct Cidr {
-    pub(crate) value: ipnet::IpNet,
-}
-
-#[napi]
-impl Cidr {
-    #[napi]
-    pub fn contains(&self, address: &IpAddr) -> bool {
-        self.value.contains(&address.value)
-    }
-
-    #[napi(js_name = "toString")]
-    pub fn display(&self) -> String {
-        self.value.to_string()
-    }
-}
-
-#[napi]
-#[derive(Clone, derive_more::From, derive_more::Into, TS)]
-#[ts(as = "config::Endpoint")]
-pub struct Endpoint {
-    pub(crate) value: config::Endpoint,
-}
-
-#[napi]
-impl Endpoint {
-    #[napi(getter)]
-    pub fn port(&self) -> u16 {
-        self.value.port()
-    }
-
-    #[napi(getter)]
-    pub fn domain(&self) -> Either<String, ()> {
-        match &self.value {
-            config::Endpoint::Domain { name, .. } => Either::A(name.clone()),
-            config::Endpoint::Ip { .. } => Either::B(()),
-        }
-    }
-
-    #[napi(getter)]
-    pub fn ip(&self) -> Either<IpAddr, ()> {
-        match self.value {
-            config::Endpoint::Ip { address, .. } => Either::A(address.into()),
-            config::Endpoint::Domain { .. } => Either::B(()),
-        }
-    }
-}
-
-// JavaScript numbers are doubles, so validate configuration numbers before narrowing.
-#[duplicate::duplicate_item(Wrapper Native; [Port] [u16]; [Byte] [u8]; [Mtu] [u16]; [Length] [u16]; [Capacity] [u32]; [Mark] [u32]; [TypeCode] [u16];)]
-mod checked_number {
-    use super::*;
-
-    #[derive(Clone, derive_more::From, derive_more::Into, TS)]
-    #[ts(type = "number")]
-    pub(crate) struct Wrapper(pub Native);
-
-    impl FromJs for Wrapper {
-        fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
-            let number = f64::from_js(env, value).map_err(|_| invalid("expected a number"))?;
-
-            if !number.is_finite()
-                || number.fract() != 0.0
-                || number < 0.0
-                || number > Native::MAX as f64
-            {
-                return Err(invalid("integer out of range"));
+macro_rules! with_equals_member {
+    ($id:ty; $($head:tt)+) => {
+        class_members!($($head)+;
+            fn equals(this, _env, other: $id) -> bool {
+                Ok(this.id == other)
             }
-            Ok(Self(number as Native))
-        }
-    }
-
-    impl IntoJs for Wrapper {
-        fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
-            self.0.into_js(env)
-        }
-    }
+        )
+    };
 }
 
-pub(crate) use checked_number_byte::Byte;
-pub(crate) use checked_number_capacity::Capacity;
-pub(crate) use checked_number_length::Length;
-pub(crate) use checked_number_mark::Mark;
-pub(crate) use checked_number_mtu::Mtu;
-pub(crate) use checked_number_port::Port;
-pub(crate) use checked_number_type_code::TypeCode;
+macro_rules! resource_class {
+    ($js_name:ident, $id:ty) => {
+        impl NativeClass for ResourceHandle<$id> {
+            const NAME: &'static str = stringify!($js_name);
+            const TAG: sys::napi_type_tag = type_tag(stringify!($js_name));
 
-/// Binary data, exchanged with JS as a `Uint8Array`.
-#[derive(derive_more::From, derive_more::Into, TS)]
-#[ts(type = "Uint8Array")]
-pub(crate) struct Bytes(pub Vec<u8>);
-
-impl FromJs for Bytes {
-    fn from_js(_: &Env, value: Unknown<'_>) -> Result<Self> {
-        if !value.is_typedarray()? {
-            return Err(invalid("expected a Uint8Array"));
-        }
-        let array =
-            Uint8Array::from_unknown(value).map_err(|_| invalid("expected a Uint8Array"))?;
-        Ok(Self(array.to_vec()))
-    }
-}
-
-impl IntoJs for Bytes {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
-        Uint8Array::new(self.0).into_unknown(env)
-    }
-}
-
-/// Options for draining a resource.
-#[derive(TS)]
-pub(crate) struct DrainOptions {
-    /// Accepted work that has not finished by then is aborted.
-    #[ts(optional, type = "Temporal.DurationLike")]
-    pub timeout: Option<DurationLike>,
-}
-
-js_object!(from; DrainOptions { timeout });
-
-/// A health check through an outbound: connect to `target`, send `request` and read
-/// `length` response bytes, 1 unless given. Latency is measured at the first byte.
-#[derive(TS)]
-pub(crate) struct ProbeOptions {
-    pub target: Endpoint,
-    #[ts(optional)]
-    pub request: Option<Bytes>,
-    #[ts(optional)]
-    pub length: Option<Length>,
-    #[ts(type = "Temporal.DurationLike")]
-    pub timeout: DurationLike,
-}
-
-js_object!(from; ProbeOptions { target, request, length, timeout });
-
-#[derive(TS)]
-pub(crate) struct ProbeResult {
-    /// Elapsed time from the start of the probe to the first response bytes.
-    #[ts(type = "Temporal.Duration")]
-    pub latency: Duration,
-    pub response: Bytes,
-}
-
-js_object!(into; ProbeResult { latency, response });
-
-#[duplicate::duplicate_item(Kind; [Outbound]; [Inbound]; [DnsServiceRef];)]
-#[napi]
-impl Kind {
-    #[napi(getter)]
-    pub fn id(&self) -> f64 {
-        self.value.0.get() as f64
-    }
-
-    #[napi(getter)]
-    pub fn label(&self) -> Either<String, ()> {
-        match &self.label {
-            Some(label) => Either::A(label.clone()),
-            None => Either::B(()),
-        }
-    }
-
-    #[napi]
-    pub fn equals(&self, other: &Kind) -> bool {
-        self.value == other.value
-    }
-
-    #[napi]
-    pub fn close(&self, env: Env) -> Result<()> {
-        Host::get(&env)?
-            .resources
-            .close(self.value.into())
-            .map_err(invalid)
-    }
-
-    #[napi]
-    pub fn drain(&self, env: Env, options: Option<Unknown<'_>>) -> Result<()> {
-        let timeout = match options {
-            Some(value) if value.get_type()? != napi::ValueType::Undefined => {
-                DrainOptions::from_js(&env, value)?
-                    .timeout
-                    .map(|timeout| timeout.0)
+            fn properties() -> Vec<PropertySpec> {
+                let mut props = with_resource_members!(@props ResourceHandle<$id>);
+                props.extend(with_equals_member!($id; @props ResourceHandle<$id>));
+                props
             }
-            _ => None,
-        };
-        Host::get(&env)?
-            .resources
-            .drain(self.value.into(), timeout)
-            .map_err(invalid)
-    }
 
-    #[napi]
-    pub fn wait(&self, env: Env) -> Result<sys::napi_value> {
-        let host = Host::get(&env)?;
-        let released = host.resources.released(self.value.into());
-        let promise = host.spawn(
-            &env,
-            async move {
-                released.await;
-                Ok::<_, String>(())
-            },
-            |_, _| Ok(crate::convert::Undefined),
-        )?;
-        crate::api::returned(&env, promise)
-    }
+            fn ts_declaration(cfg: &ts_rs::Config) -> String {
+                let mut members = with_equals_member!($id; @ts cfg);
+                members.push("readonly __brand: unique symbol;".into());
+                format!(
+                    "type {} = Resource & {{ {} }};",
+                    stringify!($js_name),
+                    members.join(" "),
+                )
+            }
+        }
+
+        impl IntoJs for ResourceHandle<$id> {
+            fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+                wrap(env, self)
+            }
+        }
+
+        impl FromJs for $id {
+            fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+                unwrap_clone::<ResourceHandle<$id>>(env, value).map(|handle| handle.id)
+            }
+        }
+
+        impl IntoJs for $id {
+            fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+                let label = Host::get(env)?.resources.label(self.into());
+                wrap(env, ResourceHandle::new(self, label))
+            }
+        }
+    };
+}
+
+resource_class!(Outbound, config::OutboundId);
+resource_class!(Inbound, config::InboundId);
+resource_class!(DnsServiceRef, config::DnsServiceId);
+
+macro_rules! native_classes {
+    (
+        resources: [$($resource:ty),* $(,)?],
+        others: [$($other:ty),* $(,)?],
+    ) => {
+        /// Registers all native classes in `env` and returns the constructors of the
+        /// `Resource` classes so bootstrap can install `[Symbol.asyncDispose]`.
+        pub(crate) fn register_classes<'env>(env: &'env Env) -> Result<(Classes, Array<'env>)> {
+            let mut classes = Classes::new();
+            let resources = vec![$(classes.define::<$resource>(env)?),*];
+            $(classes.define::<$other>(env)?;)*
+            Ok((classes, Array::from_vec(env, resources)?))
+        }
+
+        pub(crate) fn class_declarations(cfg: &ts_rs::Config) -> Vec<String> {
+            vec![
+                resource_declaration(cfg),
+                $(<$resource as NativeClass>::ts_declaration(cfg),)*
+                $(<$other as NativeClass>::ts_declaration(cfg),)*
+            ]
+        }
+
+        #[cfg(test)]
+        pub(crate) fn class_tags() -> Vec<(&'static str, sys::napi_type_tag)> {
+            vec![
+                $((<$resource as NativeClass>::NAME, <$resource as NativeClass>::TAG),)*
+                $((<$other as NativeClass>::NAME, <$other as NativeClass>::TAG),)*
+            ]
+        }
+    };
+}
+
+native_classes! {
+    resources: [
+        ResourceHandle<config::OutboundId>,
+        ResourceHandle<config::InboundId>,
+        ResourceHandle<config::DnsServiceId>,
+    ],
+    others: [
+        IpAddr,
+        Cidr,
+        config::Endpoint,
+        Request,
+        Response,
+        config::RouteDecision,
+        config::DnsHandlerResult,
+        config::InboundImpl,
+        config::OutboundProtocol,
+        HostNetwork,
+    ],
 }

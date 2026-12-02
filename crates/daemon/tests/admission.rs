@@ -110,7 +110,7 @@ async fn sniff_metadata_reaches_policy_and_tcp_routing_preserves_payload() -> Re
             import * as k from '@kotoconn/bindings';
             export default async function (daemon) {{
                 const resolve = () => [];
-                const direct = await daemon.outbound({{ via: k.host_network({{}}), resolve_server: resolve, protocol: k.direct_outbound({{}}) }});
+                const direct = await daemon.outbound({{ via: k.hostNetwork({{}}), resolveServer: resolve, protocol: k.directOutbound() }});
                 const routing = flow => {{
                     if (flow.destination.domain !== 'original.invalid' || flow.destination.port !== 443) {{
                         throw Error('sniff changed the original destination');
@@ -118,12 +118,12 @@ async fn sniff_metadata_reaches_policy_and_tcp_routing_preserves_payload() -> Re
                     if (flow.sniff?.protocol !== 'http' || flow.sniff.domain !== 'sniff.example') {{
                         throw Error('missing sniff metadata');
                     }}
-                    return k.route(direct, k.ip_endpoint(k.ip('127.0.0.1'), {port}));
+                    return k.route(direct, k.ipEndpoint(k.ip('127.0.0.1'), {port}));
                 }};
                 await daemon.inbound({{
-                    route: routing, udp_idle_timeout: {{ seconds: 10 }},
+                    route: routing, udpIdleTimeout: {{ seconds: 10 }},
                     sniff: {{ timeout: {{ milliseconds: 300 }} }},
-                    implementation: k.http_inbound({{ listen: {{ address: k.ip('127.0.0.1'), port: 0 }} }})
+                    implementation: k.httpInbound({{ listen: {{ address: k.ip('127.0.0.1'), port: 0 }} }})
                 }});
                 await daemon.serve();
             }}

@@ -17,18 +17,16 @@ pub use socks5::Socks5OutboundConfig;
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ts_rs::TS)]
-#[ts(rename = "Outbound")]
-#[ts(type = "Resource & { equals(other: Outbound): boolean; readonly __brand: unique symbol }")]
+#[ts(rename = "Outbound", type = "Outbound")]
 pub struct OutboundId(pub NonZeroU64);
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
+#[ts(rename_all = "camelCase", optional_fields)]
 pub struct OutboundConfig {
     /// Non-unique human-readable label for logs and diagnostics.
-    #[ts(optional)]
     pub label: Option<String>,
     pub via: OutboundVia,
     /// Required when the outbound's server is a domain name and its carrier needs IPs.
-    #[ts(optional, type = "ResolvePolicy")]
     pub resolve_server: Option<ResolvePolicy>,
     pub protocol: OutboundProtocol,
 }
@@ -44,17 +42,16 @@ pub enum OutboundVia {
 /// Options applied to every socket the host network opens for one outbound.
 /// Both are Linux socket options; other platforms reject them.
 #[derive(Debug, Clone, Default, PartialEq, Eq, ts_rs::TS)]
+#[ts(rename_all = "camelCase", optional_fields)]
 pub struct HostNetworkConfig {
     /// Socket mark (`SO_MARK`) for policy routing and firewall rules.
-    #[ts(optional)]
     pub mark: Option<u32>,
     /// Network interface the sockets are bound to (`SO_BINDTODEVICE`).
-    #[ts(optional)]
     pub interface: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
-#[ts(type = "{ readonly __brand: unique symbol }")]
+#[ts(type = "OutboundProtocol")]
 pub enum OutboundProtocol {
     Hysteria2(Hysteria2OutboundConfig),
     AnyTls(crate::AnyTlsOutboundConfig),

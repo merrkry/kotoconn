@@ -1,11 +1,14 @@
 //! JavaScript functions that native code keeps and calls later.
 
-use crate::convert::{FromJs, Result, invalid};
+use crate::convert::{FromJs, IntoJs, Result, invalid};
+use crate::dns;
+use crate::native::IpAddr;
+use kotoconn_config as config;
 use napi::{
     Env, JsValue, ValueType,
     bindgen_prelude::{FromNapiValue, Function, FunctionRef, JsValuesTupleIntoVec, Unknown},
 };
-use std::marker::PhantomData;
+use std::{marker::PhantomData, num::NonZeroU64};
 use ts_rs::TS;
 
 /// A function kept alive for later calls. Drop it on the JavaScript thread.
@@ -35,23 +38,54 @@ impl Callback {
     }
 }
 
-/// A policy function that native code calls with `Input` and that returns `Output`,
-/// directly or through a promise.
+/// TypeScript declaration helper for `Handler<Input, Output>`.
 #[derive(TS)]
 #[ts(
     type = "(input: Input) => Output | Promise<Output>",
     bound = "Input: TS, Output: TS"
 )]
-pub(crate) struct Handler<Input, Output> {
-    pub callback: Callback,
-    marker: PhantomData<fn(Input) -> Output>,
+#[allow(dead_code)]
+pub(crate) struct Handler<Input, Output>(PhantomData<fn(Input) -> Output>);
+
+/// Binds a policy handler type to its JS argument and return types so runtime
+/// dispatch and `.d.ts` generation share one signature.
+pub(crate) trait PolicyBinding: TS {
+    type Input: IntoJs + Send + TS + 'static;
+    type Output: FromJs + Send + TS + 'static;
+
+    fn handler_id(&self) -> NonZeroU64;
+
+    fn ts_declaration(cfg: &ts_rs::Config) -> String {
+        format!(
+            "type {} = {};",
+            Self::name(cfg),
+            Handler::<Self::Input, Self::Output>::name(cfg),
+        )
+    }
 }
 
-impl<Input, Output> FromJs for Handler<Input, Output> {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
-        Ok(Self {
-            callback: Callback::from_js(env, value)?,
-            marker: PhantomData,
-        })
-    }
+macro_rules! policy_binding {
+    ($policy:ty, $input:ty => $output:ty) => {
+        impl PolicyBinding for $policy {
+            type Input = $input;
+            type Output = $output;
+
+            fn handler_id(&self) -> NonZeroU64 {
+                self.id()
+            }
+        }
+    };
+}
+
+policy_binding!(config::RoutePolicy, config::SessionInfo => config::RouteDecision);
+policy_binding!(config::ResolvePolicy, String => Vec<IpAddr>);
+policy_binding!(config::DnsPolicy, dns::Request => config::DnsHandlerResult);
+
+pub(crate) fn policy_declarations(cfg: &ts_rs::Config) -> Vec<String> {
+    vec![
+        config::RoutePolicy::ts_declaration(cfg),
+        config::ResolvePolicy::ts_declaration(cfg),
+        config::DnsPolicy::ts_declaration(cfg),
+        Handler::<(), ()>::decl(cfg),
+    ]
 }

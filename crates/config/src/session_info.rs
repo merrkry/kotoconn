@@ -8,6 +8,7 @@ pub enum TransportProtocol {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
+#[ts(rename_all = "camelCase")]
 pub struct SessionInfo {
     pub inbound: InboundId,
     #[ts(type = "SocketAddr")]

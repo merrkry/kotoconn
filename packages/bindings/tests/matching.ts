@@ -1,12 +1,14 @@
 import {
   cidr,
-  direct_outbound,
-  domain_suffix,
-  host_network,
-  is_subdomain,
+  directOutbound,
+  domainSuffix,
+  hostNetwork,
+  isSubdomain,
   route,
   type Daemon,
   type Inbound,
+  type Request,
+  type Response,
   type SessionInfo,
 } from "../src/index.js";
 
@@ -15,15 +17,17 @@ export async function matches(
   flow: SessionInfo,
   inbound: Inbound,
   domain: string,
+  request: Request,
+  response: Response,
 ): Promise<boolean> {
   const address = flow.source.address;
   const network = cidr("192.168.0.0/16");
   const flags: boolean[] = [
-    address.is_private(),
-    address.is_loopback(),
-    address.is_link_local(),
-    address.is_multicast(),
-    address.is_unspecified(),
+    address.isPrivate(),
+    address.isLoopback(),
+    address.isLinkLocal(),
+    address.isMulticast(),
+    address.isUnspecified(),
   ];
   const label: string = network.toString();
 
@@ -32,17 +36,17 @@ export async function matches(
 
   await using outbound = await daemon.outbound({
     label: "direct",
-    via: host_network({}),
-    resolve_server: () => [],
-    protocol: direct_outbound({}),
+    via: hostNetwork({}),
+    resolveServer: () => [],
+    protocol: directOutbound(),
   });
   const _id: number = outbound.id;
   const _label: string | undefined = outbound.label;
 
   const pending = daemon.outbound({
     via: outbound,
-    resolve_server: () => [],
-    protocol: direct_outbound({}),
+    resolveServer: () => [],
+    protocol: directOutbound(),
   });
   // @ts-expect-error Creation resolves to a reference instead of returning one.
   route(pending, flow.destination);
@@ -59,6 +63,12 @@ export async function matches(
   const _latency: Temporal.Duration = probed.latency;
   await outbound.wait();
 
+  const _queryName: string = request.query.name;
+  const _requestInbound: Inbound | undefined = request.inbound;
+  const _responseCode = response.code;
+  const _aRecord = response.answers.find((record) => record.type === "A");
+  const _aVersion: 4 | undefined = _aRecord?.data.version;
+
   // @ts-expect-error Inbound references are distinct from outbound references.
   flow.inbound.equals(outbound);
 
@@ -72,13 +82,17 @@ export async function matches(
     _id > 0 &&
     _label !== "" &&
     _latency.total("milliseconds") >= 0 &&
+    _queryName.length > 0 &&
+    _requestInbound !== undefined &&
+    _responseCode !== "SERVFAIL" &&
+    _aVersion !== 4 &&
     Boolean(_sync) &&
     flow.inbound.equals(inbound) &&
     flow.source.port > 0 &&
     (flags.some(Boolean) ||
       network.contains(address) ||
-      domain_suffix(domain, "example.com") ||
-      is_subdomain(domain, "example.net")) &&
+      domainSuffix(domain, "example.com") ||
+      isSubdomain(domain, "example.net")) &&
     label.length > 0 &&
     !flow.inbound.equals(fake)
   );

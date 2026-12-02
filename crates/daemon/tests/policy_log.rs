@@ -53,7 +53,7 @@ async fn policy_logs_and_reports_rejections_left_unhandled_after_queued_jobs() {
         Daemon::start(policy::entry(r#"
                 import * as k from '@kotoconn/bindings';
                 export default async function (daemon) {
-                    await daemon.outbound({via: k.host_network({}), protocol: k.direct_outbound({}), resolve_server: async () => {
+                    await daemon.outbound({via: k.hostNetwork({}), protocol: k.directOutbound(), resolveServer: async () => {
                         k.log('info', 'resolving');
                         Promise.reject(Error('lost'));
                         // A handler attached by a later job still observes the rejection.

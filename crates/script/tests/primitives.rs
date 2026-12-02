@@ -47,9 +47,9 @@ async fn entry_function_aborts_signal_and_unwinds_async_using_in_reverse_order()
             void first; void failing; void second;
 
             await daemon.outbound({{
-                via: k.host_network({{}}),
-                protocol: k.direct_outbound({{}}),
-                resolve_server: async name => {{
+                via: k.hostNetwork({{}}),
+                protocol: k.directOutbound(),
+                resolveServer: async name => {{
                     if (await aborted !== 'aborted') throw Error('signal did not abort pending delay');
                     {CHECK_LOG}
                     return [];
@@ -98,9 +98,9 @@ async fn entry_module_validation_and_runtime_failure_reporting() {
             let trigger;
             const crash = new Promise((resolve) => { trigger = resolve; });
             await daemon.outbound({
-                via: k.host_network({}),
-                protocol: k.direct_outbound({}),
-                resolve_server: () => { trigger(); return []; },
+                via: k.hostNetwork({}),
+                protocol: k.directOutbound(),
+                resolveServer: () => { trigger(); return []; },
             });
             daemon.ready();
             await crash;
@@ -122,7 +122,7 @@ async fn native_resources_expose_id_label_and_async_dispose_drain() {
     let (script, recorder) = resources::load(
         r#"
         import * as k from '@kotoconn/bindings';
-        import { auto_route } from '@kotoconn/api';
+        import { autoRoute } from '@kotoconn/api';
 
         export default async function (daemon) {
             const installed = new Set();
@@ -139,8 +139,8 @@ async fn native_resources_expose_id_label_and_async_dispose_drain() {
             {
                 await using drainedOutbound = await daemon.outbound({
                     label: 'primary',
-                    via: k.host_network({}),
-                    protocol: k.direct_outbound({}),
+                    via: k.hostNetwork({}),
+                    protocol: k.directOutbound(),
                 });
                 if (drainedOutbound.id !== 1 || drainedOutbound.label !== 'primary') {
                     throw Error(`unexpected metadata: id=${drainedOutbound.id} label=${drainedOutbound.label}`);
@@ -154,8 +154,8 @@ async fn native_resources_expose_id_label_and_async_dispose_drain() {
             }
 
             const closedOutbound = await daemon.outbound({
-                via: k.host_network({}),
-                protocol: k.direct_outbound({}),
+                via: k.hostNetwork({}),
+                protocol: k.directOutbound(),
             });
             if (closedOutbound.id !== 2 || closedOutbound.label !== undefined) {
                 throw Error(`unexpected unlabeled metadata: id=${closedOutbound.id} label=${closedOutbound.label}`);
@@ -164,13 +164,13 @@ async fn native_resources_expose_id_label_and_async_dispose_drain() {
 
             let drained = 0;
             {
-                await using routes = await auto_route({
+                await using routes = await autoRoute({
                     interface: 'testtun0',
                     mark: 8226,
                     exec,
                     inbound: { drain() { drained++; }, async wait() {} },
                 });
-                if (installed.size === 0) throw Error('auto_route did not install routes');
+                if (installed.size === 0) throw Error('autoRoute did not install routes');
                 await routes.close();
                 if (installed.size !== 0 || drained !== 1) {
                     throw Error(`close failed: installed=${installed.size} drained=${drained}`);
@@ -200,7 +200,7 @@ async fn cell_supports_prev_reuse_refcounting_rollback_and_direct_passthrough() 
     let (script, recorder) = resources::load(
         r#"
         import * as k from '@kotoconn/bindings';
-        import { cell, direct_passthrough, host_direct_outbound } from '@kotoconn/api';
+        import { cell, directPassthrough, hostDirectOutbound } from '@kotoconn/api';
 
         export default async function (daemon) {
             const events = [];
@@ -255,18 +255,18 @@ async fn cell_supports_prev_reuse_refcounting_rollback_and_direct_passthrough() 
 
             // Explicit direct passthrough shortcut resolves TCP domains, handles IP targets,
             // rejects domain UDP targets, and drains cleanly upon replacement.
-            await using router = await cell(direct_passthrough(daemon, {
+            await using router = await cell(directPassthrough(daemon, {
                 label: 'bootstrap',
                 resolve: (name) => (name === 'example.test' ? [k.ip('192.0.2.10')] : []),
             }));
             const inbound = await daemon.inbound({
-                implementation: k.http_inbound({ listen: { address: k.ip('127.0.0.1'), port: 0 } }),
+                implementation: k.httpInbound({ listen: { address: k.ip('127.0.0.1'), port: 0 } }),
                 route: (flow) => router.current(flow),
-                udp_idle_timeout: { seconds: 1 },
+                udpIdleTimeout: { seconds: 1 },
             });
             await daemon.serve();
             await router.replace(async (scope) => {
-                const next = scope.use(await host_direct_outbound(daemon, { label: 'steady' }));
+                const next = scope.use(await hostDirectOutbound(daemon, { label: 'steady' }));
                 return (flow) => k.route(next, flow.destination);
             });
             inbound.close();

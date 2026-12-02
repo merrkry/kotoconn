@@ -1,14 +1,14 @@
 import {
-  direct_outbound,
-  dns_request,
-  host_network,
+  directOutbound,
+  dnsRequest,
+  hostNetwork,
   ip,
-  ip_endpoint,
+  ipEndpoint,
   log,
   reject,
   respond,
   route,
-  route_udp,
+  routeUdp,
 } from "@kotoconn/bindings";
 import { execFile } from "node:child_process";
 import { lookup } from "node:dns/promises";
@@ -68,9 +68,9 @@ export type DnsQuery = (request: Request) => Promise<Response>;
  * query. When one query fails and the other gives addresses, they are returned
  * and the failure is logged as a warning; otherwise a failure rejects.
  */
-export function dns_resolver(query: DnsQuery): (name: string) => Promise<IpAddr[]> {
+export function dnsResolver(query: DnsQuery): (name: string) => Promise<IpAddr[]> {
   const lookup = async (name: string, type: "A" | "AAAA") => {
-    const request = dns_request(name, type);
+    const request = dnsRequest(name, type);
     const response = await query(request);
     if (response.code !== "NOERROR" && response.code !== "NXDOMAIN") {
       throw new Error(`${type} query for ${name} returned ${response.code}`);
@@ -141,7 +141,7 @@ export interface DnsService extends Resource {
 }
 
 /** Create one upstream DNS service. */
-export async function dns_service(daemon: Daemon, options: DnsServiceOptions): Promise<DnsService> {
+export async function dnsService(daemon: Daemon, options: DnsServiceOptions): Promise<DnsService> {
   if (options.cache !== undefined && options.cache !== false) {
     const capacity = options.cache.capacity;
     if (!Number.isInteger(capacity) || capacity <= 0 || capacity > 0xffff_ffff) {
@@ -149,17 +149,17 @@ export async function dns_service(daemon: Daemon, options: DnsServiceOptions): P
     }
   }
 
-  const service = await daemon.dns_service({
+  const service = await daemon.dnsService({
     ...(options.label !== undefined ? { label: options.label } : {}),
     upstream: options.upstream,
     outbound: options.outbound,
-    cache_capacity: options.cache === false ? 0 : (options.cache?.capacity ?? 4096),
+    cacheCapacity: options.cache === false ? 0 : (options.cache?.capacity ?? 4096),
     timeout: options.timeout ?? { seconds: 5 },
   });
 
-  const query: DnsQuery = (request) => daemon.dns_query(service, request);
+  const query: DnsQuery = (request) => daemon.dnsQuery(service, request);
   const handler: DnsPolicy = async (request) => respond(await query(request));
-  const resolve = dns_resolver(query);
+  const resolve = dnsResolver(query);
 
   return Object.freeze({
     get id() {
@@ -183,15 +183,12 @@ export interface HostDirectOptions extends HostNetworkConfig {
 }
 
 /** Creates a direct outbound over the host network. */
-export function host_direct_outbound(
-  daemon: Daemon,
-  options?: HostDirectOptions,
-): Promise<Outbound> {
+export function hostDirectOutbound(daemon: Daemon, options?: HostDirectOptions): Promise<Outbound> {
   const { label, ...host } = options ?? {};
   return daemon.outbound({
     ...(label !== undefined ? { label } : {}),
-    via: host_network(host),
-    protocol: direct_outbound({}),
+    via: hostNetwork(host),
+    protocol: directOutbound(),
   });
 }
 
@@ -209,7 +206,7 @@ export interface DirectPassthroughOptions extends HostDirectOptions {
  * the host direct carrier requires IP targets; domain UDP destinations are rejected
  * because UDP routing cannot rewrite targets.
  */
-export function direct_passthrough(
+export function directPassthrough(
   daemon: Daemon,
   options?: DirectPassthroughOptions,
 ): CellBuilder<RoutePolicy> {
@@ -217,16 +214,16 @@ export function direct_passthrough(
   const resolveDomain: ResolvePolicy =
     resolve ?? (async (name) => [ip((await lookup(name)).address)]);
   return async (scope) => {
-    const outbound = scope.use(await host_direct_outbound(daemon, directOptions));
+    const outbound = scope.use(await hostDirectOutbound(daemon, directOptions));
     return async (flow) => {
       if (flow.protocol === "udp") {
         // The host direct carrier needs an IP, and UDP routing cannot rewrite targets.
-        return flow.destination.ip ? route_udp(outbound) : reject();
+        return flow.destination.ip ? routeUdp(outbound) : reject();
       }
       if (flow.destination.domain) {
         const addresses = await resolveDomain(flow.destination.domain);
         const address = addresses[0];
-        return address ? route(outbound, ip_endpoint(address, flow.destination.port)) : reject();
+        return address ? route(outbound, ipEndpoint(address, flow.destination.port)) : reject();
       }
       return route(outbound, flow.destination);
     };
@@ -386,7 +383,7 @@ const encoder = new TextEncoder();
  * A plain HTTP health check: a HEAD request through the outbound, healthy when the
  * status is 2xx or 3xx. The latency includes connecting through the carrier chain.
  */
-export function http_check(daemon: Daemon, options: HttpCheckOptions): HealthCheck {
+export function httpCheck(daemon: Daemon, options: HttpCheckOptions): HealthCheck {
   const { domain, ip, port } = options.target;
   const name = domain ?? (ip?.version === 6 ? `[${ip.toString()}]` : String(ip));
   const host = port === 80 ? name : `${name}:${port}`;
@@ -697,7 +694,7 @@ function runCommand(argv: readonly string[]): Promise<CommandResult> {
 }
 
 export interface AutoRouteOptions {
-  /** The TUN interface name given to `tun_inbound`. */
+  /** The TUN interface name given to `tunInbound`. */
   interface: string;
   /** The TUN inbound to route traffic through. */
   inbound: Inbound;
@@ -718,16 +715,16 @@ export interface AutoRouteOptions {
    * drain. Set to `false` to remove the routes first and allow traffic to bypass
    * the proxy during the drain.
    */
-  drain_first?: boolean;
+  drainFirst?: boolean;
   /** Aborts installation if triggered while routes are being installed, cleaning up partial rules. */
   signal?: AbortSignal;
   /** Runs the `ip` commands. Defaults to `node:child_process`'s `execFile`. */
   exec?: (argv: readonly string[]) => Promise<CommandResult>;
 }
 
-/** Host routing rules installed by `auto_route`; closing drains the TUN and removes them. */
+/** Host routing rules installed by `autoRoute`; closing drains the TUN and removes them. */
 export interface AutoRoute extends AsyncDisposable {
-  /** Drains the TUN (when `drain_first` is enabled) and removes the routes and rules. Idempotent. */
+  /** Drains the TUN (when `drainFirst` is enabled) and removes the routes and rules. Idempotent. */
   close(): Promise<void>;
 }
 
@@ -742,7 +739,7 @@ export interface AutoRoute extends AsyncDisposable {
  * table and every rule at those priorities, regardless of who created them.
  * Manage the returned handle with `await using` or call `close()`.
  */
-export async function auto_route(options: AutoRouteOptions): Promise<AutoRoute> {
+export async function autoRoute(options: AutoRouteOptions): Promise<AutoRoute> {
   const table = String(options.table ?? 2022);
   const priority = options.priority ?? 9000;
   const rules: [priority: string, selector: string[]][] = [
@@ -772,7 +769,7 @@ export async function auto_route(options: AutoRouteOptions): Promise<AutoRoute> 
   let closed: Promise<void> | undefined;
   const close = () => {
     closed ??= (async () => {
-      if (options.drain_first ?? true) {
+      if (options.drainFirst ?? true) {
         options.inbound.drain({ timeout: options.drain ?? { seconds: 5 } });
         await options.inbound.wait();
       }

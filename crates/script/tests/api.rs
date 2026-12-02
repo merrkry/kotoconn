@@ -11,7 +11,7 @@ async fn a_rejected_subscription_update_keeps_the_current_dialers() {
         import * as k from '@kotoconn/bindings';
         import { subscription } from '@kotoconn/api';
         export default async function (daemon) {
-            const config = {via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})};
+            const config = {via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound()};
             let entries = new Map([['a', config]]);
             let reject = false;
             using subscribed = await subscription(daemon, {
@@ -36,7 +36,7 @@ async fn shutdown_removes_routes_that_an_installation_adds_meanwhile() {
     let (script, recorder) = load(
         r#"
         import * as k from '@kotoconn/bindings';
-        import { auto_route } from '@kotoconn/api';
+        import { autoRoute } from '@kotoconn/api';
         export default async function (daemon) {
             let release;
             let entered;
@@ -61,14 +61,14 @@ async fn shutdown_removes_routes_that_an_installation_adds_meanwhile() {
                 return {status: 0, stdout: '', stderr: ''};
             };
             await daemon.outbound({
-                via: k.host_network({}),
-                protocol: k.direct_outbound({}),
-                resolve_server: () => {
+                via: k.hostNetwork({}),
+                protocol: k.directOutbound(),
+                resolveServer: () => {
                     if (rules.size !== 0) throw Error(`installation added rules after cleanup: ${[...rules]}`);
                     return [];
                 },
             });
-            const install = auto_route({
+            const install = autoRoute({
                 interface: 'testtun0', mark: 8226, exec, signal: daemon.signal,
                 inbound: {drain() {}, async wait() {}},
             });
@@ -103,11 +103,11 @@ async fn resources_register_their_handlers_and_each_handler_family_is_callable()
         r#"
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {
-            await daemon.outbound({via: k.host_network({}), resolve_server: async () => [k.ip('127.0.0.1')], protocol: k.direct_outbound({})});
+            await daemon.outbound({via: k.hostNetwork({}), resolveServer: async () => [k.ip('127.0.0.1')], protocol: k.directOutbound()});
             await daemon.inbound({
                 label: 'http-in',
-                implementation: k.http_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
-                udp_idle_timeout: { seconds: 1 },
+                implementation: k.httpInbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
+                udpIdleTimeout: { seconds: 1 },
                 route: flow => {
                     if (flow.protocol !== 'udp' || flow.destination.domain !== 'test.invalid' || flow.destination.port !== 53) {
                         throw Error('flow was not preserved');
@@ -122,13 +122,13 @@ async fn resources_register_their_handlers_and_each_handler_family_is_callable()
                 },
             });
             let dnsCalls = 0;
-            await daemon.dns_listener({listen: {address: k.ip('127.0.0.1'), port: 0}, protocols: ['udp'], answer: request => {
+            await daemon.dnsListener({listen: {address: k.ip('127.0.0.1'), port: 0}, protocols: ['udp'], answer: request => {
                 if (++dnsCalls === 2) return k.drop();
                 if (dnsCalls === 3) throw Error('dns handler failed');
-                const wire = k.request_bytes(request);
+                const wire = k.requestBytes(request);
                 wire[2] |= 0x80;
-                const response = k.dns_response(wire);
-                const roundtrip = k.response_bytes(response);
+                const response = k.dnsResponse(wire);
+                const roundtrip = k.responseBytes(response);
                 if (roundtrip.length !== wire.length || roundtrip.some((byte, index) => byte !== wire[index])) {
                     throw Error('DNS bytes changed');
                 }
@@ -212,8 +212,8 @@ async fn resources_close_drain_and_wait_through_their_references() {
         r#"
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {
-            const host = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
-            const upper = await daemon.outbound({via: host, resolve_server: () => [], protocol: k.socks5_outbound({server: k.domain('proxy.invalid', 1080)})});
+            const host = await daemon.outbound({via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound()});
+            const upper = await daemon.outbound({via: host, resolveServer: () => [], protocol: k.socks5Outbound({server: k.domain('proxy.invalid', 1080)})});
             if (!upper.equals(upper) || upper.equals(host)) throw Error('outbound identity');
             upper.drain({timeout: { milliseconds: 1500 }});
             upper.drain({timeout: { milliseconds: 10 }});
@@ -221,7 +221,7 @@ async fn resources_close_drain_and_wait_through_their_references() {
             await upper.wait();
             let rejected = false;
             try {
-                await daemon.outbound({via: host, resolve_server: () => [], protocol: k.direct_outbound({})});
+                await daemon.outbound({via: host, resolveServer: () => [], protocol: k.directOutbound()});
             } catch (error) {
                 rejected = String(error).includes('referenced resource is closed');
             }
@@ -249,8 +249,8 @@ async fn startup_fails_on_unhandled_rejections_before_ready() {
             r#"
             import * as k from '@kotoconn/bindings';
             export default async function (daemon) {{
-                const options = {{resolve_server: () => [], protocol: k.direct_outbound({{}})}};
-                const closed = await daemon.outbound({{via: k.host_network({{}}), ...options}});
+                const options = {{resolveServer: () => [], protocol: k.directOutbound()}};
+                const closed = await daemon.outbound({{via: k.hostNetwork({{}}), ...options}});
                 closed.close();
                 const pending = daemon.outbound({{via: closed, ...options}}){floating};
                 await Promise.allSettled([pending]);
@@ -263,8 +263,8 @@ async fn startup_fails_on_unhandled_rejections_before_ready() {
     let unhandled = r#"
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {
-            const options = {resolve_server: () => [], protocol: k.direct_outbound({})};
-            const closed = await daemon.outbound({via: k.host_network({}), ...options});
+            const options = {resolveServer: () => [], protocol: k.directOutbound()};
+            const closed = await daemon.outbound({via: k.hostNetwork({}), ...options});
             closed.close();
             const rejected = new Promise((resolve) => process.once('unhandledRejection', resolve));
             daemon.outbound({via: closed, ...options});
@@ -318,8 +318,8 @@ async fn ip_helpers_match_native_addresses_and_reject_invalid_cidrs() {
             ]) {
                 const ip = k.ip(text);
                 const actual = [
-                    ip.is_private(), ip.is_loopback(), ip.is_link_local(),
-                    ip.is_multicast(), ip.is_unspecified(),
+                    ip.isPrivate(), ip.isLoopback(), ip.isLinkLocal(),
+                    ip.isMulticast(), ip.isUnspecified(),
                 ];
                 if (actual.some((value, index) => value !== expected[index])) {
                     throw Error(`incorrect IP classification: ${text}`);
@@ -388,7 +388,7 @@ async fn domain_suffix_matching_observes_dns_label_boundaries() {
                 ['.', '.', true, false],
                 ['.', 'example.com', false, false],
             ]) {
-                if (k.domain_suffix(name, suffix) !== matches || k.is_subdomain(name, suffix) !== subdomain) {
+                if (k.domainSuffix(name, suffix) !== matches || k.isSubdomain(name, suffix) !== subdomain) {
                     throw Error(`incorrect domain suffix match: ${name}, ${suffix}`);
                 }
             }
@@ -398,7 +398,7 @@ async fn domain_suffix_matching_observes_dns_label_boundaries() {
                 ['a..example.com', 'example.com'], ['example.com', 'example..com'],
                 ['.example.com', 'example.com'], ['example.com', '.example.com'],
             ]) {
-                for (const match of [k.domain_suffix, k.is_subdomain]) {
+                for (const match of [k.domainSuffix, k.isSubdomain]) {
                     let rejected = false;
                     try { match(name, suffix); } catch (error) {
                         rejected = String(error).includes('domain');
@@ -432,7 +432,7 @@ async fn native_ip_and_target_views_preserve_address_families() {
             if (domain.domain !== 'example.com' || domain.port !== 443 || domain.ip !== undefined) {
                 throw Error('incorrect domain target view');
             }
-            const ip = k.ip_endpoint(k.ip('::1'), 53);
+            const ip = k.ipEndpoint(k.ip('::1'), 53);
             if (ip.domain !== undefined || ip.port !== 53 || !ip.ip.equals(k.ip('::1'))) {
                 throw Error('incorrect IP target view');
             }
@@ -461,21 +461,21 @@ async fn proxy_configuration_preserves_native_targets_and_optional_fields() {
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {
             const server = k.domain('proxy.invalid', 8443);
-            const resolve_server = () => [];
-            let previous = k.host_network({mark: 0xffffffff, interface: 'eth0'});
+            const resolveServer = () => [];
+            let previous = k.hostNetwork({mark: 0xffffffff, interface: 'eth0'});
             for (const protocol of [
-                k.hysteria2_outbound({server, password: 'secret', server_name: 'server.invalid',
-                    ca_certificate: 'CA', obfs_password: 'obfs'}),
-                k.shadowsocks2022_outbound({server, password: 'secret'}),
-                k.socks5_outbound({server}),
+                k.hysteria2Outbound({server, password: 'secret', serverName: 'server.invalid',
+                    caCertificate: 'CA', obfsPassword: 'obfs'}),
+                k.shadowsocks2022Outbound({server, password: 'secret'}),
+                k.socks5Outbound({server}),
             ]) {
-                previous = await daemon.outbound({via: previous, resolve_server, protocol});
+                previous = await daemon.outbound({via: previous, resolveServer, protocol});
             }
             await daemon.inbound({
-                implementation: k.direct_inbound({listen: {address: k.ip('::1'), port: 10000},
-                    target: k.ip_endpoint(k.ip('2001:db8::1'), 443)}),
+                implementation: k.directInbound({listen: {address: k.ip('::1'), port: 10000},
+                    target: k.ipEndpoint(k.ip('2001:db8::1'), 443)}),
                 route: flow => k.route(previous, flow.destination),
-                sniff: {timeout: { milliseconds: 300 }}, udp_idle_timeout: { seconds: 1 },
+                sniff: {timeout: { milliseconds: 300 }}, udpIdleTimeout: { seconds: 1 },
             });
             await daemon.serve();
         }
@@ -548,7 +548,7 @@ async fn numeric_api_arguments_reject_truncation_and_dns_packets_require_header_
         export default async function (daemon) {
             for (const [convert, max] of [
                 [value => k.domain('example.com', value), 65535],
-                [value => k.ip_endpoint(k.ip('::1'), value), 65535],
+                [value => k.ipEndpoint(k.ip('::1'), value), 65535],
             ]) {
                 convert(0);
                 convert(max);
@@ -564,13 +564,13 @@ async fn numeric_api_arguments_reject_truncation_and_dns_packets_require_header_
 
             const header = new Uint8Array(12);
             header[2] = 0x80;
-            k.dns_response(header);
+            k.dnsResponse(header);
             for (const [bytes, message] of [
                 [new Uint8Array(), 'accepted DNS packet without a header'],
                 [Array.from(header), 'accepted a plain array as DNS bytes'],
             ]) {
                 let rejected = false;
-                try { k.dns_response(bytes); } catch { rejected = true; }
+                try { k.dnsResponse(bytes); } catch { rejected = true; }
                 if (!rejected) throw Error(message);
             }
             await daemon.serve();
@@ -585,9 +585,9 @@ async fn tun_configuration_preserves_native_addresses_and_checks_numeric_ranges(
     let source = r#"
         import * as k from '@kotoconn/bindings';
         export default async function (daemon) {
-            await daemon.inbound({implementation: k.tun_inbound({name: 'test0', mtu: 1500, addresses: [
+            await daemon.inbound({implementation: k.tunInbound({name: 'test0', mtu: 1500, addresses: [
                 {address: k.ip('192.0.2.1'), prefix: 30}, {address: k.ip('fd00::1'), prefix: 126}
-            ]}), route: () => k.reject(), udp_idle_timeout: { seconds: 1 }});
+            ]}), route: () => k.reject(), udpIdleTimeout: { seconds: 1 }});
             await daemon.serve();
         }
     "#;
@@ -621,20 +621,20 @@ async fn dns_helpers_create_services_and_validate_cache_options() {
     let (_script, recorder) = load(
         r#"
         import * as k from '@kotoconn/bindings';
-        import { dns_service } from '@kotoconn/api';
+        import { dnsService } from '@kotoconn/api';
         export default async function (daemon) {
-            const outbound = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
+            const outbound = await daemon.outbound({via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound()});
             const options = {outbound, upstream: {protocol: 'tcp', server: {address: k.ip('192.0.2.53'), port: 53}}};
-            const service = await dns_service(daemon, options);
-            const uncached = await dns_service(daemon, {...options, cache: false, timeout: { milliseconds: 1234 }});
+            const service = await dnsService(daemon, options);
+            const uncached = await dnsService(daemon, {...options, cache: false, timeout: { milliseconds: 1234 }});
             for (const capacity of [0, -1, 1.5, 4294967296, NaN, Infinity]) {
                 let rejected = false;
-                try { await dns_service(daemon, {...options, cache: {capacity}}); } catch (error) {
+                try { await dnsService(daemon, {...options, cache: {capacity}}); } catch (error) {
                     rejected = String(error).includes('cache capacity');
                 }
                 if (!rejected) throw Error('accepted invalid capacity');
             }
-            await daemon.dns_listener({listen: {address: k.ip('127.0.0.1'), port: 1053}, protocols: ['udp', 'tcp'], answer: service.handler});
+            await daemon.dnsListener({listen: {address: k.ip('127.0.0.1'), port: 1053}, protocols: ['udp', 'tcp'], answer: service.handler});
             uncached.drain({timeout: { milliseconds: 10 }});
             service.close();
             await daemon.serve();
@@ -689,17 +689,17 @@ async fn groups_pick_members_from_health_checks() {
             "main.ts",
             r#"
             import * as k from '@kotoconn/bindings';
-            import { fallback, fastest, http_check, selector } from '@kotoconn/api';
+            import { fallback, fastest, httpCheck, selector } from '@kotoconn/api';
             export default async function (daemon) {
-                const options = {resolve_server: () => [], protocol: k.direct_outbound({})};
+                const options = {resolveServer: () => [], protocol: k.directOutbound()};
                 const outbounds = [];
                 for (let index = 0; index < 4; index++) {
-                    outbounds.push(await daemon.outbound({via: k.host_network({}), ...options}));
+                    outbounds.push(await daemon.outbound({via: k.hostNetwork({}), ...options}));
                 }
                 const expect = (group, outbound, message) => {
                     if (!group.current.equals(outbound)) throw Error(message);
                 };
-                const check = http_check(daemon, {target: k.domain('check.invalid', 80), timeout: { seconds: 1 }});
+                const check = httpCheck(daemon, {target: k.domain('check.invalid', 80), timeout: { seconds: 1 }});
                 const interval = { hours: 1 };
 
                 using latest = fastest({outbounds, check, interval, signal: daemon.signal});
@@ -744,7 +744,7 @@ async fn subscriptions_create_new_dialers_before_draining_removed_ones() {
         import * as k from '@kotoconn/bindings';
         import { subscription } from '@kotoconn/api';
         export default async function (daemon) {
-            const config = (port) => ({via: k.host_network({}), resolve_server: () => [], protocol: k.socks5_outbound({server: k.domain('proxy.invalid', port)})});
+            const config = (port) => ({via: k.hostNetwork({}), resolveServer: () => [], protocol: k.socks5Outbound({server: k.domain('proxy.invalid', port)})});
             let entries = new Map([['a', config(1)], ['b', config(2)]]);
             const updates = [];
             const warnings = [];
@@ -808,7 +808,7 @@ async fn subscriptions_create_new_dialers_before_draining_removed_ones() {
 async fn a_failed_auto_route_installation_removes_what_it_added() {
     evaluate(
         r#"
-        import { auto_route } from '@kotoconn/api';
+        import { autoRoute } from '@kotoconn/api';
         export default async function (daemon) {
             // Rules and routes the recorded `ip` commands leave, as family/kind/priority keys.
             const installed = new Set();
@@ -826,7 +826,7 @@ async fn a_failed_auto_route_installation_removes_what_it_added() {
 
             let rejected = false;
             try {
-                await auto_route({interface: 'testtun0', mark: 8226, exec, inbound: {drain() {}, async wait() {}}});
+                await autoRoute({interface: 'testtun0', mark: 8226, exec, inbound: {drain() {}, async wait() {}}});
             } catch (error) {
                 rejected = String(error).includes('IPv6 is disabled');
             }
@@ -844,9 +844,9 @@ async fn http_checks_address_the_target_authority() {
     load(
         r#"
         import * as k from '@kotoconn/bindings';
-        import { http_check } from '@kotoconn/api';
+        import { httpCheck } from '@kotoconn/api';
         export default async function (daemon) {
-            const outbound = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
+            const outbound = await daemon.outbound({via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound()});
             const mockDaemon = {
                 async probe(_, options) {
                     const request = String.fromCharCode(...options.request);
@@ -856,7 +856,7 @@ async fn http_checks_address_the_target_authority() {
                     return {latency: Temporal.Duration.from({ milliseconds: 1 }), response: new Uint8Array([72,84,84,80,47,49,46,49,32,50,48,52])};
                 },
             };
-            await http_check(mockDaemon, {target: k.ip_endpoint(k.ip('::1'), 8080), timeout: { seconds: 1 }})(outbound);
+            await httpCheck(mockDaemon, {target: k.ipEndpoint(k.ip('::1'), 8080), timeout: { seconds: 1 }})(outbound);
             await daemon.serve();
         }
         "#,
@@ -871,7 +871,7 @@ async fn a_throwing_health_check_fails_only_its_member() {
         import * as k from '@kotoconn/bindings';
         import { fallback } from '@kotoconn/api';
         export default async function (daemon) {
-            const config = {via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})};
+            const config = {via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound()};
             const a = await daemon.outbound(config);
             const b = await daemon.outbound(config);
             using group = fallback({
@@ -911,7 +911,7 @@ async fn temporal_durations_are_validated_and_converted() {
             r#"
             import * as k from '@kotoconn/bindings';
             export default async function (daemon) {
-                const outbound = await daemon.outbound({via: k.host_network({}), resolve_server: () => [], protocol: k.direct_outbound({})});
+                const outbound = await daemon.outbound({via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound()});
 
                 const result = await daemon.probe(outbound, {
                     target: k.domain('example.com', 80),
@@ -930,10 +930,10 @@ async fn temporal_durations_are_validated_and_converted() {
                 }
 
                 await daemon.inbound({
-                    implementation: k.http_inbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
+                    implementation: k.httpInbound({listen: {address: k.ip('127.0.0.1'), port: 0}}),
                     route: () => k.reject(),
                     sniff: { timeout: 'PT0.3S' },
-                    udp_idle_timeout: { days: 1, hours: 2, minutes: 3, seconds: 4, milliseconds: 5, microseconds: 6, nanoseconds: 7 },
+                    udpIdleTimeout: { days: 1, hours: 2, minutes: 3, seconds: 4, milliseconds: 5, microseconds: 6, nanoseconds: 7 },
                 });
 
                 for (const bad of [

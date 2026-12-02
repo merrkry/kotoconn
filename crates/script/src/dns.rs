@@ -1,7 +1,8 @@
 //! DNS messages exchanged with policy: request construction and read-only message views.
 
-use crate::convert::{FromJs, IntoJs, Result, invalid};
-use crate::native::{Bytes, Inbound, IpAddr, TypeCode, js_class};
+use crate::class::native_class;
+use crate::convert::{Bytes, FromJs, IntoJs, OrUndefined, ReadonlyVec, Result, invalid};
+use crate::data::SocketAddr;
 use hickory_proto::{
     op::{Message, Query},
     rr::{self, Name, RData, rdata},
@@ -9,11 +10,9 @@ use hickory_proto::{
 };
 use kotoconn_config as config;
 use napi::{
-    Env, JsValue, ValueType,
+    Env, ValueType,
     bindgen_prelude::{JsObjectValue, Object, ToNapiValue, Unknown},
-    sys,
 };
-use napi_derive::napi;
 use ts_rs::TS;
 
 /// Record types whose data is a normalized domain name.
@@ -107,7 +106,7 @@ declared!(RecordType, _cfg => RecordType::names()
 impl FromJs for RecordType {
     fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
         if value.get_type()? != ValueType::String {
-            return Ok(Self(TypeCode::from_js(env, value)?.0.into()));
+            return Ok(Self(u16::from_js(env, value)?.into()));
         }
 
         let name = String::from_js(env, value)?;
@@ -149,7 +148,7 @@ impl IntoJs for ResponseCode {
 }
 
 enum RecordData {
-    Address(IpAddr),
+    Address(config::IpAddr),
     Name(String),
     /// Uncompressed RDATA wire bytes.
     Bytes(Bytes),
@@ -189,10 +188,8 @@ impl TryFrom<&rr::Record> for DnsRecord {
         let record_type = record.record_type();
 
         let data = match &record.data {
-            RData::A(rdata::A(address)) => RecordData::Address(config::IpAddr::V4(*address).into()),
-            RData::AAAA(rdata::AAAA(address)) => {
-                RecordData::Address(config::IpAddr::V6(*address).into())
-            }
+            RData::A(rdata::A(address)) => RecordData::Address(config::IpAddr::V4(*address)),
+            RData::AAAA(rdata::AAAA(address)) => RecordData::Address(config::IpAddr::V6(*address)),
             RData::ANAME(rdata::ANAME(name))
             | RData::CNAME(rdata::CNAME(name))
             | RData::NS(rdata::NS(name))
@@ -250,14 +247,55 @@ fn frozen<'env>(env: &'env Env, mut view: Object<'_>) -> Result<Unknown<'env>> {
     view.into_unknown(env)
 }
 
-#[napi]
+macro_rules! frozen_view {
+    ($name:ident { $($field:ident as $js:literal : $ty:ty),* $(,)? }) => {
+        struct $name {
+            $($field: $ty),*
+        }
+
+        impl IntoJs for $name {
+            fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+                let mut view = Object::new(env)?;
+                $(view.set_named_property($js, self.$field.into_js(env)?)?;)*
+                frozen(env, view)
+            }
+        }
+
+        impl ts_rs::TS for $name {
+            type WithoutGenerics = Self;
+            type OptionInnerType = Self;
+
+            fn name(cfg: &ts_rs::Config) -> String {
+                Self::inline(cfg)
+            }
+
+            fn inline(cfg: &ts_rs::Config) -> String {
+                let fields = [$(format!("readonly {}: {}", $js, <$ty as ts_rs::TS>::name(cfg))),*];
+                format!("{{ {} }}", fields.join("; "))
+            }
+
+            fn decl(cfg: &ts_rs::Config) -> String {
+                Self::inline(cfg)
+            }
+
+            fn decl_concrete(cfg: &ts_rs::Config) -> String {
+                Self::inline(cfg)
+            }
+        }
+    };
+}
+
+frozen_view!(DnsQuestion {
+    name as "name": String,
+    record_type as "type": RecordType,
+    class as "class": u16,
+});
+
 #[derive(Clone, TS)]
-#[ts(
-    type = "{ readonly query: { readonly name: string; readonly type: RecordType; readonly class: number }; readonly inbound: Inbound | undefined; readonly source: SocketAddr | undefined; readonly protocol: TransportProtocol | undefined; readonly __brand: unique symbol }"
-)]
-pub struct Request {
-    pub(crate) value: config::DnsRequest,
-    pub(crate) info: Option<config::DnsRequestInfo>,
+#[ts(type = "Request")]
+pub(crate) struct Request {
+    pub value: config::DnsRequest,
+    pub info: Option<config::DnsRequestInfo>,
 }
 
 impl From<config::DnsRequest> for Request {
@@ -266,77 +304,51 @@ impl From<config::DnsRequest> for Request {
     }
 }
 
-#[napi]
-impl Request {
-    #[napi(getter)]
-    pub fn query(&self, env: Env) -> Result<sys::napi_value> {
-        let [query] = self.value.queries.as_slice() else {
-            return Err(invalid("expected exactly one DNS question"));
-        };
+native_class! {
+    Request(Request) {
+        get query(this, _env) -> DnsQuestion {
+            let [query] = this.value.queries.as_slice() else {
+                return Err(invalid("expected exactly one DNS question"));
+            };
+            Ok(DnsQuestion {
+                name: view_name(&query.name),
+                record_type: RecordType(query.query_type),
+                class: query.query_class.into(),
+            })
+        }
 
-        let mut view = Object::new(&env)?;
-        view.set_named_property("name", view_name(&query.name).into_js(&env)?)?;
-        view.set_named_property("type", RecordType(query.query_type).into_js(&env)?)?;
-        view.set_named_property("class", u16::from(query.query_class).into_js(&env)?)?;
-        Ok(frozen(&env, view)?.raw())
-    }
+        get inbound(this, _env) -> OrUndefined<config::InboundId> {
+            Ok(OrUndefined(this.info.map(|info| info.inbound)))
+        }
 
-    #[napi(getter)]
-    pub fn inbound(&self, env: Env) -> Result<sys::napi_value> {
-        let inbound: Option<Inbound> = match self.info {
-            Some(info) => {
-                let label = crate::host::Host::get(&env)?
-                    .resources
-                    .label(info.inbound.into());
-                Some(Inbound::new(info.inbound, label))
-            }
-            None => None,
-        };
-        Ok(inbound.into_js(&env)?.raw())
-    }
+        get source(this, _env) -> OrUndefined<SocketAddr> {
+            Ok(OrUndefined(this.info.map(|info| info.source.into())))
+        }
 
-    #[napi(getter)]
-    pub fn source(&self, env: Env) -> Result<sys::napi_value> {
-        let source: Option<crate::data::SocketAddr> = self.info.map(|info| info.source.into());
-        Ok(source.into_js(&env)?.raw())
-    }
-
-    #[napi(getter)]
-    pub fn protocol(&self, env: Env) -> Result<sys::napi_value> {
-        let protocol: Option<crate::data::TransportProtocol> =
-            self.info.map(|info| info.protocol.into());
-        Ok(protocol.into_js(&env)?.raw())
+        get protocol(this, _env) -> OrUndefined<config::TransportProtocol> {
+            Ok(OrUndefined(this.info.map(|info| info.protocol)))
+        }
     }
 }
 
-#[napi]
-#[derive(Clone, derive_more::From, derive_more::Into, TS)]
-#[ts(
-    type = "{ readonly code: ResponseCode; readonly answers: readonly DnsRecord[]; readonly __brand: unique symbol }"
-)]
-pub struct Response {
-    pub(crate) value: config::DnsResponse,
-}
+#[derive(Clone, TS)]
+#[ts(type = "Response")]
+pub(crate) struct Response(pub config::DnsResponse);
 
-#[napi]
-impl Response {
-    #[napi(getter)]
-    pub fn code(&self, env: Env) -> Result<sys::napi_value> {
-        Ok(ResponseCode(self.value.metadata.response_code)
-            .into_js(&env)?
-            .raw())
-    }
+native_class! {
+    Response(Response) {
+        get code(this, _env) -> ResponseCode {
+            Ok(ResponseCode(this.0.metadata.response_code))
+        }
 
-    #[napi(getter)]
-    pub fn answers(&self, env: Env) -> Result<sys::napi_value> {
-        let answers = self
-            .value
-            .answers
-            .iter()
-            .map(DnsRecord::try_from)
-            .collect::<Result<Vec<_>>>()?;
-        Ok(answers.into_js(&env)?.raw())
+        get answers(this, _env) -> ReadonlyVec<DnsRecord> {
+            let answers = this
+                .0
+                .answers
+                .iter()
+                .map(DnsRecord::try_from)
+                .collect::<Result<Vec<_>>>()?;
+            Ok(ReadonlyVec(answers))
+        }
     }
 }
-
-js_class!(Request, Response);

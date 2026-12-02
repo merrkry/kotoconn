@@ -1,34 +1,33 @@
 import {
-  anytls_outbound,
+  anytlsOutbound,
   domain,
-  host_network,
+  hostNetwork,
   ip,
   route,
-  route_udp,
-  socks5_inbound,
+  routeUdp,
+  socks5Inbound,
   type Daemon,
 } from "@kotoconn/bindings";
 import { lookup } from "node:dns/promises";
 
 export default async function (daemon: Daemon) {
   const anytls = await daemon.outbound({
-    via: host_network({}),
-    resolve_server: async (name) => (await lookup(name, { all: true })).map((r) => ip(r.address)),
-    protocol: anytls_outbound({
+    via: hostNetwork({}),
+    resolveServer: async (name) => (await lookup(name, { all: true })).map((r) => ip(r.address)),
+    protocol: anytlsOutbound({
       server: domain("proxy.example.com", 443),
       password: "replace-with-server-password",
-      tls: { server_name: "proxy.example.com" },
-      idle_session_timeout: { seconds: 60 },
+      tls: { serverName: "proxy.example.com" },
+      idleSessionTimeout: { seconds: 60 },
     }),
   });
 
   await daemon.inbound({
-    implementation: socks5_inbound({
+    implementation: socks5Inbound({
       listen: { address: ip("127.0.0.1"), port: 1080 },
     }),
-    route: (flow) =>
-      flow.protocol === "udp" ? route_udp(anytls) : route(anytls, flow.destination),
-    udp_idle_timeout: { seconds: 60 },
+    route: (flow) => (flow.protocol === "udp" ? routeUdp(anytls) : route(anytls, flow.destination)),
+    udpIdleTimeout: { seconds: 60 },
   });
 
   await daemon.serve();

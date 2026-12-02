@@ -1,6 +1,7 @@
 //! The policy runtime: an embedded Node.js environment and its native bindings.
 
 mod api;
+mod class;
 mod convert;
 mod data;
 mod dns;
@@ -16,10 +17,9 @@ use convert::{FromJs, IntoJs};
 use executor::Executor;
 use host::Host;
 use kotoconn_config::*;
-use napi::{Env, bindgen_prelude::Unknown};
+use napi::Env;
 use std::{
     future::Future,
-    num::NonZeroU64,
     path::Path,
     pin::Pin,
     rc::Rc,
@@ -138,33 +138,23 @@ impl Script {
         flow: SessionInfo,
     ) -> Result<RouteDecision, Error> {
         let protocol = flow.protocol;
-        let decision: native::Decision = self
-            .call_handler(handler.id(), move |env| {
-                let mut session = data::SessionInfo::from(flow);
-                session.inbound.label = Host::get(env)?
-                    .resources
-                    .label(session.inbound.value.into());
-                session.into_js(env)
-            })
-            .await?;
+        let decision = self.call_policy(handler, flow).await?;
 
-        match (&decision.value, protocol) {
+        match (&decision, protocol) {
             (RouteDecision::ForwardTcp { .. }, TransportProtocol::Udp) => Err(Error(
-                "UDP routing must use route_udp; target override is not supported".into(),
+                "UDP routing must use routeUdp; target override is not supported".into(),
             )),
             (RouteDecision::ForwardUdp { .. }, TransportProtocol::Tcp) => {
                 Err(Error("TCP routing must use route".into()))
             }
-            _ => Ok(decision.value),
+            _ => Ok(decision),
         }
     }
 
     pub async fn resolve(&self, handler: &ResolvePolicy, name: &str) -> Result<Vec<IpAddr>, Error> {
-        let name = name.to_owned();
-        let addresses: Vec<native::IpAddr> = self
-            .call_handler(handler.id(), move |env| name.into_js(env))
-            .await?;
-        Ok(addresses.into_iter().map(|address| address.value).collect())
+        self.call_policy(handler, name.to_owned())
+            .await
+            .map(|ips| ips.into_iter().map(|ip| ip.0).collect())
     }
 
     pub async fn dns(
@@ -173,16 +163,14 @@ impl Script {
         request: DnsRequest,
         info: Option<DnsRequestInfo>,
     ) -> Result<DnsHandlerResult, Error> {
-        let result: native::DnsResult = self
-            .call_handler(handler.id(), move |env| {
-                dns::Request {
-                    value: request,
-                    info,
-                }
-                .into_js(env)
-            })
-            .await?;
-        Ok(result.value)
+        self.call_policy(
+            handler,
+            dns::Request {
+                value: request,
+                info,
+            },
+        )
+        .await
     }
 
     /// Starts policy shutdown: aborts `daemon.signal` (resolving `daemon.stopped`) and
@@ -211,13 +199,14 @@ impl Script {
         settled(&self.finished).await
     }
 
-    async fn call_handler<T: FromJs + Send + 'static>(
+    async fn call_policy<P: handler::PolicyBinding>(
         &self,
-        handler: NonZeroU64,
-        input: impl for<'env> FnOnce(&'env Env) -> convert::Result<Unknown<'env>> + Send + 'static,
-    ) -> Result<T, Error> {
+        handler: &P,
+        input: P::Input,
+    ) -> Result<P::Output, Error> {
+        let id = handler.handler_id();
         self.call(move |env, host, reply| {
-            let input = match input(env) {
+            let input = match input.into_js(env) {
                 Ok(input) => input,
                 Err(error) => {
                     let _ = reply.send(Err(error.into()));
@@ -226,12 +215,12 @@ impl Script {
             };
             host.call_handler(
                 env,
-                handler,
+                id,
                 input,
                 Box::new(move |env, result| {
                     let output = result
                         .map_err(Error)
-                        .and_then(|value| T::from_js(env, value).map_err(Error::from));
+                        .and_then(|value| P::Output::from_js(env, value).map_err(Error::from));
                     let _ = reply.send(output);
                 }),
             );

@@ -436,7 +436,7 @@ impl Manager {
                 if let Some(scope) = scope {
                     scope.close();
                 }
-                bail!("resolve_server is required when the outbound server is a domain");
+                bail!("resolveServer is required when the outbound server is a domain");
             }
             None => Arc::new(network::NoResolver),
         };

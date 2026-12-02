@@ -18,12 +18,6 @@ const API = "kotoconn:api";
 const LOADER = "file:///kotoconn/loader.cjs";
 
 const binding = process._linkedBinding("kotoconn");
-for (const Resource of [binding.Outbound, binding.Inbound, binding.DnsServiceRef]) {
-  Resource.prototype[Symbol.asyncDispose] = async function () {
-    this.drain();
-    await this.wait();
-  };
-}
 
 const controller = new AbortController();
 const shutdownReason = new Error("policy is shutting down");
@@ -62,12 +56,23 @@ function makeDuration(seconds, milliseconds, microseconds, nanoseconds) {
   return new TemporalDuration(0, 0, 0, 0, 0, 0, seconds, milliseconds, microseconds, nanoseconds);
 }
 
-const { exports: bindings, daemon, internal } = binding.start(id, {
+const {
+  exports: bindings,
+  daemon,
+  internal,
+  resources,
+} = binding.start(id, {
   invoke,
   shutdown,
   parseDuration,
   makeDuration,
 });
+for (const Resource of resources) {
+  Resource.prototype[Symbol.asyncDispose] = async function () {
+    this.drain();
+    await this.wait();
+  };
+}
 // For the modules that the bootstrap serves.
 binding.exports = Object.freeze(bindings);
 

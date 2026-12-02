@@ -149,19 +149,14 @@ fn starting() -> std::sync::MutexGuard<'static, HashMap<u64, Startup>> {
 
 fn binding() -> kotoconn_node::Binding {
     unsafe extern "C" fn register(env: *mut c_void, exports: *mut c_void) -> *mut c_void {
-        // SAFETY: Node.js calls this with the environment and exports object of the
-        // module it is loading, as `napi_register_module_v1` expects. It registers the
-        // native classes.
-        let exports =
-            unsafe { napi::bindgen_prelude::napi_register_module_v1(env.cast(), exports.cast()) };
         let env = Env::from_raw(env.cast());
-        // SAFETY: `exports` is the module's exports object in the current handle scope.
-        let object = unsafe { Object::from_napi_value(env.raw(), exports) };
+        // SAFETY: Node.js calls this with the module's exports object in the current handle scope.
+        let object = unsafe { Object::from_napi_value(env.raw(), exports.cast()) };
         let added = object.and_then(|mut object| add(&env, &mut object, "start", start));
         if let Err(error) = added {
             let _ = env.throw_error(&error.reason, None);
         }
-        exports.cast()
+        exports
     }
 
     kotoconn_node::Binding {
@@ -192,8 +187,10 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
         make_duration: crate::convert::property(env, &options, "makeDuration")?,
     };
     let executor = Executor::new(env)?;
+    let (classes, resources) = crate::native::register_classes(env)?;
     let host = Rc::new(Host::new(
         startup.resources,
+        classes,
         startup.runtime,
         executor.clone(),
         bootstrap,
@@ -282,6 +279,7 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     started.set_named_property("exports", exports)?;
     started.set_named_property("daemon", daemon)?;
     started.set_named_property("internal", internal)?;
+    started.set_named_property("resources", resources)?;
 
     startup.executor.send_replace(Some(executor));
     Ok(started.into_unknown(env)?.raw())

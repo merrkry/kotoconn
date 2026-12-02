@@ -19,16 +19,16 @@ def policy_options(kind: str, outbound: bool = False, obfuscated: bool = False):
     values = {"password": PASSWORD}
     if outbound:
         values.update(
-            server_name="hysteria.test",
-            ca_certificate=(FIXTURES / "cert.pem").read_text(),
+            serverName="hysteria.test",
+            caCertificate=(FIXTURES / "cert.pem").read_text(),
         )
     else:
         values.update(
             certificate=(FIXTURES / "cert.pem").read_text(),
-            private_key=(FIXTURES / "key.pem").read_text(),
+            privateKey=(FIXTURES / "key.pem").read_text(),
         )
     if obfuscated:
-        values["obfs_password"] = OBFS
+        values["obfsPassword"] = OBFS
     return ", " + ", ".join(
         f"{key}: {json.dumps(value)}" for key, value in values.items()
     )

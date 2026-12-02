@@ -30,7 +30,7 @@ pub(crate) struct NoResolver;
 
 impl Resolver for NoResolver {
     fn resolve(&self, name: String) -> BoxFuture<'_, Result<Vec<IpAddr>>> {
-        Box::pin(async move { anyhow::bail!("no resolve_server configured for {name}") })
+        Box::pin(async move { anyhow::bail!("no resolveServer configured for {name}") })
     }
 }
 

@@ -1,8 +1,7 @@
 use crate::{DnsPolicy, Endpoint, OutboundId};
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
-#[ts(rename = "Decision")]
-#[ts(type = "{ readonly __brand: unique symbol }")]
+#[ts(rename = "Decision", type = "Decision")]
 pub enum RouteDecision {
     ForwardTcp {
         outbound: OutboundId,
