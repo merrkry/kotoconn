@@ -69,9 +69,20 @@ def distribution(histograms: list[dict[str, list[tuple[int, int]]]]):
     return result
 
 
+def measurement_seconds(result: dict[str, Any]) -> float:
+    """Return the active workload window, excluding post-loss idle drain."""
+    wall = float(result["wall_seconds"])
+    active = result.get("active_seconds")
+    seconds = result.get("seconds")
+    if active is None or seconds is None:
+        return wall
+    idle_drain = max(0.0, float(seconds) - float(active))
+    return max(float(active), wall - idle_drain)
+
+
 def metrics(result: dict[str, Any]):
     flows = result["flows"]
-    wall = result["wall_seconds"]
+    window = measurement_seconds(result)
     totals = {
         field: sum(flow[field] for flow in flows)
         for field in (
@@ -95,9 +106,11 @@ def metrics(result: dict[str, Any]):
     )
     result = {
         "totals": totals,
-        "confirmed_bidirectional_bytes_per_second": delivered / wall,
-        "operations_per_second": totals["operations"] / wall,
-        "connections_per_second": totals["connections"] / wall,
+        "measurement_seconds": window,
+        "confirmed_bidirectional_bytes": delivered,
+        "confirmed_bidirectional_bytes_per_second": delivered / window,
+        "operations_per_second": totals["operations"] / window,
+        "connections_per_second": totals["connections"] / window,
         "latency_by_kind": {
             kind: distribution(
                 [flow["latency_us"] for flow in flows if flow["kind"] == kind]
@@ -116,6 +129,7 @@ def metrics(result: dict[str, Any]):
 
 
 def resource_metrics(result: dict[str, Any]):
+    window = measurement_seconds(result)
     metrics = {}
     for name in ("daemon", "generator"):
         before = result["resources"]["before"][name]
@@ -130,7 +144,7 @@ def resource_metrics(result: dict[str, Any]):
         ]
         metrics[name] = {
             "cpu_seconds": cpu,
-            "cpu_cores": cpu / result["wall_seconds"],
+            "cpu_cores": cpu / window,
             "observed_peak_rss_bytes": max(sample["rss_bytes"] for sample in observed),
             "rss_before": before["rss_bytes"],
             "rss_after": after["rss_bytes"],

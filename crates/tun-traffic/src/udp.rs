@@ -218,6 +218,7 @@ async fn receive_paced(
                     verify_packet(&bytes[..size], args, flow, sequence),
                     "paced UDP payload differs: flow={flow} sequence={sequence}"
                 );
+                stats.completed_at = Some(at);
                 match seen.entry(sequence) {
                     Entry::Occupied(_) => stats.duplicates += 1,
                     Entry::Vacant(entry) => {
@@ -256,11 +257,19 @@ async fn paced(args: &Args, flow: u64) -> Result<Stats> {
             timestamps.push((planned, actual));
             sequence += 1;
         }
+        let sent_finished = Instant::now();
         finished.send(Some(sequence))?;
-        Ok::<_, anyhow::Error>(timestamps)
+        Ok::<_, anyhow::Error>((timestamps, sent_finished))
     };
     let receive = receive_paced(args, flow, &socket, finishing);
-    let (timestamps, (received, mut stats)) = tokio::try_join!(send, receive)?;
+    let ((timestamps, sent_finished), (received, mut stats)) = tokio::try_join!(send, receive)?;
+    // Count setup, offered-load sending, and real reply drain up to the last
+    // verified packet, but exclude post-loss idle waiting for the drain timeout.
+    stats.completed_at = Some(
+        stats
+            .completed_at
+            .map_or(sent_finished, |last| last.max(sent_finished)),
+    );
     stats.connections = 1;
     for (sequence, at) in &received {
         let &(planned, actual) = timestamps
@@ -433,10 +442,60 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
+        let finished = Instant::now();
         assert_eq!(received.len(), 2);
         assert!(received.contains_key(&0));
         assert!(received.contains_key(&2));
         assert_eq!(stats.duplicates, 1);
         assert_eq!(stats.reordered, 1);
+        let completed_at = stats.completed_at.unwrap();
+        assert!(completed_at >= *received.values().max().unwrap());
+        assert!(finished.duration_since(completed_at) >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn paced_completed_at_excludes_idle_drain_after_loss() {
+        let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut args = Args::try_parse_from([
+            "traffic",
+            "--source",
+            "127.0.0.1",
+            "--target",
+            "127.0.0.1",
+            "--protocol",
+            "udp",
+            "--rounds",
+            "4",
+            "--rate",
+            "1000",
+            "--allow-loss",
+        ])
+        .unwrap();
+        args.port = echo.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let mut bytes = vec![0; 65536];
+            for _ in 0..4 {
+                let (size, peer) = echo.recv_from(&mut bytes).await.unwrap();
+                let sequence = u64::from_be_bytes(bytes[8..16].try_into().unwrap());
+                if sequence != 2 {
+                    assert_eq!(echo.send_to(&bytes[..size], peer).await.unwrap(), size);
+                }
+            }
+        });
+
+        let started = Instant::now();
+        let stats = tokio::time::timeout(Duration::from_secs(5), run(&args, 0))
+            .await
+            .unwrap()
+            .unwrap();
+        let finished = Instant::now();
+        server.await.unwrap();
+
+        assert_eq!(stats.sent_datagrams, 4);
+        assert_eq!(stats.received_datagrams, 3);
+        let completed_at = stats.completed_at.unwrap();
+        assert!(completed_at >= started);
+        assert!(finished.duration_since(completed_at) >= Duration::from_secs(1));
     }
 }
