@@ -169,9 +169,10 @@ impl Lease {
         false
     }
 
-    pub fn complete(&self, now: Instant) {
+    pub fn complete(&self, bytes: usize, now: Instant) {
+        debug_assert!(bytes <= self.bytes);
         let mut capacity = self.limits.lock();
-        capacity.complete(self.bytes, now);
+        capacity.complete(bytes.min(self.bytes), now);
         self.limits.sync_target(&mut capacity, now);
     }
 }

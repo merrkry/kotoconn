@@ -1104,7 +1104,7 @@ fn reassembly_allowance_decays_after_idle_interval() {
         limits
             .reserve(initial, end_of_epoch)
             .unwrap()
-            .complete(end_of_epoch);
+            .complete(initial, end_of_epoch);
     }
     let next_epoch = end_of_epoch + interval;
     assert!(!limits.needs_headroom(next_epoch));
@@ -1156,4 +1156,39 @@ fn idle_reassembly_releases_shared_storage_on_expiry_or_pressure() {
             assert_eq!(completed.unwrap().udp().unwrap().1, [9; 2500]);
         }
     }
+}
+
+#[test]
+fn reassembly_learns_allowance_from_assembled_bytes_not_hints() {
+    let admits_200k = |protocol: IpProtocol, first_len: usize, udp_len: Option<u16>| {
+        let limits = packet::ReassemblyLimits::new(64 * 1024);
+        let mut decoder = Decoder::new(limits.clone());
+        let t1 = Instant::now() + kotoconn_protocol::queue::FEEDBACK_INTERVAL;
+        for id in 0..1000u32 {
+            let mut first = vec![1u8; first_len];
+            if let Some(udp_len) = udp_len {
+                first[4..6].copy_from_slice(&udp_len.to_be_bytes());
+            } else {
+                // Valid 20-byte TCP header (data offset = 5) for IPv6 first-fragment check.
+                first[12] = 5 << 4;
+            }
+            assert!(
+                decoder
+                    .decode(&ipv6_fragment(&first, protocol, 0, true, id), t1)
+                    .is_none()
+            );
+            assert!(
+                decoder
+                    .decode(&ipv6_fragment(&[2; 16], protocol, first_len, false, id), t1)
+                    .is_some()
+            );
+        }
+        let t2 = t1 + kotoconn_protocol::queue::FEEDBACK_INTERVAL;
+        limits.reserve(200 * 1024, t2).is_some()
+    };
+    assert!(!admits_200k(IpProtocol::Udp, 1232, Some(1248)));
+    assert!(!admits_200k(IpProtocol::Udp, 1232, Some(9856)));
+    // Fragmented TCP uses power-of-two growth (2048 -> 4096) on the second chunk;
+    // completion must still teach only the assembled ~2064 bytes, not 4096.
+    assert!(!admits_200k(IpProtocol::Tcp, 2048, None));
 }
