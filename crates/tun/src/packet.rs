@@ -51,11 +51,16 @@ impl Packet<'_> {
 
     pub fn tcp_with_checksum(&self, verified: bool) -> Option<(FlowKey, TcpRepr<'_>)> {
         let packet = TcpPacket::new_checked(&self.payload[..]).ok()?;
+        if !verified
+            && !crate::checksum::verify_tcp(&packet, &self.ip.src_addr(), &self.ip.dst_addr())
+        {
+            return None;
+        }
         let repr = TcpRepr::parse(
             &packet,
             &self.ip.src_addr(),
             &self.ip.dst_addr(),
-            &checksums(verified),
+            &no_transport_checksum(),
         )
         .ok()?;
         Some((self.flow(repr.src_port, repr.dst_port)?, repr))
@@ -68,16 +73,16 @@ impl Packet<'_> {
 
     pub fn udp_with_checksum(&self, verified: bool) -> Option<(FlowKey, &[u8])> {
         let packet = UdpPacket::new_checked(&self.payload[..]).ok()?;
-        // smoltcp 0.14's verify_checksum accepts zero for both address families.
-        // RFC 8200 section 8.1 forbids it for ordinary UDP over IPv6.
-        if !verified && matches!(self.ip, IpRepr::Ipv6(_)) && packet.checksum() == 0 {
+        if !verified
+            && !crate::checksum::verify_udp(&packet, &self.ip.src_addr(), &self.ip.dst_addr())
+        {
             return None;
         }
         UdpRepr::parse(
             &packet,
             &self.ip.src_addr(),
             &self.ip.dst_addr(),
-            &checksums(verified),
+            &no_transport_checksum(),
         )
         .ok()?;
         // The IP payload may contain padding, but the UDP length defines the datagram.
@@ -95,12 +100,10 @@ impl Packet<'_> {
     }
 }
 
-fn checksums(verified: bool) -> ChecksumCapabilities {
+fn no_transport_checksum() -> ChecksumCapabilities {
     let mut caps = ChecksumCapabilities::default();
-    if verified {
-        caps.tcp = smoltcp::phy::Checksum::None;
-        caps.udp = smoltcp::phy::Checksum::None;
-    }
+    caps.tcp = smoltcp::phy::Checksum::None;
+    caps.udp = smoltcp::phy::Checksum::None;
     caps
 }
 
@@ -494,7 +497,6 @@ impl Decoder {
             self.fragments.remove(&key);
             return None;
         }
-        assembly.data.resize(length, 0);
 
         if assembly.ranges.add(offset, data.len()).is_err() {
             assembly.poison();
@@ -504,11 +506,24 @@ impl Decoder {
             assembly.total = Some(end);
         }
 
-        // SAFETY: The validated fragment fits the resized buffer, and end was
-        // computed from this offset and this exact fragment's length.
-        debug_assert!(offset <= end && end <= assembly.data.len());
-        debug_assert_eq!(end - offset, data.len());
-        assembly.data[offset..end].copy_from_slice(data);
+        // SAFETY: `reserve_exact` and the lease check above already budgeted
+        // `capacity >= length` where `length = max(len, end)` and `end = offset + data.len()`,
+        // so appending or resizing up to `length` cannot reallocate past the lease,
+        // and `offset..end` lies within the initialized slice on the overwrite branch.
+        debug_assert!(assembly.data.capacity() >= length);
+        if offset == assembly.data.len() {
+            assembly.data.extend_from_slice(data);
+        } else if offset > assembly.data.len() {
+            assembly.data.resize(offset, 0);
+            assembly.data.extend_from_slice(data);
+        } else {
+            if length > assembly.data.len() {
+                assembly.data.resize(length, 0);
+            }
+            debug_assert!(offset <= end && end <= assembly.data.len());
+            debug_assert_eq!(end - offset, data.len());
+            assembly.data[offset..end].copy_from_slice(data);
+        }
         if assembly.total != Some(assembly.ranges.peek_front()) {
             return None;
         }

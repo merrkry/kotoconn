@@ -64,14 +64,24 @@ pub async fn serve(
     Ok((server, receive_buffer))
 }
 
-fn packet(args: &Args, flow: u64, sequence: u64, size: usize) -> Vec<u8> {
-    let mut bytes = vec![0; size];
-    payload::fill(&mut bytes, args.seed, flow, sequence, 0, 0);
-    if size >= 16 {
+fn fill_packet(bytes: &mut [u8], args: &Args, flow: u64, sequence: u64) {
+    if bytes.len() >= 16 {
         bytes[..8].copy_from_slice(&flow.to_be_bytes());
         bytes[8..16].copy_from_slice(&sequence.to_be_bytes());
+        payload::fill(&mut bytes[16..], args.seed, flow, sequence, 0, 16);
+    } else {
+        payload::fill(bytes, args.seed, flow, sequence, 0, 0);
     }
-    bytes
+}
+
+fn verify_packet(bytes: &[u8], args: &Args, flow: u64, sequence: u64) -> bool {
+    if bytes.len() >= 16 {
+        bytes[..8] == flow.to_be_bytes()
+            && bytes[8..16] == sequence.to_be_bytes()
+            && payload::verify(&bytes[16..], args.seed, flow, sequence, 0, 16)
+    } else {
+        payload::verify(bytes, args.seed, flow, sequence, 0, 0)
+    }
 }
 
 async fn connect(
@@ -118,6 +128,7 @@ pub async fn run(args: &Args, flow: u64) -> Result<Stats> {
     } else {
         vec![args.datagram_bytes]
     };
+    let mut send_buf = vec![0; 65536];
     let mut received = vec![0; 65536];
     let started = Instant::now();
     let mut sequence = 0;
@@ -138,9 +149,10 @@ pub async fn run(args: &Args, flow: u64) -> Result<Stats> {
         }
 
         for &size in &sizes {
-            let bytes = packet(args, flow, sequence, size);
+            let bytes = &mut send_buf[..size];
+            fill_packet(bytes, args, flow, sequence);
             let sent = Instant::now();
-            ensure!(socket.send(&bytes).await? == size, "partial UDP send");
+            ensure!(socket.send(bytes).await? == size, "partial UDP send");
             let count = tokio::time::timeout(
                 Duration::from_secs(args.timeout),
                 socket.recv(&mut received),
@@ -150,7 +162,7 @@ pub async fn run(args: &Args, flow: u64) -> Result<Stats> {
                 format!("UDP reply deadline: flow={flow} sequence={sequence} size={size}")
             })??;
             ensure!(
-                received[..count] == bytes,
+                received[..count] == *bytes,
                 "UDP payload differs: flow={flow} sequence={sequence} size={size}"
             );
 
@@ -203,7 +215,7 @@ async fn receive_paced(
                 ensure!(size == args.datagram_bytes, "paced UDP length differs");
                 let sequence = u64::from_be_bytes(bytes[8..16].try_into()?);
                 ensure!(
-                    bytes[..size] == packet(args, flow, sequence, size),
+                    verify_packet(&bytes[..size], args, flow, sequence),
                     "paced UDP payload differs: flow={flow} sequence={sequence}"
                 );
                 match seen.entry(sequence) {
@@ -230,11 +242,12 @@ async fn paced(args: &Args, flow: u64) -> Result<Stats> {
     let (finished, finishing) = watch::channel(None);
     let send = async {
         let mut timestamps = Vec::new();
+        let mut bytes = vec![0; args.datagram_bytes];
         let mut sequence = 0;
         while args.more(sequence, started) {
             let planned = started + Duration::from_secs_f64(sequence as f64 / args.rate as f64);
             tokio::time::sleep_until(planned).await;
-            let bytes = packet(args, flow, sequence, args.datagram_bytes);
+            fill_packet(&mut bytes, args, flow, sequence);
             let actual = Instant::now();
             ensure!(
                 socket.send(&bytes).await? == bytes.len(),
@@ -402,12 +415,11 @@ mod tests {
                 .unwrap();
         let receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut bytes = vec![0; args.datagram_bytes];
         for sequence in [2, 0, 0] {
+            fill_packet(&mut bytes, &args, 7, sequence);
             sender
-                .send_to(
-                    &packet(&args, 7, sequence, args.datagram_bytes),
-                    receiver.local_addr().unwrap(),
-                )
+                .send_to(&bytes, receiver.local_addr().unwrap())
                 .await
                 .unwrap();
         }

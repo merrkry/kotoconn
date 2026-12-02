@@ -8,6 +8,7 @@ publish.workspace = true
 anyhow.workspace = true
 blake2.workspace = true
 bytes.workspace = true
+fearless_simd.workspace = true
 futures-util.workspace = true
 h3.workspace = true
 h3-quinn.workspace = true

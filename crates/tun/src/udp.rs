@@ -121,18 +121,22 @@ impl Encoder {
             64,
         );
         if ip.buffer_len() <= self.mtu {
+            let mut no_udp_checksum = ChecksumCapabilities::default();
+            no_udp_checksum.udp = smoltcp::phy::Checksum::None;
             let (_, bytes) = self.arena.encode(ip.buffer_len(), |bytes| {
                 let (header, body) = bytes.split_at_mut(ip.header_len());
                 ip.emit(header, &ChecksumCapabilities::default());
                 // SAFETY: The arena allocated the IP header, UDP header and complete payload.
+                let mut packet = UdpPacket::new_unchecked(body);
                 udp.emit(
-                    &mut UdpPacket::new_unchecked(body),
+                    &mut packet,
                     &source_ip,
                     &destination_ip,
                     payload.len(),
                     |bytes| bytes.copy_from_slice(payload),
-                    &ChecksumCapabilities::default(),
+                    &no_udp_checksum,
                 );
+                crate::checksum::fill_udp(&mut packet, &source_ip, &destination_ip);
             });
             return Some(vec![bytes]);
         }
@@ -149,8 +153,8 @@ impl Encoder {
         transport.set_len(length as u16);
         let sum = !checksum::combine(&[
             checksum::pseudo_header(&source_ip, &destination_ip, IpProtocol::Udp, length as u32),
-            checksum::data(transport.as_ref()),
-            checksum::data(payload),
+            crate::checksum::data(transport.as_ref()),
+            crate::checksum::data(payload),
         ]);
         transport.set_checksum(if sum == 0 { 0xffff } else { sum });
         if let IpRepr::Ipv4(mut repr) = ip {

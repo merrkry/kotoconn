@@ -1,5 +1,6 @@
 use blake2::{Blake2b, Digest, digest::consts::U32};
 use bytes::Bytes;
+use fearless_simd::{Level, Simd, dispatch, prelude::*};
 use kotoconn_protocol::{Datagram, Endpoint, Packet, from_server, queue};
 use quinn::{
     AsyncUdpSocket, UdpPoller,
@@ -142,11 +143,13 @@ impl AsyncUdpSocket for CarrierSocket {
     }
 }
 
-/// Salamander wraps QUIC datagrams; BLAKE2b is supplied by RustCrypto.
+/// Salamander wraps QUIC datagrams; BLAKE2b is supplied by RustCrypto and XOR
+/// masking uses runtime SIMD dispatch.
 #[derive(Debug)]
 pub struct Salamander {
     inner: Arc<dyn AsyncUdpSocket>,
     password: Vec<u8>,
+    level: Level,
     send_buffer: Mutex<Vec<u8>>,
     receive_buffer: Mutex<Vec<u8>>,
 }
@@ -154,24 +157,85 @@ pub struct Salamander {
 impl Salamander {
     pub fn wrap(inner: Arc<dyn AsyncUdpSocket>, password: Option<&str>) -> Arc<dyn AsyncUdpSocket> {
         match password {
-            Some(password) => Arc::new(Self {
-                inner,
-                password: password.as_bytes().to_vec(),
-                send_buffer: Mutex::new(Vec::new()),
-                receive_buffer: Mutex::new(Vec::new()),
-            }),
+            Some(password) => Arc::new(Self::new(inner, password.as_bytes())),
             None => inner,
         }
     }
 
-    fn mask(&self, salt: &[u8], payload: &mut [u8]) {
+    fn new(inner: Arc<dyn AsyncUdpSocket>, password: &[u8]) -> Self {
+        Self {
+            inner,
+            password: password.to_vec(),
+            level: Level::new(),
+            send_buffer: Mutex::new(Vec::new()),
+            receive_buffer: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn digest(&self, salt: &[u8]) -> [u8; 32] {
         let mut hash = Blake2b::<U32>::new();
         hash.update(&self.password);
         hash.update(salt);
-        let digest = hash.finalize();
-        for (index, byte) in payload.iter_mut().enumerate() {
-            *byte ^= digest[index % digest.len()];
-        }
+        hash.finalize().into()
+    }
+}
+
+fn xor_copy(level: Level, dst: &mut [u8], src: &[u8], mask: &[u8; 32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    if src.len() < 32 {
+        xor_copy_tail(dst, src, mask);
+        return;
+    }
+    dispatch!(level, simd => xor_copy_simd(simd, dst, src, mask));
+}
+
+fn xor_copy_simd<S: Simd>(simd: S, dst: &mut [u8], src: &[u8], mask: &[u8; 32]) {
+    simd.vectorize(
+        #[inline(always)]
+        || match S::u8s::LEN {
+            64 => {
+                let mut tiled = [0u8; 64];
+                tiled[..32].copy_from_slice(mask);
+                tiled[32..].copy_from_slice(mask);
+                let key = S::u8s::from_slice(simd, &tiled);
+                let (dst_chunks, dst_rem) = dst.as_chunks_mut::<64>();
+                let (src_chunks, src_rem) = src.as_chunks::<64>();
+                for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+                    (S::u8s::from_slice(simd, s) ^ key).store_slice(d);
+                }
+                xor_copy_tail(dst_rem, src_rem, mask);
+            }
+            32 => {
+                let key = S::u8s::from_slice(simd, mask);
+                let (dst_chunks, dst_rem) = dst.as_chunks_mut::<32>();
+                let (src_chunks, src_rem) = src.as_chunks::<32>();
+                for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+                    (S::u8s::from_slice(simd, s) ^ key).store_slice(d);
+                }
+                xor_copy_tail(dst_rem, src_rem, mask);
+            }
+            16 => {
+                let key0 = S::u8s::from_slice(simd, &mask[..16]);
+                let key1 = S::u8s::from_slice(simd, &mask[16..]);
+                let (dst_chunks, dst_rem) = dst.as_chunks_mut::<32>();
+                let (src_chunks, src_rem) = src.as_chunks::<32>();
+                for (d, s) in dst_chunks.iter_mut().zip(src_chunks) {
+                    let (d0, d1) = d.split_at_mut(16);
+                    let (s0, s1) = s.split_at(16);
+                    (S::u8s::from_slice(simd, s0) ^ key0).store_slice(d0);
+                    (S::u8s::from_slice(simd, s1) ^ key1).store_slice(d1);
+                }
+                xor_copy_tail(dst_rem, src_rem, mask);
+            }
+            _ => xor_copy_tail(dst, src, mask),
+        },
+    );
+}
+
+#[inline(always)]
+fn xor_copy_tail(dst: &mut [u8], src: &[u8], mask: &[u8; 32]) {
+    for (index, (out, &byte)) in dst.iter_mut().zip(src).enumerate() {
+        *out = byte ^ mask[index & 31];
     }
 }
 
@@ -183,17 +247,19 @@ impl AsyncUdpSocket for Salamander {
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         debug_assert!(transmit.segment_size.is_none());
         let salt: [u8; 8] = rand::random();
+        let mask = self.digest(&salt);
         let mut bytes = self
             .send_buffer
             .lock()
             .map_err(|_| io::Error::other("Salamander send buffer poisoned"))?;
-        bytes.clear();
-        bytes.reserve(transmit.contents.len() + 8);
-        bytes.extend_from_slice(&salt);
-        bytes.extend_from_slice(transmit.contents);
-        self.mask(&salt, &mut bytes[8..]);
+        let total = transmit.contents.len() + 8;
+        if bytes.len() < total {
+            bytes.resize(total, 0);
+        }
+        bytes[..8].copy_from_slice(&salt);
+        xor_copy(self.level, &mut bytes[8..total], transmit.contents, &mask);
         self.inner.try_send(&Transmit {
-            contents: &bytes,
+            contents: &bytes[..total],
             segment_size: None,
             ..*transmit
         })
@@ -231,9 +297,9 @@ impl AsyncUdpSocket for Salamander {
             if info.len < 8 || info.len > buffer.len() || info.stride < info.len {
                 continue;
             }
-            let (salt, payload) = buffer[..info.len].split_at_mut(8);
-            self.mask(salt, payload);
-            bufs[0][..payload.len()].copy_from_slice(payload);
+            let (salt, payload) = buffer[..info.len].split_at(8);
+            let mask = self.digest(salt);
+            xor_copy(self.level, &mut bufs[0][..payload.len()], payload, &mask);
             meta[0] = RecvMeta {
                 len: payload.len(),
                 stride: payload.len(),
@@ -257,17 +323,16 @@ mod tests {
     #[test]
     fn salamander_matches_blake2b_256_vector() {
         let (transport, _peer) = kotoconn_protocol::packet_pair(kotoconn_protocol::Scope::new());
-        let socket = Salamander {
-            inner: Arc::new(CarrierSocket::new(
+        let socket = Salamander::new(
+            Arc::new(CarrierSocket::new(
                 transport,
                 kotoconn_protocol::target("127.0.0.1:443".parse().unwrap()),
             )),
-            password: b"password".to_vec(),
-            send_buffer: Mutex::new(Vec::new()),
-            receive_buffer: Mutex::new(Vec::new()),
-        };
+            b"password",
+        );
+        let mask = socket.digest(b"12345678");
         let mut payload = [0; 32];
-        socket.mask(b"12345678", &mut payload);
+        xor_copy(socket.level, &mut payload, &[0; 32], &mask);
         // Python hashlib.blake2b(b"password12345678", digest_size=32).
         assert_eq!(
             payload,
@@ -276,6 +341,19 @@ mod tests {
                 207, 10, 97, 201, 97, 20, 120, 18, 38, 105, 109, 106, 208
             ]
         );
+
+        // Verify repeating mask across vector boundaries and unaligned tails.
+        for length in [0, 1, 15, 16, 31, 32, 33, 63, 64, 65, 95, 96, 129, 1200] {
+            let input: Vec<u8> = (0..length).map(|index| (index * 37) as u8).collect();
+            let mut output = vec![0; length];
+            xor_copy(socket.level, &mut output, &input, &mask);
+            let expected: Vec<u8> = input
+                .iter()
+                .enumerate()
+                .map(|(index, &byte)| byte ^ mask[index % 32])
+                .collect();
+            assert_eq!(output, expected, "length={length}");
+        }
     }
 
     #[tokio::test]
@@ -283,15 +361,13 @@ mod tests {
         let scope = kotoconn_protocol::Scope::new();
         let (transport, mut peer) = kotoconn_protocol::packet_pair(scope);
         let address = "127.0.0.1:443".parse().unwrap();
-        let socket = Salamander {
-            inner: Arc::new(CarrierSocket::new(
+        let socket = Salamander::new(
+            Arc::new(CarrierSocket::new(
                 transport,
                 kotoconn_protocol::target(address),
             )),
-            password: b"password".to_vec(),
-            send_buffer: Mutex::new(Vec::new()),
-            receive_buffer: Mutex::new(Vec::new()),
-        };
+            b"password",
+        );
         let mut output = [0; 1200];
         let mut meta = [RecvMeta::default()];
         let mut receive = Box::pin(std::future::poll_fn(|cx| {

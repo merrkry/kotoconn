@@ -62,13 +62,11 @@ async fn receive(
     key: (u64, u64, u64, u64),
 ) -> Result<()> {
     let mut bytes = vec![0; 65536];
-    let mut expected = vec![0; 65536];
     for offset in (0..size).step_by(bytes.len()) {
         let count = bytes.len().min(size - offset);
         reader.read_exact(&mut bytes[..count]).await?;
-        payload::fill(&mut expected[..count], key.0, key.1, key.2, key.3, offset);
         ensure!(
-            bytes[..count] == expected[..count],
+            payload::verify(&bytes[..count], key.0, key.1, key.2, key.3, offset),
             "TCP corrupt payload: flow={} sequence={} direction={} offset={offset}",
             key.1,
             key.2,

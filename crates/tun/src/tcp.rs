@@ -796,7 +796,11 @@ fn emit_scattered(
                 tcp[at..at + part.len()].copy_from_slice(part);
                 at += part.len();
             }
-            TcpPacket::new_unchecked(tcp).fill_checksum(&ip.src_addr(), &ip.dst_addr());
+            crate::checksum::fill_tcp(
+                &mut TcpPacket::new_unchecked(tcp),
+                &ip.src_addr(),
+                &ip.dst_addr(),
+            );
         }
     });
     permit.send(match segment_size {
@@ -823,16 +827,10 @@ fn emit(
         let (header, payload) = bytes.split_at_mut(ip.header_len());
         ip.emit(header, &ChecksumCapabilities::default());
         let mut checksums = ChecksumCapabilities::default();
-        if segment_size.is_some() {
-            checksums.tcp = smoltcp::phy::Checksum::Rx;
-        }
+        checksums.tcp = smoltcp::phy::Checksum::Rx;
         // SAFETY: The arena allocated the complete IP/TCP packet length.
-        repr.emit(
-            &mut TcpPacket::new_unchecked(&mut *payload),
-            &ip.src_addr(),
-            &ip.dst_addr(),
-            &checksums,
-        );
+        let mut tcp = TcpPacket::new_unchecked(&mut *payload);
+        repr.emit(&mut tcp, &ip.src_addr(), &ip.dst_addr(), &checksums);
         if segment_size.is_some() {
             // CHECKSUM_PARTIAL carries the folded pseudo-header sum, without
             // complement. Linux completes the TCP checksum and segmentation.
@@ -842,7 +840,9 @@ fn emit(
                 IpProtocol::Tcp,
                 repr.buffer_len() as u32,
             );
-            TcpPacket::new_unchecked(payload).set_checksum(seed);
+            tcp.set_checksum(seed);
+        } else {
+            crate::checksum::fill_tcp(&mut tcp, &ip.src_addr(), &ip.dst_addr());
         }
     });
     permit.send(match segment_size {
