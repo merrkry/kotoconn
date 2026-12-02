@@ -15,14 +15,14 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// Upstream issue: <https://github.com/shadowsocks/shadowsocks-rust/issues/2175>.
 pub(super) struct Buffered<S> {
     stream: S,
-    pending: Option<Vec<u8>>,
+    pending: Vec<u8>,
 }
 
 impl<S> Buffered<S> {
     pub(super) fn new(stream: S) -> Self {
         Self {
             stream,
-            pending: None,
+            pending: Vec::new(),
         }
     }
 }
@@ -44,32 +44,34 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Buffered<S> {
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let input = match &this.pending {
-            Some(pending) => {
-                if !data.starts_with(pending) {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Shadowsocks write retry changed its pending prefix",
-                    )));
-                }
-                pending.as_slice()
+        if this.pending.is_empty() && data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        if !this.pending.is_empty() {
+            if !data.starts_with(&this.pending) {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Shadowsocks write retry changed its pending prefix",
+                )));
             }
-            // Stay below the crypto library's maximum plaintext frame size,
-            // and bound the allocation needed only when a write is pending.
-            None => &data[..data.len().min(8192)],
-        };
+            return match Pin::new(&mut this.stream).poll_write(cx, &this.pending) {
+                Poll::Pending => Poll::Pending,
+                result => {
+                    this.pending.clear();
+                    result
+                }
+            };
+        }
 
+        // Stay below the crypto library's maximum plaintext frame size,
+        // and bound the allocation needed only when a write is pending.
+        let input = &data[..data.len().min(8192)];
         match Pin::new(&mut this.stream).poll_write(cx, input) {
             Poll::Pending => {
-                if this.pending.is_none() {
-                    this.pending = Some(input.to_vec());
-                }
+                this.pending.extend_from_slice(input);
                 Poll::Pending
             }
-            result => {
-                this.pending = None;
-                result
-            }
+            result => result,
         }
     }
 

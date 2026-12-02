@@ -7,10 +7,13 @@ use shadowsocks::relay::{
     udprelay::crypto_io::{decrypt_client_payload, encrypt_server_payload},
 };
 use shadowsocks_service::net::packet_window::PacketWindowFilter;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     net::{TcpListener, UdpSocket},
-    sync::mpsc,
     time::{Instant, timeout},
 };
 
@@ -91,26 +94,88 @@ impl Drop for Association {
     }
 }
 
+#[derive(Default)]
+struct Associations {
+    entries: HashMap<u64, Association>,
+    activity: BTreeSet<(Instant, u64)>,
+}
+
+impl Associations {
+    fn insert(&mut self, id: u64, association: Association) {
+        self.remove(id);
+        self.activity.insert((association.active, id));
+        self.entries.insert(id, association);
+    }
+
+    fn remove(&mut self, id: u64) {
+        if let Some(association) = self.entries.remove(&id) {
+            let removed = self.activity.remove(&(association.active, id));
+            debug_assert!(removed);
+        }
+    }
+
+    fn touch(&mut self, id: u64, now: Instant) {
+        // SAFETY: The single UDP loop touches an association only after verifying presence.
+        let association = self.entries.get_mut(&id).expect("active association");
+        let removed = self.activity.remove(&(association.active, id));
+        debug_assert!(removed);
+        association.active = now;
+        self.activity.insert((now, id));
+    }
+
+    fn next_expiry(&self, retention: Duration) -> Option<Instant> {
+        self.activity.first().map(|(active, _)| *active + retention)
+    }
+
+    fn expire(&mut self, retention: Duration) {
+        let now = Instant::now();
+        while let Some(&(active, id)) = self.activity.first() {
+            if active + retention > now {
+                break;
+            }
+            self.remove(id);
+        }
+        debug_assert_eq!(self.entries.len(), self.activity.len());
+    }
+}
+
 async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> Result<()> {
-    let mut associations = HashMap::<u64, Association>::new();
-    let (responses, mut replies) = mpsc::channel::<(u64, Packet)>(64);
+    let mut associations = Associations::default();
+    let (responses, mut replies) =
+        queue::channel(queue::INITIAL_BYTES, |(_, packet): &(u64, Packet)| {
+            packet.payload.len()
+        });
     let mut buffer = vec![0; 65536];
+    let pool = pool::Pool::shared();
     let mut reply_batch = Vec::with_capacity(32);
+    let mut wire = BytesMut::new();
 
     // Replay state must outlive short application sessions across the wire's
     // timestamp acceptance window. Application idle expiry remains in the daemon.
     let retention = context.udp_idle_timeout.max(Duration::from_secs(60));
     loop {
-        let expiry = associations.values().map(|a| a.active + retention).min();
+        let expiry = associations.next_expiry(retention);
         tokio::select! {
             biased;
             _ = context.stopping.cancelled() => return Ok(()),
             _ = context.scope.cancelled() => return Ok(()),
             _ = async { match expiry { Some(at) => tokio::time::sleep_until(at).await, None => std::future::pending().await } } => {
-                associations.retain(|_, a| a.active + retention > Instant::now());
+                associations.expire(retention);
             }
             received = socket.recv_from(&mut buffer) => {
-                let (n, peer) = received?;
+                let (n, peer) = match received {
+                    Ok(received) => received,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::ConnectionRefused
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 let Ok((n, destination, Some(ctrl))) =
                     decrypt_client_payload(
                         &crypto.context,
@@ -124,9 +189,10 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                 };
 
                 let id = ctrl.client_session_id;
+                let now = Instant::now();
 
-                if !associations.contains_key(&id) {
-                    if associations.len() >= 4096 {
+                if !associations.entries.contains_key(&id) {
+                    if associations.entries.len() >= 4096 || ctrl.packet_id >= PACKET_LIMIT {
                         continue;
                     }
 
@@ -136,23 +202,28 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                     let handler = context.handler.clone();
                     let responses = responses.clone();
 
-                    scope.spawn(async move {
-                        let work = handler.udp(peer, connection);
-                        tokio::pin!(work);
+                    if scope
+                        .spawn(async move {
+                            let work = handler.udp(peer, connection);
+                            tokio::pin!(work);
 
-                        let mut batch = Vec::with_capacity(32);
-                        loop {
-                            tokio::select! {
-                                result = &mut work => return result,
-                                count = driver.rx.recv_many(&mut batch, 32) => {
-                                    if count == 0 { return Ok(()); }
-                                    for response in batch.drain(..) {
-                                        let _ = responses.try_send((id, response));
+                            let mut batch = Vec::with_capacity(32);
+                            loop {
+                                tokio::select! {
+                                    result = &mut work => return result,
+                                    count = driver.rx.recv_many(&mut batch, 32) => {
+                                        if count == 0 { return Ok(()); }
+                                        for response in batch.drain(..) {
+                                            let _ = responses.try_send((id, response));
+                                        }
                                     }
                                 }
                             }
-                        }
-                    })?;
+                        })
+                        .is_err()
+                    {
+                        return Ok(());
+                    }
 
                     associations.insert(
                         id,
@@ -161,7 +232,7 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                             server: rand::random(),
                             packet: 0,
                             window: PacketWindowFilter::new(),
-                            active: Instant::now(),
+                            active: now,
                             tx,
                             scope,
                         },
@@ -169,7 +240,7 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                 }
 
                 // SAFETY: This task found or inserted the association above.
-                let association = associations.get_mut(&id).expect("inserted association");
+                let association = associations.entries.get_mut(&id).expect("inserted association");
                 if !association
                     .window
                     .validate_packet_id(ctrl.packet_id, PACKET_LIMIT)
@@ -179,41 +250,45 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
 
                 // Authenticated packets permit source address migration.
                 association.peer = peer;
-                association.active = Instant::now();
-
                 let _ = association.tx.try_send(Packet {
                     target: from_address(destination),
-                    payload: buffer[..n].to_vec().into(),
+                    payload: pool.copy(&buffer[..n]),
                 });
+                associations.touch(id, now);
             }
             count = replies.recv_many(&mut reply_batch, 32) => {
                 if count == 0 { return Ok(()); }
                 for (id, packet) in reply_batch.drain(..) {
-                let Some(association) = associations.get_mut(&id) else { continue; };
-                association.packet += 1;
-                if association.packet >= PACKET_LIMIT {
-                    associations.remove(&id);
-                    continue;
-                }
+                    let Some(association) = associations.entries.get_mut(&id) else {
+                        continue;
+                    };
+                    association.packet += 1;
+                    if association.packet >= PACKET_LIMIT {
+                        associations.remove(id);
+                        continue;
+                    }
+                    let peer = association.peer;
+                    let server = association.server;
+                    let packet_id = association.packet;
 
-                let mut wire = BytesMut::new();
-                encrypt_server_payload(
-                    &crypto.context,
-                    METHOD,
-                    crypto.config.key(),
-                    &address(packet.target),
-                    &control(id, association.server, association.packet),
-                    &packet.payload,
-                    &mut wire,
-                );
+                    wire.clear();
+                    encrypt_server_payload(
+                        &crypto.context,
+                        METHOD,
+                        crypto.config.key(),
+                        &address(packet.target),
+                        &control(id, server, packet_id),
+                        &packet.payload,
+                        &mut wire,
+                    );
 
-                if wire.len() <= 65507
-                    && let Err(error) = socket.send_to(&wire, association.peer).await
-                {
-                    tracing::warn!(error = %format_args!("{error:#}"), "Shadowsocks UDP reply");
-                }
+                    if wire.len() <= 65507
+                        && let Err(error) = socket.send_to(&wire, peer).await
+                    {
+                        tracing::warn!(error = %format_args!("{error:#}"), "Shadowsocks UDP reply");
+                    }
 
-                association.active = Instant::now();
+                    associations.touch(id, Instant::now());
                 }
             }
         }

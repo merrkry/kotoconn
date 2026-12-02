@@ -38,6 +38,7 @@ impl p::OutboundAdapter for Client {
     fn tcp(&self, target: Endpoint, scope: Scope) -> BoxFuture<'_, Result<BoxStream>> {
         Box::pin(async move {
             let carrier = self.carrier.capabilities();
+            carrier.require(Capabilities::TCP)?;
             let stream = self
                 .carrier
                 .tcp_scoped(self.endpoint.target(carrier).await?, scope.clone())
@@ -48,7 +49,9 @@ impl p::OutboundAdapter for Client {
 
     fn udp(&self, _: Endpoint, scope: Scope) -> BoxFuture<'_, Result<Datagram>> {
         Box::pin(async move {
-            let endpoint = self.endpoint.target(self.carrier.capabilities()).await?;
+            let carrier = self.carrier.capabilities();
+            carrier.require(Capabilities::UDP)?;
+            let endpoint = self.endpoint.target(carrier).await?;
             let mut transport = self
                 .carrier
                 .udp_scoped(endpoint.clone(), scope.clone())
@@ -62,11 +65,15 @@ impl p::OutboundAdapter for Client {
 
                 let mut received_batch = Vec::with_capacity(32);
                 let mut outgoing_batch = Vec::with_capacity(32);
+                let mut wire = BytesMut::new();
                 loop {
                     tokio::select! {
                         count = transport.rx.recv_many(&mut received_batch, 32) => {
                             if count == 0 { return Ok(()); };
                             for received in received_batch.drain(..) {
+                            if !from_server(&endpoint, &received.target) {
+                                continue;
+                            }
                             let mut payload = Vec::from(received.payload);
                             let Ok((n, destination, Some(ctrl))) =
                                 decrypt_server_payload(
@@ -112,8 +119,7 @@ impl p::OutboundAdapter for Client {
                             packet_id += 1;
                             ensure!(packet_id < PACKET_LIMIT, "Shadowsocks packet counter exhausted");
 
-                            let mut wire = BytesMut::new();
-
+                            wire.clear();
                             encrypt_client_payload(
                                 &crypto.context,
                                 METHOD,
@@ -131,7 +137,7 @@ impl p::OutboundAdapter for Client {
 
                             let result = transport.tx.try_send(Packet {
                                 target: endpoint.clone(),
-                                payload: wire.freeze(),
+                                payload: wire.split().freeze(),
                             });
                             if matches!(
                                 result,

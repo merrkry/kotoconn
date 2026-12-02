@@ -83,6 +83,14 @@ impl AsyncRead for Encrypted {
         ready!(Pin::new(&mut this.stream).poll_read_decrypted(cx, &this.context, &mut pending))
             .map_err(io::Error::from)?;
         if pending.filled().is_empty() {
+            if let Some(nonce) = this.stream.received_request_nonce()
+                && nonce != this.stream.sent_nonce()
+            {
+                this.failed = true;
+                return Poll::Ready(Err(io::Error::other(
+                    "Shadowsocks response salt does not match request",
+                )));
+            }
             return Poll::Ready(Ok(()));
         }
         if this.stream.received_request_nonce() != Some(this.stream.sent_nonce()) {
