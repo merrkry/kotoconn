@@ -125,3 +125,37 @@ async fn maps_runtime_stack_traces_to_typescript_lines() {
         "expected stack trace mapped to TypeScript line 10, got:\n{text}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolves_relative_js_and_mjs_imports_to_sibling_typescript_files() {
+    resources::start(&[
+        ("lib/helper.ts", "export const fromTs: number = 21;"),
+        ("lib/mod.mts", "export const fromMts: number = 21;"),
+        ("lib/real.js", "export const which = 'js';"),
+        ("lib/real.ts", "export const which: string = 'ts';"),
+        (
+            "main.ts",
+            r#"
+            import { fromTs } from './lib/helper.js';
+            import { fromMts } from './lib/mod.mjs';
+            import { which } from './lib/real.js';
+            export default async function (daemon) {
+                if (fromTs + fromMts !== 42) throw Error('sibling TS fallback failed');
+                if (which !== 'js') throw Error(`existing .js should take precedence, got ${which}`);
+                await daemon.serve();
+            }
+            "#,
+        ),
+    ])
+    .await
+    .unwrap();
+
+    let missing = resources::start(&[("main.ts", "import './missing.js';")]).await;
+    assert!(
+        missing
+            .err()
+            .expect("expected missing .js without sibling .ts to fail")
+            .to_string()
+            .contains("missing.js")
+    );
+}

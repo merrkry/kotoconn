@@ -7,19 +7,45 @@ use napi::{Env, bindgen_prelude::Unknown};
 use std::time::Duration;
 use ts_rs::TS;
 
-js_string_enum!(config::SniffProtocol {
-    Http = "http",
-    Tls = "tls",
-    Quic = "quic",
-});
+macro_rules! js_string_enums {
+    ($($name:path { $($variant:ident = $text:literal),* $(,)? }),* $(,)?) => {
+        $(js_string_enum!($name { $($variant = $text),* });)*
 
-js_string_enum!(config::TransportProtocol {
-    Tcp = "tcp",
-    Udp = "udp",
-});
+        pub(crate) fn string_enum_declarations(cfg: &ts_rs::Config) -> Vec<String> {
+            vec![$(<$name as ts_rs::TS>::decl(cfg)),*]
+        }
 
-impl FromJs for config::OutboundVia {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        #[cfg(test)]
+        pub(crate) fn string_enum_specs(
+            cfg: &ts_rs::Config,
+        ) -> Vec<(&'static [&'static str], String)> {
+            vec![$(
+                (
+                    <$name as $crate::convert::JsStringEnumSpec>::js_variants(),
+                    <$name as $crate::convert::JsStringEnumSpec>::ts_decl(cfg),
+                )
+            ),*]
+        }
+    };
+}
+
+js_string_enums! {
+    config::SniffProtocol {
+        Http = "http",
+        Tls = "tls",
+        Quic = "quic",
+    },
+    config::TransportProtocol {
+        Tcp = "tcp",
+        Udp = "udp",
+    },
+}
+
+impl<'env> FromJs<'env> for config::OutboundVia {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
+        const _: fn(&config::OutboundVia) = |via| match via {
+            config::OutboundVia::Outbound(_) | config::OutboundVia::Host(_) => {}
+        };
         if let Ok(outbound) = config::OutboundId::from_js(env, value) {
             return Ok(Self::Outbound(outbound));
         }
@@ -29,8 +55,12 @@ impl FromJs for config::OutboundVia {
     }
 }
 
-impl FromJs for config::DnsUpstreamConfig {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env> FromJs<'env> for config::DnsUpstreamConfig {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
+        const _: fn(&config::DnsUpstreamConfig) = |upstream| match upstream {
+            config::DnsUpstreamConfig::Udp { server: _ }
+            | config::DnsUpstreamConfig::Tcp { server: _ } => {}
+        };
         let object = crate::convert::object(value)?;
         let protocol: String = crate::convert::property(env, &object, "protocol")?;
         match protocol.as_str() {

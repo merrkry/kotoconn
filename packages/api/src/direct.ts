@@ -10,6 +10,7 @@ import {
 import type {
   Daemon,
   HostNetworkConfig,
+  IpAddr,
   Outbound,
   ResolvePolicy,
   RoutePolicy,
@@ -54,15 +55,21 @@ export function directPassthrough(
     resolve ?? (async (name) => [ip((await lookup(name)).address)]);
   return async (scope) => {
     const outbound = scope.use(await hostDirectOutbound(daemon, directOptions));
-    return async (flow) => {
+    return (flow) => {
       if (flow.protocol === "udp") {
         // The host direct carrier needs an IP, and UDP routing cannot rewrite targets.
         return flow.destination.ip ? routeUdp(outbound) : reject();
       }
-      if (flow.destination.domain) {
-        const addresses = await resolveDomain(flow.destination.domain);
-        const address = addresses[0];
-        return address ? route(outbound, ipEndpoint(address, flow.destination.port)) : reject();
+      const domain = flow.destination.domain;
+      if (domain) {
+        const port = flow.destination.port;
+        const pick = (addresses: readonly IpAddr[]) => {
+          const address = addresses[0];
+          return address ? route(outbound, ipEndpoint(address, port)) : reject();
+        };
+        const resolved = resolveDomain(domain);
+        if (Array.isArray(resolved)) return pick(resolved);
+        return Promise.resolve(resolved).then(pick);
       }
       return route(outbound, flow.destination);
     };

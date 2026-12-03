@@ -508,3 +508,120 @@ async fn self_referencing_route_dns_decisions_are_garbage_collected() {
         assert_eq!(resp.to_vec().unwrap()[2] & 0x80, 0x80);
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn throwing_getters_in_handler_results_fail_without_unhandled_rejections() {
+    let (script, recorder) = load(&format!(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            const leaked = [];
+            process.on('unhandledRejection', (reason) => leaked.push(`rejection:${{String(reason)}}`));
+            process.on('uncaughtException', (error) => leaked.push(`exception:${{String(error)}}`));
+
+            const makeThrowingArray = (message) => {{
+                const arr = [];
+                Object.defineProperty(arr, 0, {{
+                    enumerable: true,
+                    get() {{ throw new Error(message); }},
+                }});
+                arr.length = 1;
+                return arr;
+            }};
+            const makeThrowingProxy = (message) => {{
+                const arr = new Array(1);
+                Object.setPrototypeOf(arr, new Proxy({{}}, {{
+                    get(_target, prop) {{
+                        if (prop === 'then') return undefined;
+                        throw new Error(message);
+                    }},
+                }}));
+                return arr;
+            }};
+            const makeRevokedProxy = () => {{
+                const {{ proxy, revoke }} = Proxy.revocable([], {{}});
+                revoke();
+                return proxy;
+            }};
+            const makeThrowingThen = (message) => ({{
+                get then() {{ throw new Error(message); }},
+            }});
+
+            {}
+            await daemon.serve();
+        }}
+        "#,
+        with_resolver(
+            r#"name => {
+                if (name === 'sync-array') return makeThrowingArray('sync array getter boom');
+                if (name === 'async-array') return Promise.resolve(makeThrowingArray('async array getter boom'));
+                if (name === 'sync-proxy') return makeThrowingProxy('sync proxy getter boom');
+                if (name === 'async-proxy') return Promise.resolve(makeThrowingProxy('async proxy getter boom'));
+                if (name === 'revoked-proxy') return makeRevokedProxy();
+                if (name === 'then-getter') return makeThrowingThen('then getter boom');
+                if (name === 'check-leaked') {
+                    if (leaked.length > 0) throw new Error(`leaked events: ${leaked.join('; ')}`);
+                    return [k.ip('192.0.2.1')];
+                }
+                return [];
+            }"#,
+        ),
+    ))
+    .await;
+
+    let handler = recorder.resolve_server();
+    for (name, expected) in [
+        ("sync-array", "sync array getter boom"),
+        ("async-array", "async array getter boom"),
+        ("sync-proxy", "sync proxy getter boom"),
+        ("async-proxy", "async proxy getter boom"),
+        ("revoked-proxy", "revoked"),
+        ("then-getter", "then getter boom"),
+    ] {
+        let error = script
+            .resolve(&handler, name)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(expected), "{name}: {error}");
+    }
+
+    // Subsequent normal calls still work and no unhandledRejection / uncaughtException leaked.
+    assert_eq!(
+        script.resolve(&handler, "check-leaked").await.unwrap(),
+        vec!["192.0.2.1".parse::<IpAddr>().unwrap()]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_shutdown_does_not_swallow_post_ready_crash() {
+    let (script, recorder) = load(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {
+            let trigger;
+            const gate = new Promise((resolve) => { trigger = resolve; });
+            await daemon.outbound({
+                via: k.hostNetwork({}),
+                protocol: k.directOutbound(),
+                resolveServer: () => {
+                    trigger();
+                    return [];
+                },
+            });
+            daemon.ready();
+            await gate;
+            throw new Error('post-ready crash');
+        }
+        "#,
+    )
+    .await;
+
+    script
+        .resolve(&recorder.resolve_server(), "crash")
+        .await
+        .unwrap();
+    let (_, done) = tokio::join!(script.shutdown(), script.done());
+    let error = done.expect_err("expected post-ready crash to be reported");
+    assert!(error.to_string().contains("post-ready crash"), "{error}");
+}

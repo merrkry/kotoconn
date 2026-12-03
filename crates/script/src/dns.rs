@@ -118,8 +118,8 @@ declared!(RecordType, _cfg => RecordType::names()
     .collect::<Vec<_>>()
     .join(" | "));
 
-impl FromJs for RecordType {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env> FromJs<'env> for RecordType {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
         if value.get_type()? != ValueType::String {
             return Ok(Self(u16::from_js(env, value)?.into()));
         }
@@ -133,8 +133,8 @@ impl FromJs for RecordType {
     }
 }
 
-impl IntoJs for RecordType {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env> IntoJs<'env> for RecordType {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         match self.known_name() {
             Some(name) => name.into_js(env),
             None => u16::from(self.0).into_js(env),
@@ -152,8 +152,8 @@ declared!(ResponseCode, _cfg => RESPONSE_CODE_NAMES
     .collect::<Vec<_>>()
     .join(" | "));
 
-impl IntoJs for ResponseCode {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env> IntoJs<'env> for ResponseCode {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         let code = u16::from(self.0);
         match RESPONSE_CODE_NAMES.get(usize::from(code)) {
             Some(name) => (*name).into_js(env),
@@ -188,8 +188,8 @@ declared!(DnsRecord, cfg => {
 
     format!(
         "{{ readonly name: string; readonly class: number; readonly ttl: number }} & (\
-         {{ readonly type: \"A\"; readonly data: Extract<IpAddr, {{ readonly version: 4 }}> }} | \
-         {{ readonly type: \"AAAA\"; readonly data: Extract<IpAddr, {{ readonly version: 6 }}> }} | \
+         {{ readonly type: \"A\"; readonly data: IPv4 }} | \
+         {{ readonly type: \"AAAA\"; readonly data: IPv6 }} | \
          {{ readonly type: {names}; readonly data: string }} | \
          {{ readonly type: Exclude<{}, \"A\" | \"AAAA\" | {names}>; readonly data: Uint8Array }})",
         <RecordType as TS>::name(cfg),
@@ -239,8 +239,8 @@ impl TryFrom<&rr::Record> for DnsRecord {
     }
 }
 
-impl IntoJs for DnsRecord {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env> IntoJs<'env> for DnsRecord {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         let mut view = Object::new(env)?;
         view.set_named_property("name", self.name.into_js(env)?)?;
         view.set_named_property("type", self.record_type.into_js(env)?)?;
@@ -268,8 +268,8 @@ macro_rules! frozen_view {
             $($field: $ty),*
         }
 
-        impl IntoJs for $name {
-            fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        impl<'env> IntoJs<'env> for $name {
+            fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
                 let mut view = Object::new(env)?;
                 $(view.set_named_property($js, self.$field.into_js(env)?)?;)*
                 frozen(env, view)

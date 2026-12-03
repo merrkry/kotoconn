@@ -20,6 +20,7 @@ const encoder = new TextEncoder();
  * status is 2xx or 3xx. The latency includes connecting through the carrier chain.
  */
 export function httpCheck(daemon: Daemon, options: HttpCheckOptions): HealthCheck {
+  durationMilliseconds(options.timeout);
   const { domain, ip, port } = options.target;
   const name = domain ?? (ip?.version === 6 ? `[${ip.toString()}]` : String(ip));
   const host = port === 80 ? name : `${name}:${port}`;
@@ -111,14 +112,14 @@ export function fastest(options: FastestOptions): CheckedGroup {
   return checked(options, (members, latencies, current) => {
     let best: { member: Outbound; latency: number } | undefined;
     for (const member of members) {
-      const latency = latencies.get(member);
+      const latency = latencies.get(member.id);
       if (latency !== undefined && (best === undefined || latency < best.latency)) {
         best = { member, latency };
       }
     }
     if (best === undefined) return current;
 
-    const kept = latencies.get(current);
+    const kept = latencies.get(current.id);
     return kept !== undefined && kept - best.latency <= tolerance ? current : best.member;
   });
 }
@@ -127,17 +128,20 @@ export function fastest(options: FastestOptions): CheckedGroup {
 export function fallback(options: CheckedGroupOptions): CheckedGroup {
   return checked(
     options,
-    (members, latencies) => members.find((member) => latencies.has(member)) ?? members[0],
+    (members, latencies) => members.find((member) => latencies.has(member.id)) ?? members[0],
   );
 }
 
 /** Runs check rounds and picks the current member from the latencies of healthy members. */
 function checked(
   options: CheckedGroupOptions,
-  pick: (members: Members, latencies: Map<Outbound, number>, current: Outbound) => Outbound,
+  pick: (members: Members, latencies: Map<number, number>, current: Outbound) => Outbound,
 ): CheckedGroup {
   let members = nonEmpty(options.outbounds);
   const intervalMs = durationMilliseconds(options.interval);
+  if (intervalMs <= 0) {
+    throw new RangeError("group check interval must be greater than zero");
+  }
   let current = members[0];
   const stopped = new AbortController();
   const signal = options.signal
@@ -154,11 +158,15 @@ function checked(
     // A later round, an update, or closing makes these measurements stale.
     if (signal.aborted || round !== rounds || checked !== members) return;
 
-    const latencies = new Map<Outbound, number>();
+    const latencies = new Map<number, number>();
     checked.forEach((member, index) => {
       const result = results[index];
       if (result?.status === "fulfilled") {
-        latencies.set(member, durationMilliseconds(result.value));
+        try {
+          latencies.set(member.id, durationMilliseconds(result.value));
+        } catch (error) {
+          log("warn", `group health check returned invalid duration: ${String(error)}`);
+        }
       }
     });
     current = pick(members, latencies, current);
@@ -169,8 +177,11 @@ function checked(
       await check();
       await sleep(intervalMs, signal);
     }
-  })().catch(() => {
+  })().catch((error) => {
     // Closing the group or aborting `signal` ends the check loop.
+    if (!signal.aborted) {
+      log("warn", `group check loop failed: ${String(error)}`);
+    }
   });
 
   const close = () => stopped.abort();

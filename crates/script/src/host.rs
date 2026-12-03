@@ -1,27 +1,32 @@
 //! The per-environment state behind `@kotoconn/bindings` and `Daemon`.
 
-use crate::Resources;
 use crate::api::{Started, Void, api};
-use crate::class::{Classes, wrap};
-use crate::convert::{Bytes, FromJs, IntoJs, Optional, Result, Undefined, invalid};
+use crate::class::{check, take_pending_exception, wrap};
+use crate::convert::{
+    Bytes, FromJs, IntoJs, MAX_SAFE_INTEGER, Optional, Result, Undefined, invalid,
+};
 use crate::data::{ProbeOptions, ProbeResult};
 use crate::dns::{RecordType, Request, Response};
-use crate::executor::{Deferred, Executor};
+use crate::executor::{Deferred, DeferredValue, Executor, Work};
 use crate::handler::Callback;
 use crate::log::LogLevel;
 use crate::native::{
-    Cidr, Decision, DnsPolicyFn, HostNetwork, IpAddr, JsDecision, ResourceHandle, ResourceIdKind,
+    Cidr, Classes, Decision, DnsPolicyFn, HostNetwork, IpAddr, JsDecision, ResourceHandle,
+    ResourceIdKind,
 };
+use crate::{Error, Resources};
 use kotoconn_config as config;
 use napi::{
     Env, JsValue, ValueType,
     bindgen_prelude::{FnArgs, Unknown},
+    sys,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
     future::Future,
     num::NonZeroU64,
+    ptr,
     rc::Rc,
     sync::Arc,
 };
@@ -34,11 +39,13 @@ pub(crate) type Settled = Box<dyn FnOnce(&Env, std::result::Result<Unknown<'_>, 
 
 /// Functions of the bootstrap script that native code calls.
 pub(crate) struct Bootstrap {
-    /// `(function, input, call)`: calls `function(input)` and reports its settled
-    /// result to `settle(call, ...)`.
-    pub invoke: Callback,
+    /// `(thenable, then, call)`: awaits a thenable whose `.then` property was already read once
+    /// and reports its settled result to `settle(call, ...)`.
+    pub await_thenable: Callback,
     /// Starts shutdown: aborts `daemon.signal` and waits for the policy function to return.
     pub shutdown: Callback,
+    /// Formats a JS value or error into a string without throwing.
+    pub describe: Callback,
     /// Validates a `Temporal.DurationLike` and returns either an error string or
     /// `[days, hours, minutes, seconds, milliseconds, microseconds, nanoseconds]`.
     pub parse_duration: Callback,
@@ -76,13 +83,7 @@ struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let id = self.id;
-        self.executor.spawn(move |env| {
-            if let Ok(host) = Host::get(env) {
-                let removed = host.handlers.borrow_mut().remove(&id);
-                debug_assert!(removed.is_some(), "each handler is released once");
-            }
-        });
+        self.executor.spawn(Work::ReleaseHandler { id: self.id });
     }
 }
 
@@ -136,9 +137,59 @@ impl Host {
         Ok(config::Handler::new(id, Arc::new(registration)))
     }
 
+    pub fn release_handler(&self, id: NonZeroU64) {
+        let removed = self.handlers.borrow_mut().remove(&id);
+        debug_assert!(removed.is_some(), "each handler is released once");
+    }
+
+    /// Formats a JS value or exception into a string without leaving a pending exception.
+    pub fn describe(&self, env: &Env, value: Unknown<'_>) -> String {
+        let described = self
+            .bootstrap
+            .describe
+            .function::<Unknown, String>(env)
+            .and_then(|describe| describe.call(value));
+        match described {
+            Ok(text) => text,
+            Err(_) => {
+                let _ = take_pending_exception(env);
+                "<unprintable value>".to_owned()
+            }
+        }
+    }
+
+    /// Clears any pending JS exception on `env` and returns a `Script` error describing it,
+    /// falling back to `error` when no JS exception was pending.
+    pub fn clear_error(&self, env: &Env, error: napi::Error) -> Error {
+        if let Some(exception) = take_pending_exception(env) {
+            return Error(self.describe(env, exception));
+        }
+        Error::from(error)
+    }
+
+    fn clear_status(&self, env: &Env, status: sys::napi_status) -> Error {
+        if let Some(exception) = take_pending_exception(env) {
+            return Error(self.describe(env, exception));
+        }
+        match check(status) {
+            Ok(()) => Error("Node-API call failed".into()),
+            Err(error) => Error::from(error),
+        }
+    }
+
+    fn discard_stray_exception(&self, env: &Env, context: &'static str) {
+        if let Some(exception) = take_pending_exception(env) {
+            let reason = self.describe(env, exception);
+            tracing::error!(target: "policy", context, %reason, "cleared leaked JS exception");
+        }
+    }
+
     /// Calls a registered handler. Native callers hold a reference for the whole
     /// call, so a called handler is still registered.
-    pub fn call_handler(&self, env: &Env, id: NonZeroU64, input: Unknown<'_>, done: Settled) {
+    pub fn call_handler<F>(&self, env: &Env, id: NonZeroU64, input: Unknown<'_>, done: F)
+    where
+        F: FnOnce(&Env, std::result::Result<Unknown<'_>, String>) + 'static,
+    {
         let handlers = self.handlers.borrow();
         let Some(handler) = handlers.get(&id) else {
             drop(handlers);
@@ -149,12 +200,15 @@ impl Host {
 
         match function {
             Ok(function) => self.invoke(env, function, input, done),
-            Err(error) => done(env, Err(error.reason)),
+            Err(error) => done(env, Err(self.clear_error(env, error).to_string())),
         }
     }
 
     /// Runs shutdown: aborts `daemon.signal` and waits for the entry function to finish unwinding.
-    pub fn shutdown(&self, env: &Env, done: Settled) {
+    pub fn shutdown<F>(&self, env: &Env, done: F)
+    where
+        F: FnOnce(&Env, std::result::Result<Unknown<'_>, String>) + 'static,
+    {
         match self
             .bootstrap
             .shutdown
@@ -162,25 +216,115 @@ impl Host {
             .and_then(|function| Ok((function, Undefined.into_js(env)?)))
         {
             Ok((function, input)) => self.invoke(env, function, input, done),
-            Err(error) => done(env, Err(error.reason)),
+            Err(error) => done(env, Err(self.clear_error(env, error).to_string())),
         }
     }
 
-    fn invoke(&self, env: &Env, function: Unknown<'_>, input: Unknown<'_>, done: Settled) {
+    fn invoke<F>(&self, env: &Env, function: Unknown<'_>, input: Unknown<'_>, done: F)
+    where
+        F: FnOnce(&Env, std::result::Result<Unknown<'_>, String>) + 'static,
+    {
+        let undefined = match Undefined.into_js(env) {
+            Ok(undefined) => undefined,
+            Err(error) => {
+                let message = self.clear_error(env, error).to_string();
+                done(env, Err(message));
+                self.discard_stray_exception(env, "invoke");
+                return;
+            }
+        };
+        let arg = input.raw();
+        let mut result_raw = ptr::null_mut();
+        // SAFETY: `env` is active on this thread; `undefined`, `function`, and `arg` live in the
+        // current handle scope; `result_raw` is a valid output slot.
+        let status = unsafe {
+            sys::napi_call_function(
+                env.raw(),
+                undefined.raw(),
+                function.raw(),
+                1,
+                &arg,
+                &mut result_raw,
+            )
+        };
+        if status != sys::Status::napi_ok {
+            let message = self.clear_status(env, status).to_string();
+            done(env, Err(message));
+            self.discard_stray_exception(env, "invoke");
+            return;
+        }
+        // SAFETY: `napi_call_function` succeeded and returned `result_raw` in the current scope.
+        let result = unsafe { Unknown::from_raw_unchecked(env.raw(), result_raw) };
+
+        let result_type = match result.get_type() {
+            Ok(ty) => ty,
+            Err(error) => {
+                let message = self.clear_error(env, error).to_string();
+                done(env, Err(message));
+                self.discard_stray_exception(env, "invoke");
+                return;
+            }
+        };
+
+        let then = if matches!(result_type, ValueType::Object | ValueType::Function) {
+            let mut then_raw = ptr::null_mut();
+            // SAFETY: `result` is an object or function in `env`; `"then"` is NUL-terminated.
+            let status = unsafe {
+                sys::napi_get_named_property(
+                    env.raw(),
+                    result.raw(),
+                    c"then".as_ptr(),
+                    &mut then_raw,
+                )
+            };
+            if status != sys::Status::napi_ok {
+                let message = self.clear_status(env, status).to_string();
+                done(env, Err(message));
+                self.discard_stray_exception(env, "invoke");
+                return;
+            }
+            // SAFETY: `napi_get_named_property` succeeded and returned `then_raw` in scope.
+            let then = unsafe { Unknown::from_raw_unchecked(env.raw(), then_raw) };
+            match then.get_type() {
+                Ok(ValueType::Function) => Some(then),
+                Ok(_) => None,
+                Err(error) => {
+                    let message = self.clear_error(env, error).to_string();
+                    done(env, Err(message));
+                    self.discard_stray_exception(env, "invoke");
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
+        // Fast path: non-thenable return values settle synchronously without boxing `Settled`,
+        // touching `Host.calls`, or round-tripping through JS `awaitThenable` / `internal.settle`.
+        let Some(then) = then else {
+            done(env, Ok(result));
+            self.discard_stray_exception(env, "invoke");
+            return;
+        };
+
         let call = self.next_call.get() + 1;
         self.next_call.set(call);
-        self.calls.borrow_mut().insert(call, done);
+        self.calls.borrow_mut().insert(call, Box::new(done));
 
-        let invoked = self
+        let awaited = self
             .bootstrap
-            .invoke
+            .await_thenable
             .function::<FnArgs<(Unknown, Unknown, f64)>, Unknown>(env)
-            .and_then(|invoke| invoke.call(FnArgs::from((function, input, call as f64))));
-        if let Err(error) = invoked
-            && let Some(done) = self.calls.borrow_mut().remove(&call)
-        {
-            done(env, Err(error.reason));
+            .and_then(|await_thenable| {
+                await_thenable.call(FnArgs::from((result, then, call as f64)))
+            });
+        if let Err(error) = awaited {
+            let message = self.clear_error(env, error).to_string();
+            if let Some(done) = self.calls.borrow_mut().remove(&call) {
+                done(env, Err(message));
+            }
         }
+        self.discard_stray_exception(env, "invoke");
     }
 
     /// Delivers the result of a call started by `invoke`.
@@ -190,19 +334,19 @@ impl Host {
         if let Some(done) = done {
             done(env, result);
         }
+        self.discard_stray_exception(env, "settle");
     }
 
     /// Runs native work on Tokio and returns a promise for its converted result.
     /// The work is cancelled when the environment stops.
-    pub fn spawn<T, J>(
+    pub fn spawn<'env, T, J>(
         &self,
-        env: &Env,
+        env: &'env Env,
         work: impl Future<Output = std::result::Result<T, String>> + Send + 'static,
-        convert: impl FnOnce(&Env, std::result::Result<T, String>) -> Result<J> + Send + 'static,
-    ) -> Result<Started<J>>
+        convert: impl FnOnce(std::result::Result<T, String>) -> Result<DeferredValue> + Send + 'static,
+    ) -> Result<Started<'env, J>>
     where
         T: Send + 'static,
-        J: IntoJs,
     {
         let (deferred, promise) = Deferred::new(env)?;
         let executor = self.executor.clone();
@@ -214,7 +358,10 @@ impl Host {
                     _ = tasks.cancelled() => return,
                     output = work => output,
                 };
-                executor.spawn(move |env| deferred.settle(env, convert(env, output)));
+                executor.spawn(Work::Settle {
+                    deferred,
+                    result: convert(output),
+                });
             }
             .in_current_span(),
         );
@@ -250,7 +397,7 @@ impl Host {
             .into_iter()
             .zip(FACTORS)
         {
-            if !part.is_finite() || part.fract() != 0.0 || part < 0.0 || part > u64::MAX as f64 {
+            if !part.is_finite() || part.fract() != 0.0 || part < 0.0 || part > MAX_SAFE_INTEGER {
                 return Err(invalid("duration out of range"));
             }
             let term = (part as u128)
@@ -310,18 +457,15 @@ impl Host {
             .call(decision)
     }
 
-    fn create<Id: ResourceIdKind>(
+    fn create<'env, Id: ResourceIdKind>(
         &self,
-        env: &Env,
+        env: &'env Env,
         config: config::ResourceConfig,
-    ) -> Result<Started<ResourceHandle<Id>>>
-    where
-        ResourceHandle<Id>: IntoJs,
-    {
+    ) -> Result<Started<'env, ResourceHandle<Id>>> {
         let label = config.label().map(str::to_owned);
-        self.spawn(env, self.resources.create(config), move |_, created| {
+        self.spawn(env, self.resources.create(config), move |created| {
             created
-                .map(|id| ResourceHandle::new(Id::from_resource_id(id), label))
+                .map(|id| Id::from_resource_id(id).into_deferred(label))
                 .map_err(invalid)
         })
     }
@@ -372,12 +516,10 @@ api! {
         fn route(outbound: config::OutboundId, to: config::Endpoint) -> Decision = Decision::ForwardTcp { outbound, to };
         fn route_udp(outbound: config::OutboundId) -> Decision = Decision::ForwardUdp { outbound };
 
-        fn route_dns(host, env, answer: DnsPolicyFn) -> JsDecision {
+        fn route_dns(host, env, answer: DnsPolicyFn<'env>) -> JsDecision<'env> {
             let decision = wrap(env, Decision::Dns)?;
-            // SAFETY: `answer.0` came from the current Node-API callback's argument scope.
-            let answer = unsafe { Unknown::from_raw_unchecked(env.raw(), answer.0) };
-            host.set_dns_decision(env, decision, answer)?;
-            Ok(JsDecision(decision.raw()))
+            host.set_dns_decision(env, decision, answer.0)?;
+            Ok(JsDecision(decision))
         }
 
         fn reject() -> Decision = Decision::Reject;
@@ -429,28 +571,32 @@ api! {
 
 api! {
     interface Daemon (install_daemon, daemon_declaration) {
-        fn outbound(host, env, options: config::OutboundConfig) -> Started<ResourceHandle<config::OutboundId>> {
+        fn outbound(host, env, options: config::OutboundConfig) -> Started<'env, ResourceHandle<config::OutboundId>> {
             host.create(env, config::ResourceConfig::Outbound(options))
         }
 
-        fn inbound(host, env, options: config::InboundConfig) -> Started<ResourceHandle<config::InboundId>> {
+        fn inbound(host, env, options: config::InboundConfig) -> Started<'env, ResourceHandle<config::InboundId>> {
             host.create(env, config::ResourceConfig::Inbound(options))
         }
 
-        fn dns_service(host, env, options: config::DnsServiceConfig) -> Started<ResourceHandle<config::DnsServiceId>> {
+        fn dns_service(host, env, options: config::DnsServiceConfig) -> Started<'env, ResourceHandle<config::DnsServiceId>> {
             host.create(env, config::ResourceConfig::DnsService(options))
         }
 
-        fn dns_listener(host, env, options: config::DnsListenerConfig) -> Started<ResourceHandle<config::InboundId>> {
+        fn dns_listener(host, env, options: config::DnsListenerConfig) -> Started<'env, ResourceHandle<config::InboundId>> {
             host.create(env, config::ResourceConfig::DnsListener(options))
         }
 
-        fn dns_query(host, env, service: config::DnsServiceId, request: Request) -> Started<Response> {
+        fn dns_query(host, env, service: config::DnsServiceId, request: Request) -> Started<'env, Response> {
             let query = host.resources.dns_query(service, request.value);
-            host.spawn(env, query, |_, response| response.map(Response).map_err(invalid))
+            host.spawn(env, query, |response| {
+                response
+                    .map(|response| DeferredValue::DnsResponse(Box::new(Response(response))))
+                    .map_err(invalid)
+            })
         }
 
-        fn probe(host, env, outbound: config::OutboundId, options: ProbeOptions) -> Started<ProbeResult> {
+        fn probe(host, env, outbound: config::OutboundId, options: ProbeOptions) -> Started<'env, ProbeResult> {
             let probe = config::Probe {
                 target: options.target,
                 request: options.request.map(|request| request.0).unwrap_or_default(),
@@ -458,12 +604,12 @@ api! {
                 timeout: options.timeout,
             };
             let probing = host.resources.probe(outbound, probe);
-            host.spawn(env, probing, |_, result| {
+            host.spawn(env, probing, |result| {
                 let result = result.map_err(invalid)?;
-                Ok(ProbeResult {
+                Ok(DeferredValue::Probe(ProbeResult {
                     latency: result.latency,
                     response: Bytes(result.response),
-                })
+                }))
             })
         }
     }

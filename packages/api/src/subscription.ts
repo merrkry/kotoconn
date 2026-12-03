@@ -5,9 +5,9 @@ import { durationMilliseconds, sleep } from "./duration.js";
 export interface SubscriptionOptions {
   /**
    * Loads the subscribed outbounds. Each key identifies one outbound and must change
-   * whenever its configuration changes.
+   * whenever its configuration changes. `signal` aborts on close or daemon shutdown.
    */
-  load: () => Promise<ReadonlyMap<string, OutboundConfig>>;
+  load: (signal: AbortSignal) => Promise<ReadonlyMap<string, OutboundConfig>>;
   /** Time between loads. Updates end on disposal or daemon shutdown. */
   interval: Temporal.DurationLike;
   /** Receives the open outbounds after each change, for example `group.update`. */
@@ -16,12 +16,15 @@ export interface SubscriptionOptions {
   drain?: Temporal.DurationLike;
 }
 
-export interface Subscription extends Disposable {
+export interface Subscription extends AsyncDisposable {
   readonly outbounds: readonly Outbound[];
   /** Load and apply the subscription now. */
   refresh(): Promise<void>;
-  /** Stop periodic updates. Outbounds stay open; drain them through `outbounds` if needed. */
-  close(): void;
+  /**
+   * Stop periodic updates, wait for any in-flight refresh, and wait for retiring
+   * outbounds to release. Current outbounds stay open; drain them through `outbounds` if needed.
+   */
+  close(): Promise<void>;
 }
 
 /**
@@ -35,9 +38,13 @@ export async function subscription(
   options: SubscriptionOptions,
 ): Promise<Subscription> {
   const intervalMs = durationMilliseconds(options.interval);
+  if (intervalMs <= 0) {
+    throw new RangeError("subscription interval must be greater than zero");
+  }
   if (options.drain !== undefined) durationMilliseconds(options.drain);
   let outbounds = new Map<string, Outbound>();
   let initialized = false;
+  const retiring = new Set<Promise<void>>();
   const stopped = new AbortController();
   const signal = AbortSignal.any([daemon.signal, stopped.signal]);
   // Refreshes run one at a time, so each compares against the outbounds the last one left.
@@ -67,7 +74,7 @@ export async function subscription(
 
   const apply = async () => {
     if (abortIfStopped()) return;
-    const loaded = await options.load();
+    const loaded = await options.load(signal);
     if (abortIfStopped()) return;
 
     const created = new Set<Outbound>();
@@ -121,20 +128,32 @@ export async function subscription(
       options.update([...next.values()]);
     } catch (error) {
       // Routing kept the current outbounds, so the new ones were never used.
-      for (const outbound of created) {
-        outbound.close();
-      }
+      closeCreated();
       throw error;
     }
     outbounds = next;
     initialized = true;
     const drainOptions = options.drain ? { timeout: options.drain } : undefined;
     for (const [key, outbound] of removed) {
+      let waiting: Promise<void>;
       try {
         outbound.drain(drainOptions);
+        waiting = outbound.wait();
       } catch (error) {
         log("warn", `subscription outbound ${key} could not drain: ${String(error)}`);
+        continue;
       }
+      let retirement: Promise<void> | undefined;
+      retirement = (async () => {
+        try {
+          await waiting;
+        } catch (error) {
+          log("warn", `subscription outbound ${key} wait failed: ${String(error)}`);
+        } finally {
+          if (retirement !== undefined) retiring.delete(retirement);
+        }
+      })();
+      retiring.add(retirement);
     }
   };
 
@@ -144,11 +163,24 @@ export async function subscription(
       await sleep(intervalMs, signal);
       await refresh().catch((error) => log("warn", `subscription update failed: ${String(error)}`));
     }
-  })().catch(() => {
+  })().catch((error) => {
     // Closing the subscription or stopping the daemon aborts the delay, which ends updates.
+    if (!signal.aborted) {
+      log("warn", `subscription update loop failed: ${String(error)}`);
+    }
   });
 
-  const close = () => stopped.abort();
+  let closed: Promise<void> | undefined;
+  const close = (): Promise<void> => {
+    stopped.abort();
+    closed ??= (async () => {
+      await previous;
+      while (retiring.size > 0) {
+        await Promise.all([...retiring]);
+      }
+    })();
+    return closed;
+  };
 
   return {
     get outbounds() {
@@ -156,6 +188,6 @@ export async function subscription(
     },
     refresh,
     close,
-    [Symbol.dispose]: close,
+    [Symbol.asyncDispose]: close,
   };
 }

@@ -1,6 +1,6 @@
 //! JavaScript functions that native code keeps and calls later.
 
-use crate::convert::{FromJs, IntoJs, Result, invalid};
+use crate::convert::{FromJs, IntoJs, ReadonlyVec, Result, invalid};
 use crate::dns;
 use crate::native::IpAddr;
 use kotoconn_config as config;
@@ -8,14 +8,14 @@ use napi::{
     Env, JsValue, ValueType,
     bindgen_prelude::{FromNapiValue, Function, FunctionRef, JsValuesTupleIntoVec, Unknown},
 };
-use std::{marker::PhantomData, num::NonZeroU64};
+use std::marker::PhantomData;
 use ts_rs::TS;
 
 /// A function kept alive for later calls. Drop it on the JavaScript thread.
 pub(crate) struct Callback(FunctionRef<(), ()>);
 
-impl FromJs for Callback {
-    fn from_js(_: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env> FromJs<'env> for Callback {
+    fn from_js(_: &'env Env, value: Unknown<'env>) -> Result<Self> {
         if value.get_type()? != ValueType::Function {
             return Err(invalid("expected a function"));
         }
@@ -50,10 +50,8 @@ pub(crate) struct Handler<Input, Output>(PhantomData<fn(Input) -> Output>);
 /// Binds a policy handler type to its JS argument and return types so runtime
 /// dispatch and `.d.ts` generation share one signature.
 pub(crate) trait PolicyBinding: TS {
-    type Input: IntoJs + Send + TS + 'static;
-    type Output: FromJs + Send + TS + 'static;
-
-    fn handler_id(&self) -> NonZeroU64;
+    type Input: for<'env> IntoJs<'env> + Send + TS + 'static;
+    type Output: for<'env> FromJs<'env> + Send + TS + 'static;
 
     fn ts_declaration(cfg: &ts_rs::Config) -> String {
         format!(
@@ -69,34 +67,8 @@ macro_rules! policy_binding {
         impl PolicyBinding for $policy {
             type Input = $input;
             type Output = $output;
-
-            fn handler_id(&self) -> NonZeroU64 {
-                self.id()
-            }
         }
     };
-}
-
-/// A JS array decoded into a `Vec<T>`, declared as `readonly T[]` in TypeScript.
-pub(crate) struct ReadonlyVec<T>(pub Vec<T>);
-
-impl<T: FromJs> FromJs for ReadonlyVec<T> {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
-        Vec::<T>::from_js(env, value).map(Self)
-    }
-}
-
-impl<T: TS> TS for ReadonlyVec<T> {
-    type WithoutGenerics = Self;
-    type OptionInnerType = Self;
-
-    fn name(cfg: &ts_rs::Config) -> String {
-        format!("readonly {}[]", T::name(cfg))
-    }
-
-    fn inline(cfg: &ts_rs::Config) -> String {
-        Self::name(cfg)
-    }
 }
 
 policy_binding!(config::RoutePolicy, config::SessionInfo => config::RouteDecision);

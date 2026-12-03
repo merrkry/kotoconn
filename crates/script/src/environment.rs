@@ -1,7 +1,7 @@
 //! The policy thread and the bootstrap script that prepares its environment.
 
 use crate::class::panic_message;
-use crate::convert::{FromJs, IntoJs, Result, Undefined, invalid};
+use crate::convert::{FromJs, IntoJs, MAX_SAFE_INTEGER, Result, Undefined, invalid};
 use crate::executor::Executor;
 use crate::host::{Bootstrap, Host};
 use crate::{Error, Resources};
@@ -26,7 +26,6 @@ use std::{
 use tokio::sync::watch;
 
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
-const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 include!(concat!(env!("OUT_DIR"), "/api_sources.rs"));
 
@@ -222,8 +221,9 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
 
     let options = crate::convert::object(options)?;
     let bootstrap = Bootstrap {
-        invoke: crate::convert::property(env, &options, "invoke")?,
+        await_thenable: crate::convert::property(env, &options, "awaitThenable")?,
         shutdown: crate::convert::property(env, &options, "shutdown")?,
+        describe: crate::convert::property(env, &options, "describe")?,
         parse_duration: crate::convert::property(env, &options, "parseDuration")?,
         make_duration: crate::convert::property(env, &options, "makeDuration")?,
         set_dns_answer: crate::convert::property(env, &options, "setDnsAnswer")?,
@@ -256,8 +256,8 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     }
     internal.set_named_property("api", api)?;
     add(env, &mut internal, "transpile", |env, context| {
-        let path: String = crate::api::argument(context, 0, "path")?;
-        let source: String = crate::api::argument(context, 1, "source")?;
+        let path: String = crate::api::argument(env, context, 0, "path")?;
+        let source: String = crate::api::argument(env, context, 1, "source")?;
         let code = kotoconn_typescript::transpile(&path, &source)
             .map_err(|error| invalid(error.to_string()))?;
         Ok(code.into_js(env)?.raw())
@@ -265,25 +265,25 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
 
     let ready = startup.ready;
     add(env, &mut internal, "ready", move |env, context| {
-        let failure: Option<String> = crate::api::argument(context, 0, "failure")?;
+        let failure: Option<String> = crate::api::argument(env, context, 0, "failure")?;
         settle_outcome(&ready, failure);
         Ok(Undefined.into_js(env)?.raw())
     })?;
 
     let done = startup.done;
     add(env, &mut internal, "done", move |env, context| {
-        let failure: Option<String> = crate::api::argument(context, 0, "failure")?;
+        let failure: Option<String> = crate::api::argument(env, context, 0, "failure")?;
         settle_outcome(&done, failure);
         Ok(Undefined.into_js(env)?.raw())
     })?;
 
     let settling = host.clone();
     add(env, &mut internal, "settle", move |env, context| {
-        let call: f64 = crate::api::argument(context, 0, "call")?;
+        let call: f64 = crate::api::argument(env, context, 0, "call")?;
         if !call.is_finite() || call.fract() != 0.0 || call < 0.0 || call > MAX_SAFE_INTEGER {
             return Err(invalid("call: integer out of range"));
         }
-        let fulfilled: bool = crate::api::argument(context, 1, "fulfilled")?;
+        let fulfilled: bool = crate::api::argument(env, context, 1, "fulfilled")?;
         let value = context.get::<Unknown>(2)?;
         let result = if fulfilled {
             Ok(value)
@@ -295,8 +295,8 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     })?;
 
     add(env, &mut internal, "report", |env, context| {
-        let kind: String = crate::api::argument(context, 0, "kind")?;
-        let reason: String = crate::api::argument(context, 1, "reason")?;
+        let kind: String = crate::api::argument(env, context, 0, "kind")?;
+        let reason: String = crate::api::argument(env, context, 1, "reason")?;
         match kind.as_str() {
             "rejection" => tracing::warn!(target: "policy", %reason, "unhandled promise rejection"),
             "exception" => tracing::error!(target: "policy", %reason, "uncaught exception"),

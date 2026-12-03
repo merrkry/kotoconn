@@ -259,11 +259,23 @@ async fn cell_supports_prev_reuse_refcounting_rollback_and_direct_passthrough() 
                 label: 'bootstrap',
                 resolve: (name) => (name === 'example.test' ? [k.ip('192.0.2.10')] : []),
             }));
-            const inbound = await daemon.inbound({
+            // Verify directPassthrough returns synchronously (no Promise) for IP TCP and UDP flows.
+            const fakeInbound = await daemon.inbound({
                 implementation: k.httpInbound({ listen: { address: k.ip('127.0.0.1'), port: 0 } }),
                 route: (flow) => router.current(flow),
                 udpIdleTimeout: { seconds: 1 },
             });
+            for (const flow of [
+                { inbound: fakeInbound, source: { address: k.ip('127.0.0.1'), port: 1 }, protocol: 'tcp', destination: k.ipEndpoint(k.ip('192.0.2.20'), 80) },
+                { inbound: fakeInbound, source: { address: k.ip('127.0.0.1'), port: 1 }, protocol: 'udp', destination: k.ipEndpoint(k.ip('192.0.2.20'), 53) },
+                { inbound: fakeInbound, source: { address: k.ip('127.0.0.1'), port: 1 }, protocol: 'udp', destination: k.domain('example.test', 53) },
+            ]) {
+                const decision = router.current(flow);
+                if (decision instanceof Promise) {
+                    throw Error(`expected synchronous decision for ${flow.protocol} flow`);
+                }
+            }
+            const inbound = fakeInbound;
             await daemon.serve();
             await router.replace(async (scope) => {
                 const next = scope.use(await hostDirectOutbound(daemon, { label: 'steady' }));
