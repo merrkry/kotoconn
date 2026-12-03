@@ -107,6 +107,10 @@ impl Scope {
     /// closing `self` cancels `other`, while closing `other` does not close `self`.
     pub fn is_strict_ancestor_of(&self, other: &Scope) -> bool {
         let own = self.own_tracker();
+        // SAFETY: new starts with one tracker at ancestry_start = 0, child appends
+        // a tracker, and tracked_by prepends one tracker per ancestry_start increment,
+        // so ancestry_start < trackers.len() always holds and trackers.len() >= 1.
+        debug_assert!(other.ancestry_start < other.trackers.len());
         let ancestors = &other.trackers[other.ancestry_start..other.trackers.len() - 1];
         ancestors
             .iter()
