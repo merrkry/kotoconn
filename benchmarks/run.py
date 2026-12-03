@@ -2,8 +2,9 @@
 
 import argparse
 import sys
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from e2e.tun_support.comparison import SingBox
@@ -12,6 +13,7 @@ from e2e.tun_support.environment import (
     REMOTE,
     SERVER_PORTS,
     Daemon,
+    Process,
     add_arguments,
     command,
     configure_network,
@@ -35,7 +37,41 @@ if TYPE_CHECKING:
     from e2e.tun_support.spec import TrafficSpec
 
 
-def cases(args: argparse.Namespace) -> Iterator[tuple[str, str, TrafficSpec]]:
+class TrafficRunner(Protocol):
+    def __call__(
+        self,
+        binary: Path,
+        daemon: Process,
+        directory: Path,
+        spec: TrafficSpec,
+        *,
+        inject: Injector | None = None,
+    ) -> dict[str, Any]: ...
+
+
+@dataclass(frozen=True)
+class BenchmarkOptions:
+    binary: Path
+    traffic_binary: Path
+    output: Path
+    seed: int
+    daemon_cpus: str
+    udp_server_receive_buffer: int
+    udp_echo_batch: int
+    traffic_workers: int
+    profile: str = "quick"
+    mtu: tuple[int, ...] = (1500, 9000)
+    family: tuple[int, ...] = (4,)
+    case: tuple[str, ...] = ()
+    duration: float = 3.0
+    warmup: float = 1.0
+    repetitions: int = 3
+    udp_rate: int = 10000
+    sing_box: Path | None = None
+    reference_version: str | None = None
+
+
+def cases(options: BenchmarkOptions) -> Iterator[tuple[str, str, TrafficSpec]]:
     recipes: list[tuple[str, TrafficSpec]] = [
         ("tcp-bulk-1", {"connections": 1, "direction": "duplex"}),
         ("tcp-bulk-4", {"connections": 4, "direction": "duplex"}),
@@ -46,7 +82,7 @@ def cases(args: argparse.Namespace) -> Iterator[tuple[str, str, TrafficSpec]]:
             {
                 "protocol": "udp",
                 "connections": 4,
-                "rate": args.udp_rate,
+                "rate": options.udp_rate,
                 "allow_loss": True,
             },
         ),
@@ -55,12 +91,12 @@ def cases(args: argparse.Namespace) -> Iterator[tuple[str, str, TrafficSpec]]:
             {
                 "workload": "mixed",
                 "connections": 16,
-                "rate": args.udp_rate,
+                "rate": options.udp_rate,
                 "allow_loss": True,
             },
         ),
     ]
-    if args.profile == "full":
+    if options.profile == "full":
         recipes += [
             ("tcp-upload-1", {"direction": "upload"}),
             ("tcp-download-1", {"direction": "download"}),
@@ -69,13 +105,13 @@ def cases(args: argparse.Namespace) -> Iterator[tuple[str, str, TrafficSpec]]:
             ("tcp-sparse-256", {"workload": "sparse", "connections": 256}),
             (
                 "udp-paced-1",
-                {"protocol": "udp", "rate": args.udp_rate, "allow_loss": True},
+                {"protocol": "udp", "rate": options.udp_rate, "allow_loss": True},
             ),
             (
                 "udp-small",
                 {
                     "protocol": "udp",
-                    "rate": args.udp_rate,
+                    "rate": options.udp_rate,
                     "datagram_bytes": 64,
                     "allow_loss": True,
                 },
@@ -84,7 +120,7 @@ def cases(args: argparse.Namespace) -> Iterator[tuple[str, str, TrafficSpec]]:
                 "udp-large-1",
                 {
                     "protocol": "udp",
-                    "rate": args.udp_rate,
+                    "rate": options.udp_rate,
                     "datagram_bytes": 8192,
                     "allow_loss": True,
                 },
@@ -94,7 +130,7 @@ def cases(args: argparse.Namespace) -> Iterator[tuple[str, str, TrafficSpec]]:
                 {
                     "protocol": "udp",
                     "connections": 4,
-                    "rate": args.udp_rate,
+                    "rate": options.udp_rate,
                     "datagram_bytes": 8192,
                     "allow_loss": True,
                 },
@@ -110,15 +146,15 @@ def cases(args: argparse.Namespace) -> Iterator[tuple[str, str, TrafficSpec]]:
                 {
                     "workload": "mixed",
                     "connections": 16,
-                    "rate": args.udp_rate,
+                    "rate": options.udp_rate,
                     "allow_loss": True,
                 },
             ),
         ]
-    for mtu in args.mtu:
-        for family in args.family:
+    for mtu in options.mtu:
+        for family in options.family:
             for name, spec in recipes:
-                if args.case and name not in args.case:
+                if options.case and name not in options.case:
                     continue
                 yield (
                     f"mtu{mtu}-v{family}-{name}",
@@ -129,61 +165,63 @@ def cases(args: argparse.Namespace) -> Iterator[tuple[str, str, TrafficSpec]]:
                         "mtu": mtu,
                         "bytes": 1048577,
                         "close_mode": "exchange",
-                        "duration_ms": round(args.duration * 1000),
-                        "worker_threads": args.traffic_workers,
-                        "udp_echo_batch": args.udp_echo_batch,
-                        "udp_server_receive_buffer": args.udp_server_receive_buffer,
+                        "duration_ms": round(options.duration * 1000),
+                        "worker_threads": options.traffic_workers,
+                        "udp_echo_batch": options.udp_echo_batch,
+                        "udp_server_receive_buffer": options.udp_server_receive_buffer,
                         **spec,
                     },
                 )
 
 
-def implementations(args: argparse.Namespace, case_name: str):
+def implementations(options: BenchmarkOptions, case_name: str) -> list[str]:
     names = ["candidate"]
-    if args.sing_box and case_name != "mixed-malformed":
+    if options.sing_box and case_name != "mixed-malformed":
         names.append("sing-box-go")
     return names
 
 
-def run(args: argparse.Namespace):
+def run(options: BenchmarkOptions, *, traffic_fn: TrafficRunner = traffic) -> None:
     configure_network()
-    binaries = {"candidate": args.binary}
-    if args.sing_box:
-        binaries["sing-box-go"] = args.sing_box
+    binaries = {"candidate": options.binary}
+    if options.sing_box:
+        binaries["sing-box-go"] = options.sing_box
     result: dict[str, Any] = {
         "schema_version": 2,
         "suite": "tun-workloads",
         "status": "running",
-        "metadata": metadata(binaries, args.traffic_binary),
+        "metadata": metadata(binaries, options.traffic_binary),
         "settings": {
-            "duration_seconds": args.duration,
-            "warmup_seconds": args.warmup,
-            "repetitions": args.repetitions,
-            "seed": args.seed,
-            "daemon_cpus": args.daemon_cpus,
-            "traffic_workers": args.traffic_workers,
-            "udp_echo_batch": args.udp_echo_batch,
-            "udp_server_receive_buffer": args.udp_server_receive_buffer,
-            "udp_rate_per_flow": args.udp_rate,
+            "duration_seconds": options.duration,
+            "warmup_seconds": options.warmup,
+            "repetitions": options.repetitions,
+            "seed": options.seed,
+            "daemon_cpus": options.daemon_cpus,
+            "traffic_workers": options.traffic_workers,
+            "udp_echo_batch": options.udp_echo_batch,
+            "udp_server_receive_buffer": options.udp_server_receive_buffer,
+            "udp_rate_per_flow": options.udp_rate,
         },
         "runs": [],
     }
-    if args.sing_box:
-        result["metadata"]["reference_version"] = args.reference_version
+    if options.sing_box:
+        result["metadata"]["reference_version"] = options.reference_version
         result["metadata"]["reference_scope"] = "clean traffic only"
         result["metadata"]["reference_cleanup"] = (
             "process killed after verified measurement"
         )
-    path = args.output / "results.json"
+    path = options.output / "results.json"
     try:
-        for case_id, name, spec in cases(args):
+        for case_id, name, spec in cases(options):
             # Compare the mixed flow set without raw injection in mixed-clean.
-            names = implementations(args, name)
-            for repetition in range(args.repetitions):
+            names = implementations(options, name)
+            for repetition in range(options.repetitions):
                 # Alternate order within each pair; every sample starts a fresh daemon.
                 order = names if repetition % 2 == 0 else list(reversed(names))
                 for implementation in order:
-                    directory = args.output / f"{case_id}-{repetition}-{implementation}"
+                    directory = (
+                        options.output / f"{case_id}-{repetition}-{implementation}"
+                    )
                     directory.mkdir()
                     # JSON entries contain mixed metrics and failure details.
                     entry: dict[str, Any] = {
@@ -193,7 +231,7 @@ def run(args: argparse.Namespace):
                         "status": "running",
                         "result": str(
                             (directory / "measure" / "result.json").relative_to(
-                                args.output
+                                options.output
                             )
                         ),
                     }
@@ -206,18 +244,18 @@ def run(args: argparse.Namespace):
                                 binaries[implementation],
                                 directory / "daemon",
                                 spec["mtu"],
-                                args.daemon_cpus,
+                                options.daemon_cpus,
                             )
                         else:
                             daemon = Daemon(
                                 binaries[implementation],
                                 directory / "daemon",
                                 spec["mtu"],
-                                cpus=args.daemon_cpus,
+                                cpus=options.daemon_cpus,
                             )
                         sample_spec: TrafficSpec = {
                             **spec,
-                            "seed": args.seed + repetition,
+                            "seed": options.seed + repetition,
                         }
                         if spec.get("protocol") == "udp":
                             # UDP has no FIN. Warmup associations retain outbound
@@ -225,16 +263,16 @@ def run(args: argparse.Namespace):
                             # doubles that population and can exhaust Linux's
                             # ephemeral range before measurement completes.
                             sample_spec["port"] = reserve_server_port()
-                        if args.warmup:
+                        if options.warmup:
                             warmup = directory / "warmup"
                             warmup.mkdir()
-                            traffic(
-                                args.traffic_binary,
+                            traffic_fn(
+                                options.traffic_binary,
                                 daemon,
                                 warmup,
                                 {
                                     **sample_spec,
-                                    "duration_ms": round(args.warmup * 1000),
+                                    "duration_ms": round(options.warmup * 1000),
                                 },
                             )
                         measure = directory / "measure"
@@ -247,8 +285,8 @@ def run(args: argparse.Namespace):
                             else None
                         )
                         try:
-                            sample = traffic(
-                                args.traffic_binary,
+                            sample = traffic_fn(
+                                options.traffic_binary,
                                 daemon,
                                 measure,
                                 sample_spec,
@@ -305,11 +343,11 @@ def run(args: argparse.Namespace):
         raise
     finally:
         save(path, result)
-        write_csv(args.output / "samples.csv", result["runs"])
+        write_csv(options.output / "samples.csv", result["runs"])
     print(f"Results: {path}", flush=True)
 
 
-def add_traffic_arguments(parser: argparse.ArgumentParser):
+def add_traffic_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--udp-server-receive-buffer",
         type=int,
@@ -320,9 +358,16 @@ def add_traffic_arguments(parser: argparse.ArgumentParser):
     parser.add_argument("--traffic-workers", type=int, choices=range(1, 65), default=4)
 
 
+def add_common_arguments(
+    parser: argparse.ArgumentParser, *, release: bool = False
+) -> None:
+    add_arguments(parser, release=release)
+    add_traffic_arguments(parser)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    add_arguments(parser, release=True)
+    add_common_arguments(parser, release=True)
     parser.add_argument("--profile", choices=("quick", "full"), default="quick")
     parser.add_argument(
         "--mtu", action="append", type=int, choices=(1280, 1500, 9000, 65535)
@@ -332,7 +377,6 @@ def main():
     parser.add_argument("--duration", type=float, default=3)
     parser.add_argument("--warmup", type=float, default=1)
     parser.add_argument("--repetitions", type=int, default=3)
-    add_traffic_arguments(parser)
     parser.add_argument(
         "--udp-rate", type=int, default=10000, help="offered datagrams/s per UDP flow"
     )
@@ -346,10 +390,11 @@ def main():
     args.traffic_binary = args.traffic_binary.resolve(strict=True)
     if args.sing_box:
         args.sing_box = args.sing_box.resolve(strict=True)
-    args.mtu = list(dict.fromkeys(args.mtu or [1500, 9000]))
-    args.family = list(
+    mtu = tuple(dict.fromkeys(args.mtu or [1500, 9000]))
+    family = tuple(
         dict.fromkeys(args.family or ([4, 6] if args.profile == "full" else [4]))
     )
+    case = tuple(args.case or ())
     if (
         args.duration < 0.2
         or args.warmup < 0
@@ -361,13 +406,32 @@ def main():
             "duration must be >= 0.2s, warmup >= 0, repetitions and UDP rate positive; "
             "receive buffer must be in 0..2147483647"
         )
-    selected = list(cases(args))
+    options = BenchmarkOptions(
+        binary=args.binary,
+        traffic_binary=args.traffic_binary,
+        output=args.output or Path(),
+        seed=args.seed,
+        daemon_cpus=args.daemon_cpus,
+        udp_server_receive_buffer=args.udp_server_receive_buffer,
+        udp_echo_batch=args.udp_echo_batch,
+        traffic_workers=args.traffic_workers,
+        profile=args.profile,
+        mtu=mtu,
+        family=family,
+        case=case,
+        duration=args.duration,
+        warmup=args.warmup,
+        repetitions=args.repetitions,
+        udp_rate=args.udp_rate,
+        sing_box=args.sing_box,
+    )
+    selected = list(cases(options))
     if not selected:
         parser.error("no matching benchmark cases")
     required_ports = (
-        sum(len(implementations(args, name)) for _, name, _ in selected)
-        * args.repetitions
-        * (1 + bool(args.warmup))
+        sum(len(implementations(options, name)) for _, name, _ in selected)
+        * options.repetitions
+        * (1 + bool(options.warmup))
     )
     if required_ports > len(SERVER_PORTS):
         parser.error(
@@ -376,15 +440,20 @@ def main():
             "reduce repetitions or select fewer cases"
         )
     if not enter(args, Path(__file__).resolve(), "benchmarks"):
+        reference_version = None
         if args.sing_box:
-            args.reference_version = command(
-                str(args.sing_box), "version"
-            ).stdout.strip()
-            if not args.reference_version.startswith("sing-box version 1.15."):
+            reference_version = command(str(args.sing_box), "version").stdout.strip()
+            if not reference_version.startswith("sing-box version 1.15."):
                 parser.error(
                     "the reference must be sing-box 1.15 with the go TUN stack"
                 )
-        run(args)
+        run(
+            replace(
+                options,
+                output=args.output,
+                reference_version=reference_version,
+            )
+        )
 
 
 if __name__ == "__main__":
