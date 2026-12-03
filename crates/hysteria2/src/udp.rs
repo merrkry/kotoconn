@@ -1,7 +1,8 @@
 use crate::wire::{self, Fragment, Reassembly};
 use anyhow::{Result, ensure};
 use kotoconn_protocol::{
-    CloseScope, Datagram, Packet, Scope, ServerContext, packet_pair, queue, table::ExpiringTable,
+    CloseScope, Datagram, Packet, Scope, ServerContext, packet_pair, pool::Pool, queue,
+    table::ExpiringTable,
 };
 use std::{
     collections::HashMap,
@@ -27,12 +28,25 @@ pub struct Registration {
 struct Association {
     tx: queue::Sender<Packet>,
     close: CloseScope,
+    generation: u64,
 }
 
 struct Reply {
     session: u32,
-    association: Scope,
+    generation: u64,
     packet: Packet,
+}
+
+struct Completion {
+    session: u32,
+    generation: u64,
+    sender: mpsc::UnboundedSender<(u32, u64)>,
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        let _ = self.sender.send((self.session, self.generation));
+    }
 }
 
 pub fn send(
@@ -40,22 +54,32 @@ pub fn send(
     session: u32,
     counter: &mut u16,
     packet: &Packet,
+    pool: &Pool,
 ) -> Result<()> {
     let mtu = connection
         .max_datagram_size()
         .ok_or_else(|| anyhow::anyhow!("peer disabled QUIC datagrams"))?;
-    let fragments = match wire::fragments(session, *counter, packet, mtu) {
-        Ok(fragments) => fragments,
-        // The protocol permits discarding a datagram that cannot be represented.
-        Err(_) => return Ok(()),
-    };
-
-    *counter = counter.wrapping_add(1);
-    for bytes in fragments {
+    let mut emitted = false;
+    let mut send_error = None;
+    let encoded = wire::for_each_fragment(session, *counter, packet, mtu, pool, |bytes| {
+        emitted = true;
+        if send_error.is_some() {
+            return;
+        }
         match connection.send_datagram(bytes) {
             Ok(()) | Err(quinn::SendDatagramError::TooLarge) => {}
-            Err(error) => return Err(error.into()),
+            Err(error) => send_error = Some(error),
         }
+    });
+    if encoded.is_err() {
+        // The protocol permits discarding a datagram that cannot be represented.
+        return Ok(());
+    }
+    if emitted {
+        *counter = counter.wrapping_add(1);
+    }
+    if let Some(error) = send_error {
+        return Err(error.into());
     }
     Ok(())
 }
@@ -93,10 +117,17 @@ pub async fn client(
                 if let Err(error) = scope.spawn(async move {
                     let _owner = owner;
                     let mut counter = 0;
-                    while let Some(packet) = driver.rx.recv().await {
-                        send(&connection, id, &mut counter, &packet)?;
+                    let mut batch = Vec::with_capacity(32);
+                    let pool = Pool::shared();
+                    loop {
+                        let count = driver.rx.recv_many(&mut batch, 32).await;
+                        if count == 0 {
+                            return Ok(());
+                        }
+                        for packet in batch.drain(..) {
+                            send(&connection, id, &mut counter, &packet, &pool)?;
+                        }
                     }
-                    Ok(())
                 }) {
                     // A caller can close after the admission check. Its failed
                     // registration must not end the shared QUIC connection.
@@ -107,6 +138,7 @@ pub async fn client(
                 associations.insert(id, Association {
                     tx,
                     close: scope.close_on_drop(),
+                    generation: 0,
                 });
                 let _ = registration.reply.send(Ok(user));
             }
@@ -138,30 +170,49 @@ pub async fn client(
 fn associate(
     context: &ServerContext,
     id: u32,
+    generation: u64,
     source: std::net::SocketAddr,
     responses: queue::Sender<Reply>,
+    completed: mpsc::UnboundedSender<(u32, u64)>,
 ) -> Result<Association> {
     let scope = context.scope.child();
     let (user, mut driver) = packet_pair(scope.clone());
     let tx = driver.tx.clone();
     let handler = context.handler.clone();
-    let association = scope.clone();
+    let completion = Completion {
+        session: id,
+        generation,
+        sender: completed,
+    };
     scope.spawn(async move {
+        let _completion = completion;
         let work = handler.udp(source, user);
         tokio::pin!(work);
 
+        let mut batch = Vec::with_capacity(32);
         loop {
             tokio::select! {
-                result = &mut work => return result,
-                packet = driver.rx.recv() => {
-                    let Some(packet) = packet else {
+                result = &mut work => {
+                    while let Ok(packet) = driver.rx.try_recv() {
+                        let _ = responses.try_send(Reply {
+                            session: id,
+                            generation,
+                            packet,
+                        });
+                    }
+                    return result;
+                }
+                count = driver.rx.recv_many(&mut batch, 32) => {
+                    if count == 0 {
                         return Ok(());
-                    };
-                    let _ = responses.try_send(Reply {
-                        session: id,
-                        association: association.clone(),
-                        packet,
-                    });
+                    }
+                    for packet in batch.drain(..) {
+                        let _ = responses.try_send(Reply {
+                            session: id,
+                            generation,
+                            packet,
+                        });
+                    }
                 }
             }
         }
@@ -170,6 +221,7 @@ fn associate(
     Ok(Association {
         tx,
         close: scope.close_on_drop(),
+        generation,
     })
 }
 
@@ -182,8 +234,12 @@ pub async fn server(
     let (responses, mut replies) = queue::channel(queue::INITIAL_BYTES, |reply: &Reply| {
         reply.packet.payload.len()
     });
+    let (completed, mut completions) = mpsc::unbounded_channel();
+    let mut generation = 0u64;
     let mut reassembly = Reassembly::default();
     let mut counter = 0;
+    let mut reply_batch = Vec::with_capacity(32);
+    let pool = Pool::shared();
 
     // This expires network associations. Destination-specific policy sessions
     // retain their own idle clocks in the daemon.
@@ -198,7 +254,35 @@ pub async fn server(
         };
 
         tokio::select! {
+            biased;
+            // Hysteria2 UDP datagrams have no wire close frame; waiting for
+            // udp_idle_timeout would stall graceful shutdown past the daemon deadline.
             _ = context.stopping.cancelled() => return Ok(()),
+            _ = context.scope.cancelled() => return Ok(()),
+            count = replies.recv_many(&mut reply_batch, 32) => {
+                if count == 0 {
+                    return Ok(());
+                }
+                for reply in reply_batch.drain(..) {
+                    // A queued response from an expired association must not be sent
+                    // through a later association reusing the same wire session ID.
+                    if associations
+                        .get(&reply.session)
+                        .is_some_and(|entry| entry.generation == reply.generation)
+                    {
+                        send(&connection, reply.session, &mut counter, &reply.packet, &pool)?;
+                        associations.touch(&reply.session, Instant::now());
+                    }
+                }
+            }
+            Some((session, done_gen)) = completions.recv() => {
+                if associations
+                    .get(&session)
+                    .is_some_and(|entry| entry.generation == done_gen)
+                {
+                    associations.remove(&session);
+                }
+            }
             _ = expire => {
                 associations.expire(retention, Instant::now());
             }
@@ -225,9 +309,17 @@ pub async fn server(
                             continue;
                         }
                     }
-                    let Ok(association) =
-                        associate(&context, id, connection.remote_address(), responses.clone())
-                    else {
+                    generation = generation
+                        .checked_add(1)
+                        .ok_or_else(|| anyhow::anyhow!("Hysteria UDP generation exhausted"))?;
+                    let Ok(association) = associate(
+                        &context,
+                        id,
+                        generation,
+                        connection.remote_address(),
+                        responses.clone(),
+                        completed.clone(),
+                    ) else {
                         return Ok(());
                     };
                     associations.insert(id, association, now);
@@ -237,21 +329,6 @@ pub async fn server(
                 let association = associations.get(&id).expect("UDP association");
                 if association.tx.try_send(packet).is_ok() {
                     associations.touch(&id, now);
-                }
-            }
-            reply = replies.recv() => {
-                let Some(reply) = reply else {
-                    return Ok(());
-                };
-                // A queued response from an expired association must not be sent
-                // through a later association reusing the same wire session ID.
-                if reply.association.is_closed() {
-                    continue;
-                }
-
-                if associations.contains_key(&reply.session) {
-                    send(&connection, reply.session, &mut counter, &reply.packet)?;
-                    associations.touch(&reply.session, Instant::now());
                 }
             }
         }

@@ -433,3 +433,297 @@ async fn client_retires_cached_session_on_idle_timeout() -> Result<()> {
     })
     .await?
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_connect_survives_single_waiter_cancellation_and_fans_out_failures() -> Result<()>
+{
+    struct GatedCarrier {
+        inner: LoopbackCarrier,
+        started: tokio::sync::Notify,
+        release: tokio_util::sync::CancellationToken,
+        fail: bool,
+    }
+
+    impl Connector for GatedCarrier {
+        fn capabilities(&self) -> Capabilities {
+            self.inner.capabilities()
+        }
+        fn scope(&self) -> &Scope {
+            self.inner.scope()
+        }
+        fn tcp_scoped(
+            &self,
+            target: Endpoint,
+            caller: Scope,
+        ) -> BoxFuture<'_, Result<p::BoxStream>> {
+            self.inner.tcp_scoped(target, caller)
+        }
+        fn udp_scoped(&self, _target: Endpoint, caller: Scope) -> BoxFuture<'_, Result<Datagram>> {
+            Box::pin(async move {
+                self.inner.dials.fetch_add(1, Ordering::SeqCst);
+                self.started.notify_waiters();
+                self.release.cancelled().await;
+                if self.fail {
+                    anyhow::bail!("carrier refused UDP");
+                }
+                let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
+                let scope = self.inner.scope.child().tracked_by(&caller);
+                let (datagram, driver) = p::packet_pair(scope.clone());
+                let parts = driver.into_parts();
+                let mut outbound = parts.rx;
+                let inbound = parts.tx;
+                let close = parts.close;
+                let send_socket = socket.clone();
+                let recv_socket = socket;
+                scope.spawn(async move {
+                    let _close = close;
+                    let mut buf = vec![0u8; 65535];
+                    loop {
+                        tokio::select! {
+                            packet = outbound.recv() => {
+                                let Some(packet) = packet else { return Ok(()); };
+                                let target = p::socket_addr(&packet.target)?;
+                                send_socket.send_to(&packet.payload, target).await?;
+                            }
+                            received = recv_socket.recv_from(&mut buf) => {
+                                let (len, peer) = received?;
+                                if inbound.send(Packet {
+                                    target: p::target(peer),
+                                    payload: Bytes::copy_from_slice(&buf[..len]),
+                                }).await.is_err() {
+                                    return Ok(());
+                                }
+                            }
+                        }
+                    }
+                })?;
+                Ok(datagram)
+            })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (local_addr, cert_pem, server_scope, _calls) = start_test_server().await?;
+
+        // 1. Two concurrent callers share one connect(); cancelling the first must not abort the second.
+        let carrier_scope = Scope::new();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let release = tokio_util::sync::CancellationToken::new();
+        let carrier = Arc::new(GatedCarrier {
+            inner: LoopbackCarrier {
+                scope: carrier_scope.clone(),
+                dials: dials.clone(),
+            },
+            started: tokio::sync::Notify::new(),
+            release: release.clone(),
+            fail: false,
+        });
+        let options = Hysteria2OutboundConfig {
+            server: p::target(local_addr),
+            password: "secret".into(),
+            tls: Some(TlsClientConfig {
+                server_name: Some("localhost".into()),
+                certificate: Some(cert_pem.clone()),
+            }),
+            obfs_password: None,
+        };
+        let client = Arc::new(Client::new(
+            ServerEndpoint {
+                address: p::target(local_addr),
+                resolver: Arc::new(NoopResolver),
+            },
+            carrier.clone(),
+            &options,
+        )?);
+
+        let notified = carrier.started.notified();
+        let scope1 = Scope::new();
+        let c1 = client.clone();
+        let s1 = scope1.clone();
+        let t1 = tokio::spawn(async move { c1.tcp(p::target(local_addr), s1).await });
+        notified.await;
+
+        let mut t2 = Box::pin(client.tcp(p::target(local_addr), Scope::new()));
+        assert!(futures_util::poll!(&mut t2).is_pending());
+
+        scope1.close();
+        assert!(t1.await?.is_err());
+
+        release.cancel();
+        let mut stream2 = t2.await?;
+        let mut greeting = [0u8; 5];
+        stream2.read_exact(&mut greeting).await?;
+        assert_eq!(&greeting, b"hello");
+        assert_eq!(dials.load(Ordering::SeqCst), 1);
+        drop(stream2);
+        client.drain();
+        carrier_scope.wait().await;
+
+        // 2. Concurrent callers waiting on a failing connect() all fail from a single attempt.
+        let fail_scope = Scope::new();
+        let fail_dials = Arc::new(AtomicUsize::new(0));
+        let fail_release = tokio_util::sync::CancellationToken::new();
+        let fail_carrier = Arc::new(GatedCarrier {
+            inner: LoopbackCarrier {
+                scope: fail_scope.clone(),
+                dials: fail_dials.clone(),
+            },
+            started: tokio::sync::Notify::new(),
+            release: fail_release.clone(),
+            fail: true,
+        });
+        let fail_client = Arc::new(Client::new(
+            ServerEndpoint {
+                address: p::target(local_addr),
+                resolver: Arc::new(NoopResolver),
+            },
+            fail_carrier.clone(),
+            &options,
+        )?);
+
+        let notified = fail_carrier.started.notified();
+        let fc1 = fail_client.clone();
+        let f1 = tokio::spawn(async move { fc1.tcp(p::target(local_addr), Scope::new()).await });
+        notified.await;
+        let mut f2 = Box::pin(fail_client.tcp(p::target(local_addr), Scope::new()));
+        assert!(futures_util::poll!(&mut f2).is_pending());
+        fail_release.cancel();
+
+        assert!(f1.await?.is_err());
+        assert!(f2.await.is_err());
+        assert_eq!(fail_dials.load(Ordering::SeqCst), 1);
+
+        server_scope.close();
+        server_scope.wait().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn server_drain_finishes_active_tcp_and_udp_and_rejects_new_sessions() -> Result<()> {
+    struct DrainHandler {
+        tcp_release: tokio_util::sync::CancellationToken,
+        udp_admitted: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    impl p::InboundHandler for DrainHandler {
+        fn tcp(
+            &self,
+            _: std::net::SocketAddr,
+            _: Endpoint,
+            mut stream: p::BoxStream,
+            _: Scope,
+        ) -> BoxFuture<'_, Result<()>> {
+            let release = self.tcp_release.clone();
+            Box::pin(async move {
+                stream.write_all(b"hi").await?;
+                release.cancelled().await;
+                stream.write_all(b"bye").await?;
+                stream.shutdown().await?;
+                let _ = stream.read(&mut [0]).await;
+                Ok(())
+            })
+        }
+
+        fn udp(&self, _: std::net::SocketAddr, mut packets: Datagram) -> BoxFuture<'_, Result<()>> {
+            let admitted = self.udp_admitted.clone();
+            Box::pin(async move {
+                let _ = admitted.send(());
+                while let Some(packet) = packets.rx.recv().await {
+                    let done = packet.payload.as_ref() == b"done";
+                    packets.tx.send(packet).await?;
+                    if done {
+                        break;
+                    }
+                }
+                Ok(())
+            })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let cert_pem = certificate.cert.pem();
+        let server = Server::new(&Hysteria2InboundConfig {
+            listen: "127.0.0.1:0".parse()?,
+            password: "secret".into(),
+            tls: TlsServerConfig {
+                certificate: cert_pem.clone(),
+                private_key: certificate.signing_key.serialize_pem(),
+            },
+            obfs_password: None,
+        })?;
+        let server_scope = Scope::new();
+        let stopping = tokio_util::sync::CancellationToken::new();
+        let tcp_release = tokio_util::sync::CancellationToken::new();
+        let (udp_tx, mut udp_rx) = tokio::sync::mpsc::unbounded_channel();
+        let BoundServer { local_addr, run } = server
+            .bind(
+                "127.0.0.1:0".parse()?,
+                ServerContext {
+                    handler: Arc::new(DrainHandler {
+                        tcp_release: tcp_release.clone(),
+                        udp_admitted: udp_tx,
+                    }),
+                    scope: server_scope.clone(),
+                    stopping: stopping.clone(),
+                    udp_idle_timeout: Duration::from_secs(30),
+                },
+            )
+            .await?;
+        let server_run = tokio::spawn(run);
+
+        let carrier_scope = Scope::new();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let client = test_client(local_addr, &cert_pem, carrier_scope.clone(), dials)?;
+
+        let mut tcp = client.tcp(p::target(local_addr), Scope::new()).await?;
+        let mut hi = [0u8; 2];
+        tcp.read_exact(&mut hi).await?;
+        assert_eq!(&hi, b"hi");
+
+        let dest = Endpoint::Domain {
+            name: "example.com".into(),
+            port: 53,
+        };
+        let mut udp1 = client.udp(dest.clone(), Scope::new()).await?;
+        udp1.tx
+            .send(Packet {
+                target: dest.clone(),
+                payload: Bytes::from_static(b"first"),
+            })
+            .await?;
+        assert_eq!(udp1.rx.recv().await.unwrap().payload.as_ref(), b"first");
+        assert!(udp_rx.recv().await.is_some());
+
+        // Start draining: existing TCP must continue, new UDP must not be admitted,
+        // and idle UDP sessions must not stall drain for 30s.
+        stopping.cancel();
+
+        let udp2 = client.udp(dest.clone(), Scope::new()).await?;
+        udp2.tx
+            .send(Packet {
+                target: dest,
+                payload: Bytes::from_static(b"rejected"),
+            })
+            .await?;
+
+        tcp_release.cancel();
+        let mut bye = [0u8; 3];
+        tcp.read_exact(&mut bye).await?;
+        assert_eq!(&bye, b"bye");
+
+        drop(tcp);
+        drop(udp1);
+        drop(udp2);
+        client.drain();
+
+        server_run.await??;
+        server_scope.wait().await;
+        carrier_scope.wait().await;
+        assert!(udp_rx.try_recv().is_err());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

@@ -1,6 +1,7 @@
 //! I/O adaptation only. h3-quinn retains HTTP/3's Quinn stream implementation.
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use h3::quic::{self, BidiStream, RecvStream, SendStream, SendStreamUnframed};
+use kotoconn_protocol::ChunkReader;
 use std::{
     io,
     pin::Pin,
@@ -11,8 +12,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 type Error = quic::StreamErrorIncoming;
 
 pub struct Receive {
-    pub prefix: Bytes,
-    lent: usize,
+    reader: ChunkReader,
     inner: h3_quinn::RecvStream,
 }
 
@@ -20,9 +20,9 @@ impl RecvStream for Receive {
     type Buf = Bytes;
 
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<Bytes>, Error>> {
-        debug_assert_eq!(self.lent, 0);
-        if !self.prefix.is_empty() {
-            return Poll::Ready(Ok(Some(std::mem::take(&mut self.prefix))));
+        debug_assert!(!self.reader.is_lent());
+        if self.reader.has_pending() {
+            return Poll::Ready(Ok(Some(self.reader.take_pending())));
         }
         self.inner.poll_data(cx)
     }
@@ -53,8 +53,7 @@ impl Stream {
         Self {
             send,
             recv: Receive {
-                prefix: Bytes::new(),
-                lent: 0,
+                reader: ChunkReader::new(),
                 inner,
             },
             owner: None,
@@ -64,23 +63,15 @@ impl Stream {
 
 impl AsyncRead for Stream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        debug_assert_eq!(self.recv.lent, 0);
-        if out.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        if self.recv.prefix.is_empty() {
-            let Some(bytes) = ready!(self.recv.inner.poll_data(cx)).map_err(io::Error::other)?
-            else {
-                return Poll::Ready(Ok(()));
-            };
-            self.recv.prefix = bytes;
-        }
-        let length = out.remaining().min(self.recv.prefix.len());
-        out.put_slice(&self.recv.prefix.split_to(length));
+        let this = self.get_mut();
+        let inner = &mut this.recv.inner;
+        ready!(this.recv.reader.poll_read(cx, out, |cx| {
+            inner.poll_data(cx).map_err(io::Error::other)
+        }))?;
         Poll::Ready(Ok(()))
     }
 }
@@ -107,26 +98,19 @@ impl AsyncWrite for Stream {
 
 impl kotoconn_protocol::Stream for Stream {
     fn poll_read_chunk(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         _buffer: &mut kotoconn_protocol::ChunkBuffer,
     ) -> Poll<io::Result<Bytes>> {
-        debug_assert_eq!(self.recv.lent, 0);
-        if self.recv.prefix.is_empty() {
-            let Some(bytes) = ready!(self.recv.inner.poll_data(cx)).map_err(io::Error::other)?
-            else {
-                return Poll::Ready(Ok(Bytes::new()));
-            };
-            self.recv.prefix = bytes;
-        }
-        self.recv.lent = self.recv.prefix.len();
-        Poll::Ready(Ok(self.recv.prefix.clone()))
+        let this = self.get_mut();
+        let inner = &mut this.recv.inner;
+        this.recv
+            .reader
+            .poll_read_chunk(cx, |cx| inner.poll_data(cx).map_err(io::Error::other))
     }
 
-    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
-        debug_assert!(bytes <= self.recv.lent);
-        self.recv.lent -= bytes;
-        self.recv.prefix.advance(bytes);
+    fn consume_chunk(self: Pin<&mut Self>, bytes: usize) {
+        self.get_mut().recv.reader.consume_chunk(bytes);
     }
 
     fn poll_write_chunk(
@@ -208,10 +192,11 @@ pub async fn classify(mut stream: Stream) -> anyhow::Result<(bool, Stream)> {
     let frame = quinn::VarInt::decode(&mut &prefix[..length])?.into_inner();
     let tcp = frame == crate::wire::TCP_REQUEST;
     if !tcp {
-        let mut restored = Vec::with_capacity(length + stream.recv.prefix.remaining());
+        let pending = stream.recv.reader.take_pending();
+        let mut restored = Vec::with_capacity(length + pending.len());
         restored.extend_from_slice(&prefix[..length]);
-        restored.extend_from_slice(&stream.recv.prefix);
-        stream.recv.prefix = restored.into();
+        restored.extend_from_slice(&pending);
+        stream.recv.reader.set_pending(restored.into());
     }
     Ok((tcp, stream))
 }
