@@ -802,7 +802,8 @@ async fn shutdown_deadline_reports_forced_network_cleanup() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hysteria_shared_connection_keeps_siblings_alive_and_retires_when_unused() -> Result<()> {
+async fn hysteria_shared_connection_keeps_siblings_alive_caches_idle_and_retires_on_drain()
+-> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct CountUdp {
         lower: System,
@@ -868,11 +869,14 @@ async fn hysteria_shared_connection_keeps_siblings_alive_and_retires_when_unused
         assert_eq!(calls.load(Ordering::SeqCst), 1);
 
         drop(packets);
-        // The configured client itself stays alive. No fixed idle timer is needed
-        // to release its manager, QUIC drivers, and lower UDP carrier.
-        client_scope.wait().await;
+        // connections_closed completes while the idle QUIC session stays cached.
+        client.connections_closed().await;
         udp_roundtrip(&client, udp).await?;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        // Draining the outbound retires the cached idle QUIC session and its
+        // lower UDP carrier immediately without waiting for the idle timeout.
+        client.drain();
         client_scope.wait().await;
         client_scope.close();
         scope.close();
