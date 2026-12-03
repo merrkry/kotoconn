@@ -26,9 +26,9 @@ fn native_gso_preserves_dual_stack_payload_sequence_and_checksums() {
         let (output, mut input) = queue::channel(INITIAL, Transmit::size);
         let counters = Counters::new(INITIAL);
         counters.outstanding.store(data.len(), Ordering::Release);
-        let mut storage = Storage::new(Pool::default(), counters, true);
+        let mut storage = Storage::tx(Pool::default(), counters);
         for part in data.chunks(8192) {
-            storage.push(Bytes::copy_from_slice(part));
+            storage.as_tx_mut().push(Bytes::copy_from_slice(part));
         }
         let repr = TcpRepr {
             payload: &[],
@@ -39,12 +39,12 @@ fn native_gso_preserves_dual_stack_payload_sequence_and_checksums() {
             &output,
             ip,
             repr,
-            std::num::NonZeroU16::new(1200),
-            &storage,
+            emit::Offload::Gso(std::num::NonZeroU16::new(1200).unwrap()),
+            storage.as_tx(),
             0..data.len(),
         )
         .unwrap();
-        let Transmit::TcpGso {
+        let Transmit::TcpOffload {
             packet,
             segment_size,
             payload,
@@ -53,13 +53,14 @@ fn native_gso_preserves_dual_stack_payload_sequence_and_checksums() {
             panic!()
         };
         assert!(payload.len() > 1);
+        assert_eq!(segment_size, std::num::NonZeroU16::new(1200));
         smoltcp::socket::tcp::Buffer::dequeue_allocated(&mut storage, data.len());
         let mut full_packet = packet.to_vec();
         for part in payload {
             full_packet.extend_from_slice(&part);
         }
         let packet = Bytes::from(full_packet);
-        let header = crate::platform::offload::tcp_gso_header(&packet, segment_size).unwrap();
+        let header = crate::platform::offload::tcp_offload_header(&packet, segment_size).unwrap();
         let header = tun_rs::VirtioNetHdr::decode(&header).unwrap();
         assert_eq!(header.flags, 1);
         assert_eq!(header.gso_size, 1200);
@@ -103,6 +104,7 @@ async fn dynamic_receive_window_preserves_advertised_space_when_target_falls() {
         Link {
             mtu: 1280,
             gso: false,
+            checksum_offload: false,
         },
         ready,
         1,
@@ -222,4 +224,212 @@ async fn dynamic_receive_window_preserves_advertised_space_when_target_falls() {
     assert_eq!(conn.shared.rx.outstanding.load(Ordering::Acquire), INITIAL);
     assert_eq!(final_ack, Some((TcpSeqNumber(101) + INITIAL, 0)));
     drop(stream);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn single_segment_tcp_uses_checksum_offload_without_gso() {
+    for ipv6 in [false, true] {
+        let source: IpAddress = if ipv6 { "fd00::1" } else { "192.0.2.1" }.parse().unwrap();
+        let destination: IpAddress = if ipv6 { "fd00::2" } else { "192.0.2.2" }.parse().unwrap();
+        let data: Vec<u8> = (0..1000).map(|n| (n % 251) as u8).collect();
+        let repr = TcpRepr {
+            src_port: 443,
+            dst_port: 12345,
+            control: TcpControl::Psh,
+            seq_number: TcpSeqNumber(100),
+            ack_number: Some(TcpSeqNumber(77)),
+            window_len: 1234,
+            window_scale: None,
+            max_seg_size: None,
+            sack_permitted: false,
+            sack_ranges: [None; 3],
+            timestamp: None,
+            payload: &data,
+        };
+        let ip = IpRepr::new(source, destination, IpProtocol::Tcp, repr.buffer_len(), 64);
+        let (output, mut input) = queue::channel(INITIAL, Transmit::size);
+        let counters = Counters::new(INITIAL);
+        counters.outstanding.store(data.len(), Ordering::Release);
+        let mut storage = Storage::tx(Pool::default(), counters);
+        storage.as_tx_mut().push(Bytes::copy_from_slice(&data));
+        let repr = TcpRepr {
+            payload: &[],
+            ..repr
+        };
+        emit::emit_scattered(
+            &mut PacketArena::default(),
+            &output,
+            ip,
+            repr,
+            emit::Offload::Checksum,
+            storage.as_tx(),
+            0..data.len(),
+        )
+        .unwrap();
+        let Transmit::TcpOffload {
+            packet,
+            payload,
+            segment_size,
+        } = input.try_recv().unwrap()
+        else {
+            panic!("expected single-segment TcpOffload");
+        };
+        assert!(payload.is_empty());
+        assert!(segment_size.is_none());
+        let header = crate::platform::offload::tcp_offload_header(&packet, None).unwrap();
+        let header = tun_rs::VirtioNetHdr::decode(&header).unwrap();
+        assert_eq!(header.flags, 1);
+        assert_eq!(header.gso_type, 0);
+        assert_eq!(header.gso_size, 0);
+        assert_eq!(header.csum_start, if ipv6 { 40 } else { 20 });
+        assert_eq!(header.csum_offset, 16);
+
+        // Completing the partial checksum at csum_start.. must produce a valid TCP checksum.
+        let mut wire = packet.to_vec();
+        let start = usize::from(header.csum_start);
+        let sum = !crate::checksum::data(&wire[start..]);
+        wire[start + 16..start + 18].copy_from_slice(&sum.to_be_bytes());
+        let decoded = Decoder::default()
+            .decode(&wire, Instant::now())
+            .unwrap()
+            .into_owned();
+        let (_, tcp) = decoded.tcp().unwrap();
+        assert_eq!(tcp.payload, data);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_established_tcp_survives_past_timeout_with_keepalive_and_expires_when_unanswered() {
+    let flow = FlowKey {
+        source: "192.0.2.2:12345".parse().unwrap(),
+        destination: "198.51.100.1:443".parse().unwrap(),
+    };
+    let (ready, _runnable) = mpsc::unbounded_channel();
+    let mut conn = Connection::new(
+        flow,
+        Link {
+            mtu: 1280,
+            gso: false,
+            checksum_offload: false,
+        },
+        ready,
+        1,
+        Pool::default(),
+    )
+    .unwrap();
+    let (output, mut replies) = queue::channel(INITIAL, Transmit::size);
+    let mut arena = PacketArena::default();
+
+    let syn = TcpRepr {
+        src_port: flow.source.port(),
+        dst_port: flow.destination.port(),
+        control: TcpControl::Syn,
+        seq_number: TcpSeqNumber(100),
+        ack_number: None,
+        window_len: 65535,
+        window_scale: Some(7),
+        max_seg_size: Some(1220),
+        sack_permitted: false,
+        sack_ranges: [None; 3],
+        timestamp: None,
+        payload: &[],
+    };
+    let ip = IpRepr::new(
+        flow.source.ip().into(),
+        flow.destination.ip().into(),
+        IpProtocol::Tcp,
+        syn.buffer_len(),
+        64,
+    );
+    let start = Instant::now();
+    conn.input(&ip, &syn, start, &output, &mut arena);
+    let _ = conn.poll(start, false, &output, &mut arena);
+    let Transmit::Packet(synack_bytes) = replies.try_recv().unwrap() else {
+        panic!("expected SYN-ACK");
+    };
+    let synack_packet = Decoder::default()
+        .decode(&synack_bytes, start)
+        .unwrap()
+        .into_owned();
+    let (_, synack) = synack_packet.tcp().unwrap();
+    let server_next = synack.seq_number + 1;
+
+    let ack = TcpRepr {
+        control: TcpControl::None,
+        seq_number: TcpSeqNumber(101),
+        ack_number: Some(server_next),
+        window_scale: None,
+        max_seg_size: None,
+        ..syn
+    };
+    let ack_ip = IpRepr::new(
+        flow.source.ip().into(),
+        flow.destination.ip().into(),
+        IpProtocol::Tcp,
+        ack.buffer_len(),
+        64,
+    );
+    conn.input(&ack_ip, &ack, start, &output, &mut arena);
+    let turn = conn.poll(start, false, &output, &mut arena);
+    let _stream = turn.accepted.expect("handshake established");
+    while replies.try_recv().is_ok() {}
+
+    // Idle connection survives past the 120s timeout (to 180s) when keepalive probes are ACKed.
+    let mut probes_answered = 0usize;
+    let target = start + Duration::from_secs(180);
+    let mut now = start;
+    let mut deadline = match turn.progress {
+        Progress::Idle(Some(at)) => at,
+        _ => panic!("expected keepalive deadline on established idle connection"),
+    };
+    while now < target {
+        now = deadline.min(target);
+        let turn = conn.poll(now, false, &output, &mut arena);
+        assert!(
+            !matches!(turn.progress, Progress::Closed),
+            "idle connection closed while keepalives were answered at {:?}",
+            now - start
+        );
+        while let Ok(Transmit::Packet(bytes)) = replies.try_recv() {
+            let probe_packet = Decoder::default().decode(&bytes, now).unwrap().into_owned();
+            let (_, probe) = probe_packet.tcp().unwrap();
+            assert_eq!(probe.seq_number, server_next - 1);
+            probes_answered += 1;
+            conn.input(&ack_ip, &ack, now, &output, &mut arena);
+        }
+        let turn = conn.poll(now, false, &output, &mut arena);
+        deadline = match turn.progress {
+            Progress::Idle(Some(at)) => at,
+            Progress::Again => now,
+            other => panic!(
+                "unexpected progress while alive: {}",
+                matches!(other, Progress::Closed)
+            ),
+        };
+    }
+    assert!(probes_answered >= 3, "expected keepalive probes every 45s");
+
+    // Once the peer stops answering keepalive probes, the connection still times out at ~120s.
+    let silence_start = now;
+    let mut closed = false;
+    for _ in 0..32 {
+        now = deadline;
+        let turn = conn.poll(now, false, &output, &mut arena);
+        while replies.try_recv().is_ok() {}
+        match turn.progress {
+            Progress::Closed => {
+                closed = true;
+                break;
+            }
+            Progress::Idle(Some(at)) => deadline = at,
+            Progress::Again => {}
+            _ => panic!("unexpected progress waiting for timeout"),
+        }
+        assert!(now - silence_start <= Duration::from_secs(130));
+    }
+    assert!(closed, "unanswered idle connection must still time out");
+    assert!(!conn.closed_normally);
+    assert!(now - silence_start >= Duration::from_secs(115));
+    assert!(now - silence_start <= Duration::from_secs(125));
 }

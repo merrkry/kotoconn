@@ -68,6 +68,16 @@ pub(crate) struct Lease {
 
 impl Lease {
     pub fn resize(&mut self, bytes: usize, now: Instant) -> bool {
+        self.resize_inner(bytes, now, true)
+    }
+
+    /// Resize without signalling global pressure on failure, used for
+    /// speculative over-reservation that falls back to an exact size.
+    pub fn try_resize(&mut self, bytes: usize, now: Instant) -> bool {
+        self.resize_inner(bytes, now, false)
+    }
+
+    fn resize_inner(&mut self, bytes: usize, now: Instant, notify_pressure: bool) -> bool {
         if bytes == self.bytes {
             return true;
         }
@@ -79,9 +89,11 @@ impl Lease {
         };
         if bytes > self.bytes && total > state.capacity.target(now) {
             drop(state);
-            // Wake even idle owners. Their incomplete datagrams must not hold
-            // the shared allowance until timeout while other workers drop input.
-            self.limits.0.pressure.send_replace(());
+            if notify_pressure {
+                // Wake even idle owners. Their incomplete datagrams must not hold
+                // the shared allowance until timeout while other workers drop input.
+                self.limits.0.pressure.send_replace(());
+            }
             return false;
         }
         state.used = total;

@@ -1,27 +1,60 @@
-use super::storage::Storage;
+use super::storage::TxStorage;
 use crate::{storage::PacketArena, transmit::Transmit};
 use bytes::Bytes;
 use kotoconn_protocol::queue;
 use smoltcp::{phy::ChecksumCapabilities, wire::*};
-use std::result::Result;
+use std::{num::NonZeroU16, result::Result};
+
+#[derive(Clone, Copy)]
+pub(super) enum Offload {
+    None,
+    Checksum,
+    Gso(NonZeroU16),
+}
+
+impl Offload {
+    pub fn for_packet(segment_size: Option<NonZeroU16>, checksum_offload: bool) -> Self {
+        if let Some(size) = segment_size {
+            Self::Gso(size)
+        } else if checksum_offload {
+            Self::Checksum
+        } else {
+            Self::None
+        }
+    }
+
+    fn segment_size(self) -> Option<NonZeroU16> {
+        match self {
+            Self::Gso(size) => Some(size),
+            Self::None | Self::Checksum => None,
+        }
+    }
+
+    fn uses_checksum_offload(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
 
 pub(super) fn emit_scattered(
     arena: &mut PacketArena,
     output: &queue::Sender<Transmit>,
     ip: IpRepr,
     repr: TcpRepr<'_>,
-    segment_size: Option<std::num::NonZeroU16>,
-    storage: &Storage,
+    offload: Offload,
+    storage: &TxStorage,
     range: std::ops::Range<usize>,
 ) -> Result<(), (queue::Error, usize)> {
+    let segment_size = offload.segment_size();
     if range.is_empty() {
-        return emit(arena, output, ip, repr, segment_size);
+        debug_assert!(segment_size.is_none());
+        return emit(arena, output, ip, repr);
     }
     let count = storage.segment_count(range.clone());
     // Small non-GSO segments pack cheaply into PacketArena's shared block and
     // avoid writev/Vec<Bytes> per-packet overhead; large frames (e.g. jumbo MTU)
     // benefit from skipping the payload copy.
     let scattered = segment_size.is_some() || (ip.buffer_len() > 4096 && count <= 64);
+    let offload_checksum = offload.uses_checksum_offload();
     let cost = crate::storage::charge(ip.buffer_len())
         + if scattered {
             count * std::mem::size_of::<Bytes>()
@@ -51,7 +84,12 @@ pub(super) fn emit_scattered(
             &ip.dst_addr(),
             &checksums,
         );
-        if segment_size.is_some() {
+        if parts.is_none() {
+            storage.copy_range(range.clone(), &mut tcp[repr.header_len()..]);
+        }
+        if offload_checksum {
+            // CHECKSUM_PARTIAL carries the folded pseudo-header sum, without
+            // complement. Linux completes the TCP checksum (and segmentation for GSO).
             let seed = checksum::pseudo_header(
                 &ip.src_addr(),
                 &ip.dst_addr(),
@@ -67,7 +105,6 @@ pub(super) fn emit_scattered(
                 &ip.dst_addr(),
             );
         } else {
-            storage.copy_range(range.clone(), &mut tcp[repr.header_len()..]);
             crate::checksum::fill_tcp(
                 &mut TcpPacket::new_unchecked(tcp),
                 &ip.src_addr(),
@@ -75,14 +112,16 @@ pub(super) fn emit_scattered(
             );
         }
     });
-    permit.send(match (segment_size, parts) {
-        (Some(size), Some(payload)) => Transmit::TcpGso {
+    permit.send(if offload_checksum {
+        Transmit::TcpOffload {
             packet,
-            payload,
-            segment_size: size.get(),
-        },
-        (None, Some(payload)) => Transmit::PacketVectors { packet, payload },
-        _ => Transmit::Packet(packet),
+            payload: parts.unwrap_or_default(),
+            segment_size,
+        }
+    } else if let Some(payload) = parts {
+        Transmit::PacketVectors { packet, payload }
+    } else {
+        Transmit::Packet(packet)
     });
     Ok(())
 }
@@ -92,7 +131,6 @@ pub(super) fn emit(
     output: &queue::Sender<Transmit>,
     ip: IpRepr,
     repr: TcpRepr<'_>,
-    segment_size: Option<std::num::NonZeroU16>,
 ) -> Result<(), (queue::Error, usize)> {
     let cost = crate::storage::charge(ip.buffer_len());
     let permit = output.try_reserve(cost).map_err(|error| (error, cost))?;
@@ -104,27 +142,8 @@ pub(super) fn emit(
         // SAFETY: The arena allocated the complete IP/TCP packet length.
         let mut tcp = TcpPacket::new_unchecked(&mut *payload);
         repr.emit(&mut tcp, &ip.src_addr(), &ip.dst_addr(), &checksums);
-        if segment_size.is_some() {
-            // CHECKSUM_PARTIAL carries the folded pseudo-header sum, without
-            // complement. Linux completes the TCP checksum and segmentation.
-            let seed = checksum::pseudo_header(
-                &ip.src_addr(),
-                &ip.dst_addr(),
-                IpProtocol::Tcp,
-                repr.buffer_len() as u32,
-            );
-            tcp.set_checksum(seed);
-        } else {
-            crate::checksum::fill_tcp(&mut tcp, &ip.src_addr(), &ip.dst_addr());
-        }
+        crate::checksum::fill_tcp(&mut tcp, &ip.src_addr(), &ip.dst_addr());
     });
-    permit.send(match segment_size {
-        Some(size) => Transmit::TcpGso {
-            packet,
-            payload: Vec::new(),
-            segment_size: size.get(),
-        },
-        None => Transmit::Packet(packet),
-    });
+    permit.send(Transmit::Packet(packet));
     Ok(())
 }

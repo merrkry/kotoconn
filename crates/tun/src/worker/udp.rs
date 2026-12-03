@@ -1,4 +1,4 @@
-use super::Worker;
+use super::{BlockedToken, Worker};
 use crate::{
     packet::{FlowId, FlowKey, Packet, RouteKey},
     transmit::Transmit,
@@ -6,7 +6,6 @@ use crate::{
 };
 use anyhow::Result;
 use kotoconn_protocol::{self as p, Scope, queue};
-use smoltcp::wire::IpProtocol;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -15,7 +14,7 @@ pub(super) struct UdpEntry {
     pub scope: Scope,
     pub generation: u64,
     pub direct: Option<crate::udp_direct::Direct>,
-    pub blocked: u64,
+    pub blocked: Option<BlockedToken>,
 }
 
 impl Drop for UdpEntry {
@@ -39,7 +38,7 @@ impl Drop for Completion {
 impl Worker {
     pub(super) fn remove_udp(&mut self, flow: &FlowKey) -> Option<UdpEntry> {
         let entry = self.udp.remove(flow)?;
-        self.clear_blocked(entry.blocked);
+        self.blocked.remove(entry.blocked);
         Some(entry)
     }
 
@@ -51,30 +50,19 @@ impl Worker {
         else {
             return;
         };
-        if entry.direct.is_none() {
+        let Some(direct) = &mut entry.direct else {
             return;
-        }
-        let old_blocked = std::mem::take(&mut entry.blocked);
-        self.clear_blocked(old_blocked);
-        // SAFETY: `entry` and `entry.direct` were checked above.
-        let entry = self.udp.get_mut(&flow).expect("live UDP entry");
+        };
+        self.blocked.remove(entry.blocked.take());
         let progress = if entry.scope.is_closed() {
             crate::udp_direct::Progress::Closed
         } else {
-            entry
-                .direct
-                .as_mut()
-                .expect("direct UDP")
-                .poll(&self.output)
+            direct.poll(&self.output)
         };
         match progress {
             crate::udp_direct::Progress::Idle => {}
             crate::udp_direct::Progress::Blocked(bytes) => {
-                let seq = self.next_blocked_seq();
-                // SAFETY: `entry` was just looked up and not removed.
-                self.udp.get_mut(&flow).expect("live UDP entry").blocked = seq;
-                self.blocked
-                    .insert(seq, (FlowId::Udp(flow, generation), bytes));
+                entry.blocked = Some(self.blocked.insert(FlowId::Udp(flow, generation), bytes));
             }
             crate::udp_direct::Progress::Closed => {
                 self.udp.remove(&flow);
@@ -91,9 +79,7 @@ impl Worker {
         let Some((flow, payload)) = packet.udp_with_checksum(verified) else {
             return Ok(false);
         };
-        let owner = self
-            .shared
-            .owner(RouteKey::Flow(u8::from(IpProtocol::Udp), flow));
+        let owner = self.shared.owner(RouteKey::udp(flow));
         if owner != self.id {
             self.forward_packet(packet, owner);
             return Ok(false);
@@ -139,26 +125,32 @@ impl Worker {
             };
             let stopping = self.context.stopping.clone();
             let reply_activity = activity.clone();
-            scope.spawn(async move {
-                let _completion = completion;
-                let replies = udp_replies(flow, replies, output, reply_activity);
-                lifetime
-                    .run(async {
-                        tokio::select! {
-                            _ = stopping.cancelled() => Ok(()),
-                            result = handler.udp(flow.source, association) => result,
-                            result = replies => result,
-                        }
-                    })
-                    .await
-            })?;
+            if scope
+                .spawn(async move {
+                    let _completion = completion;
+                    let replies = udp_replies(flow, replies, output, reply_activity);
+                    lifetime
+                        .run(async {
+                            tokio::select! {
+                                _ = stopping.cancelled() => Ok(()),
+                                result = handler.udp(flow.source, association) => result,
+                                result = replies => result,
+                            }
+                        })
+                        .await
+                })
+                .is_err()
+            {
+                // Scope closed concurrently; do not insert an unspawned association.
+                return Ok(false);
+            }
 
             self.udp.insert(
                 flow,
                 UdpEntry {
                     packets: Some(packets),
                     direct: None,
-                    blocked: 0,
+                    blocked: None,
                     scope,
                     generation,
                 },
@@ -171,7 +163,7 @@ impl Worker {
         let entry = self.udp.get_mut(&flow).expect("admitted UDP flow");
         let segment = frame
             .and_then(|frame| frame.udp_segment_size)
-            .map(usize::from)
+            .map(|size| usize::from(size.get()))
             .unwrap_or(payload.len().max(1));
         // Empty UDP payloads are still one complete datagram.
         let mut parts = payload.chunks(segment).peekable();

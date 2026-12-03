@@ -11,6 +11,30 @@ use std::{net::SocketAddr, ops::Deref, sync::Arc};
 use tokio::time::Instant;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum TransportProtocol {
+    Tcp,
+    Udp,
+}
+
+impl TransportProtocol {
+    pub fn from_ip(protocol: IpProtocol) -> Option<Self> {
+        match protocol {
+            IpProtocol::Tcp => Some(Self::Tcp),
+            IpProtocol::Udp => Some(Self::Udp),
+            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn checksum_offset(self) -> u16 {
+        match self {
+            Self::Tcp => 16,
+            Self::Udp => 6,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct FlowKey {
     pub source: SocketAddr,
     pub destination: SocketAddr,
@@ -81,6 +105,10 @@ impl Packet<'_> {
             Payload::Owned(bytes) => Some(bytes),
             Payload::Borrowed(_) => None,
         }
+    }
+
+    pub fn transport(&self) -> Option<TransportProtocol> {
+        TransportProtocol::from_ip(self.ip.next_header())
     }
 
     pub fn storage_size(&self) -> usize {
@@ -184,15 +212,52 @@ impl FragmentKey {
 #[derive(Clone, Copy)]
 pub(super) struct Fragment {
     pub id: u32,
-    pub offset: usize,
+    pub offset: u16,
     pub more: bool,
-    pub prefix_len: usize,
+    pub prefix_len: u16,
+}
+
+/// Owned IP header metadata cached alongside `Received` so ingress does not
+/// repeat full IP parsing across offload normalization, worker routing, and
+/// cross-queue forwarding.
+#[derive(Clone)]
+pub(crate) struct IpMeta {
+    ip: IpRepr,
+    payload_offset: u16,
+    fragment: Option<Fragment>,
+}
+
+impl IpMeta {
+    pub fn payload_offset(&self) -> usize {
+        usize::from(self.payload_offset)
+    }
+
+    pub fn bind<'a>(&self, data: &'a [u8]) -> Parsed<'a> {
+        let start = usize::from(self.payload_offset);
+        let end = start + self.ip.payload_len();
+        debug_assert!(end <= data.len());
+        Parsed {
+            ip: self.ip.clone(),
+            payload: &data[start..end],
+            fragment: self.fragment,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum RouteKey {
-    Flow(u8, FlowKey),
+    Flow(TransportProtocol, FlowKey),
     Fragment(FragmentKey),
+}
+
+impl RouteKey {
+    pub fn tcp(flow: FlowKey) -> Self {
+        Self::Flow(TransportProtocol::Tcp, flow)
+    }
+
+    pub fn udp(flow: FlowKey) -> Self {
+        Self::Flow(TransportProtocol::Udp, flow)
+    }
 }
 
 pub(crate) struct Parsed<'a> {
@@ -202,8 +267,27 @@ pub(crate) struct Parsed<'a> {
 }
 
 impl<'a> Parsed<'a> {
+    pub fn transport(&self) -> Option<TransportProtocol> {
+        TransportProtocol::from_ip(self.ip.next_header())
+    }
+
     pub fn is_supported_transport(&self) -> bool {
-        matches!(self.ip.next_header(), IpProtocol::Tcp | IpProtocol::Udp)
+        self.transport().is_some()
+    }
+
+    pub fn is_fragment(&self) -> bool {
+        self.fragment.is_some()
+    }
+
+    pub fn meta(&self, data: &[u8]) -> IpMeta {
+        let offset = self.payload.as_ptr() as usize - data.as_ptr() as usize;
+        // SAFETY: Validated IP headers and extension chains fit within a 65535-byte packet.
+        debug_assert!(offset <= usize::from(u16::MAX));
+        IpMeta {
+            ip: self.ip.clone(),
+            payload_offset: offset as u16,
+            fragment: self.fragment,
+        }
     }
 
     pub fn route(&self) -> Option<RouteKey> {
@@ -233,9 +317,7 @@ impl<'a> Parsed<'a> {
         if self.fragment.is_some_and(|fragment| fragment.offset != 0) {
             return None;
         }
-        if !matches!(self.ip.next_header(), IpProtocol::Tcp | IpProtocol::Udp) {
-            return None;
-        }
+        let protocol = self.transport()?;
         let ports = self.payload.get(..4)?;
         // SAFETY: get above established all four bytes of the transport ports.
         debug_assert!(ports.len() == 4);
@@ -243,7 +325,7 @@ impl<'a> Parsed<'a> {
         let destination = u16::from_be_bytes([ports[2], ports[3]]);
         (destination != 0).then(|| {
             RouteKey::Flow(
-                u8::from(self.ip.next_header()),
+                protocol,
                 FlowKey {
                     source: SocketAddr::new(self.ip.src_addr().into(), source),
                     destination: SocketAddr::new(self.ip.dst_addr().into(), destination),
@@ -282,18 +364,6 @@ impl<'a> Parsed<'a> {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn offload_transport(data: &[u8]) -> Option<(IpProtocol, usize)> {
-    let parsed = parse(data)?;
-    if parsed.fragment.is_some() {
-        return None;
-    }
-    Some((
-        parsed.ip.next_header(),
-        parsed.payload.as_ptr() as usize - data.as_ptr() as usize,
-    ))
-}
-
 pub(crate) fn parse(data: &[u8]) -> Option<Parsed<'_>> {
     // SAFETY: IpVersion::of_packet reads the first byte without checking length.
     data.first()?;
@@ -323,12 +393,12 @@ pub(crate) fn parse(data: &[u8]) -> Option<Parsed<'_>> {
             }
             let fragment = (packet.more_frags() || packet.frag_offset() != 0).then_some((
                 u32::from(packet.ident()),
-                usize::from(packet.frag_offset()),
+                packet.frag_offset(),
                 packet.more_frags(),
             ));
             if let Some((_, offset, more)) = fragment
                 && (packet.payload().is_empty()
-                    || offset + packet.payload().len() > 65515
+                    || usize::from(offset) + packet.payload().len() > 65515
                     || (more && !packet.payload().len().is_multiple_of(8)))
             {
                 return None;
@@ -340,7 +410,7 @@ pub(crate) fn parse(data: &[u8]) -> Option<Parsed<'_>> {
                     id,
                     offset,
                     more,
-                    prefix_len: usize::from(packet.header_len()),
+                    prefix_len: u16::from(packet.header_len()),
                 }),
             )
         }
@@ -445,9 +515,10 @@ fn ipv6_extensions(
                 ) {
                     return None;
                 }
-                let offset = usize::from(fragment.frag_offset) * 8;
+                let offset = fragment.frag_offset * 8;
                 let more = fragment.more_frags;
                 let id = fragment.ident;
+                let prefix_len = u16::try_from(initial_len - payload.len()).ok()?;
                 // RFC 6946 atomic fragments never interact with queued fragments.
                 return Some((
                     protocol,
@@ -456,7 +527,7 @@ fn ipv6_extensions(
                         id,
                         offset,
                         more,
-                        prefix_len: initial_len - payload.len(),
+                        prefix_len,
                     }),
                 ));
             }

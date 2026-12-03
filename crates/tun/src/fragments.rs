@@ -59,16 +59,37 @@ impl Pending {
             return false;
         }
         let retained = self.retained + frame.allocation_size;
-        let capacity = self.frames.capacity().max(self.frames.len() + 1);
-        if !self
-            .lease
-            .resize(retained + capacity * size_of::<Received>(), now)
-        {
-            return false;
-        }
-
-        self.frames.reserve_exact(1);
-        if !self.lease.resize(
+        if self.frames.len() == self.frames.capacity() {
+            let exact = self.frames.len() + 1;
+            let step = if self.frames.capacity() == 0 {
+                4
+            } else {
+                (self.frames.capacity() * 2).min(MAX_PENDING_FRAGMENTS)
+            };
+            let target = if step > exact
+                && self
+                    .lease
+                    .try_resize(retained + step * size_of::<Received>(), now)
+            {
+                step
+            } else if self
+                .lease
+                .resize(retained + exact * size_of::<Received>(), now)
+            {
+                exact
+            } else {
+                return false;
+            };
+            self.frames.reserve_exact(target - self.frames.len());
+            if self.frames.capacity() > target
+                && !self.lease.resize(
+                    retained + self.frames.capacity() * size_of::<Received>(),
+                    now,
+                )
+            {
+                return false;
+            }
+        } else if !self.lease.resize(
             retained + self.frames.capacity() * size_of::<Received>(),
             now,
         ) {
@@ -142,6 +163,9 @@ impl Shard {
         if key.is_ipv6() {
             debug_assert!(self.active_ipv6 > 0);
             self.active_ipv6 -= 1;
+        }
+        if self.entries.is_empty() {
+            self.next_expiry = None;
         }
         Some(entry)
     }
@@ -323,12 +347,7 @@ impl Routes {
                 .map(|owner| Delivery {
                     owner,
                     binding: entry.binding.clone(),
-                    frame: Received {
-                        bytes: bytes::Bytes::new(),
-                        allocation_size: 0,
-                        checksum_verified: false,
-                        udp_segment_size: None,
-                    },
+                    frame: Received::new(bytes::Bytes::new(), 0),
                     pending: None,
                 });
         }
@@ -402,8 +421,6 @@ impl Routes {
             .is_some_and(|entry| Arc::ptr_eq(&entry.binding, binding))
         {
             state.remove_entry(&binding.key);
-            // Keep the scheduled deadline until the next expiry scan. Clearing
-            // it here would wake the supervisor for every completed datagram.
         }
     }
 
@@ -485,12 +502,8 @@ mod tests {
 
     fn received(bytes: impl Into<Bytes>) -> Received {
         let bytes = bytes.into();
-        Received {
-            allocation_size: bytes.len(),
-            bytes,
-            checksum_verified: false,
-            udp_segment_size: None,
-        }
+        let len = bytes.len();
+        Received::new(bytes, len)
     }
 
     fn frames(ipv6: bool, tcp: bool) -> Vec<Bytes> {
@@ -674,12 +687,7 @@ mod tests {
             // A short view can retain a much larger allocation.
             let mut block = vec![0; allowance];
             block[..frames[1].len()].copy_from_slice(&frames[1]);
-            let frame = Received {
-                bytes: Bytes::from(block).slice(..frames[1].len()),
-                allocation_size: allowance,
-                checksum_verified: false,
-                udp_segment_size: None,
-            };
+            let frame = Received::new(Bytes::from(block).slice(..frames[1].len()), allowance);
             assert!(route(&routes, frame, now).is_none());
             assert!(limits.reserve(allowance, now).is_some());
 
@@ -779,5 +787,43 @@ mod tests {
         )
         .unwrap();
         assert!(!Arc::ptr_eq(&binding, &reused.binding));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn new_orphan_after_clean_completion_wakes_expire_and_releases_storage() {
+        let allowance = 4096;
+        let limits = Limits::new(allowance);
+        let routes = Routes::new(1, limits.clone());
+        let mut decoder = Decoder::new(limits.clone());
+        let first_set = frames(false, false);
+        let now = Instant::now();
+
+        // Complete a full datagram cleanly at t = 0, emptying the shard.
+        let mut completed = Vec::new();
+        for frame in &first_set {
+            if let Some(delivery) = route(&routes, received(frame.to_vec()), now) {
+                completed.extend(decode(&routes, &mut decoder, delivery, now));
+            }
+        }
+        assert_eq!(completed.len(), 1);
+        assert!(limits.reserve(allowance, now).is_some());
+
+        // Poll `expire()` once so it observes an empty shard and waits on `changed`.
+        let mut expiring = Box::pin(routes.expire());
+        assert!(futures_util::poll!(expiring.as_mut()).is_pending());
+
+        // Before the old 60s deadline elapses, a new orphan fragment arrives.
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let orphan_at = Instant::now();
+        let second_set = frames(false, false);
+        assert!(route(&routes, received(second_set[1].to_vec()), orphan_at).is_none());
+        assert!(limits.reserve(allowance, orphan_at).is_none());
+
+        // `Routes::expire()` must wake on the new orphan's deadline and evict it.
+        tokio::time::timeout(REASSEMBLY_LIFETIME + Duration::from_secs(5), expiring)
+            .await
+            .expect("Routes::expire stalled on stale next_expiry");
+        assert_eq!(Instant::now(), orphan_at + REASSEMBLY_LIFETIME);
+        assert!(limits.reserve(allowance, Instant::now()).is_some());
     }
 }

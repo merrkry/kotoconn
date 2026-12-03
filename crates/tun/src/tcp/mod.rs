@@ -51,6 +51,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) struct Link {
     pub mtu: usize,
     pub gso: bool,
+    pub checksum_offload: bool,
 }
 
 struct Shared {
@@ -142,10 +143,12 @@ pub(crate) struct Connection {
     shared: Arc<Shared>,
     admitted: bool,
     host: Host,
+    checksum_offload: bool,
     epoch: Instant,
     started: bool,
     rx_capacity: Capacity,
     tx_capacity: Capacity,
+    tx_wake_pending: bool,
     closed_normally: bool,
     direct: Option<direct::Direct>,
     handed_over: bool,
@@ -193,13 +196,18 @@ impl Connection {
             id: FlowId::Tcp(flow, generation),
             pool: pool.clone(),
         });
-        let rx = Storage::new(pool.clone(), rx_counters, false);
-        let tx = Storage::new(pool, tx_counters, true);
+        let rx = Storage::rx(pool.clone(), rx_counters);
+        let tx = Storage::tx(pool, tx_counters);
         let mut socket = tcp::Socket::with_buffers(rx, tx);
         // Small replies and trailers must progress while earlier bytes await ACK.
         socket.set_nagle_enabled(false);
         socket.set_congestion_control(tcp::CongestionControl::Cubic);
         socket.set_timeout(Some(smoltcp::time::Duration::from_secs(120)));
+        // Probe idle established connections below the 120s timeout so quiet local
+        // peers answer keepalive ACKs while unreachable peers still time out at 120s.
+        socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(45)));
+        socket.set_min_rto(smoltcp::time::Duration::from_millis(200));
+        socket.set_initial_rto(smoltcp::time::Duration::from_millis(200));
         socket
             .listen(IpEndpoint::new(
                 flow.destination.ip().into(),
@@ -217,10 +225,12 @@ impl Connection {
                 local: flow.destination.ip().into(),
                 initial_sequence: None,
             },
+            checksum_offload: link.checksum_offload,
             epoch: Instant::now(),
             started: false,
             rx_capacity: Capacity::new(INITIAL),
             tx_capacity: Capacity::new(INITIAL),
+            tx_wake_pending: false,
             closed_normally: false,
             direct: None,
             handed_over: false,
@@ -268,18 +278,29 @@ impl Connection {
         self.host.now = smoltcp::time::Instant::from_micros(
             now.saturating_duration_since(self.epoch).as_micros() as i64,
         );
-        self.rx_capacity
-            .complete(self.shared.rx.released.swap(0, Ordering::AcqRel), now);
-        self.tx_capacity
-            .complete(self.shared.tx.released.swap(0, Ordering::AcqRel), now);
-        self.shared.rx.target.store(
-            self.rx_capacity.target(now).min(MAX_WINDOW),
-            Ordering::Release,
-        );
-        self.shared.tx.target.store(
-            self.tx_capacity.target(now).min(MAX_WINDOW),
-            Ordering::Release,
-        );
+        if self.shared.rx.released.load(Ordering::Relaxed) != 0 {
+            let released = self.shared.rx.released.swap(0, Ordering::AcqRel);
+            self.rx_capacity.complete(released, now);
+        }
+        if self.shared.tx.released.load(Ordering::Relaxed) != 0 {
+            let released = self.shared.tx.released.swap(0, Ordering::AcqRel);
+            self.tx_capacity.complete(released, now);
+            if released != 0 {
+                self.tx_wake_pending = true;
+            }
+        }
+        let rx_target = self.rx_capacity.target(now).min(MAX_WINDOW);
+        if rx_target != self.shared.rx.target.load(Ordering::Relaxed) {
+            self.shared.rx.target.store(rx_target, Ordering::Release);
+        }
+        let tx_target = self.tx_capacity.target(now).min(MAX_WINDOW);
+        let prev_tx_target = self.shared.tx.target.load(Ordering::Relaxed);
+        if tx_target != prev_tx_target {
+            self.shared.tx.target.store(tx_target, Ordering::Release);
+            if tx_target > prev_tx_target {
+                self.tx_wake_pending = true;
+            }
+        }
     }
 
     pub fn input(
@@ -298,7 +319,7 @@ impl Connection {
         if let Some((ip, repr)) = self.socket.process(&mut self.host, ip, repr) {
             // Immediate ACKs may be lost like network packets. Data ownership is
             // unaffected; the peer retries and TCP still schedules later ACKs.
-            let _ = emit::emit(arena, output, ip, repr, None);
+            let _ = emit::emit(arena, output, ip, repr);
         }
         if self.socket.state() == State::TimeWait
             || (previous == State::LastAck
@@ -326,9 +347,10 @@ impl Connection {
         arena: &mut PacketArena,
     ) {
         self.socket
-            .receive_context(|storage| storage.source = source);
+            .receive_context(|storage| storage.as_rx_mut().source = source);
         self.input(&packet.ip, repr, now, output, arena);
-        self.socket.receive_context(|storage| storage.source = None);
+        self.socket
+            .receive_context(|storage| storage.as_rx_mut().source = None);
     }
 
     pub fn poll(
@@ -348,15 +370,15 @@ impl Connection {
             && let Some(attachment) = self.shared.attachment.pop()
         {
             self.handed_over = true;
-            self.direct = Some(direct::Direct::new(attachment));
+            self.tx_wake_pending = false;
+            let waker = std::task::Waker::from(self.shared.clone());
+            self.direct = Some(direct::Direct::new(attachment, waker));
         }
         if let Some(direct) = &mut self.direct {
-            let waker = std::task::Waker::from(self.shared.clone());
-            let mut cx = Context::from_waker(&waker);
             let result = if self.socket.state() == State::Closed && !self.closed_normally {
                 Err(reset_error())
             } else {
-                direct.poll(&mut self.socket, &self.shared, &mut cx)
+                direct.poll(&mut self.socket, &self.shared)
             };
             if !matches!(result, Ok(false)) {
                 // SAFETY: The state remains installed throughout its synchronous poll.
@@ -381,7 +403,7 @@ impl Connection {
                     if self
                         .socket
                         .send_buffer(|buffer| {
-                            let n = buffer.push(bytes);
+                            let n = buffer.as_tx_mut().push(bytes);
                             (n, ())
                         })
                         .is_err()
@@ -397,9 +419,10 @@ impl Connection {
             if self.socket.can_recv() {
                 let shared = &self.shared;
                 let _ = self.socket.recv_buffer(|buffer| {
+                    let rx = buffer.as_rx_mut();
                     let mut count = 0;
                     for _ in 0..32 {
-                        let Some(bytes) = buffer.take() else {
+                        let Some(bytes) = rx.take() else {
                             break;
                         };
                         count += bytes.len();
@@ -420,10 +443,14 @@ impl Connection {
                 self.shared.eof.store(true, Ordering::Release);
                 self.shared.reader.wake();
             }
-            self.shared.writer.wake();
-            if self.socket.state() == State::Closed && !self.closed_normally {
+            let closed = self.socket.state() == State::Closed;
+            if closed && !self.closed_normally {
                 self.shared.reset.store(true, Ordering::Release);
                 self.shared.reader.wake();
+            }
+            if self.tx_wake_pending || closed {
+                self.tx_wake_pending = false;
+                self.shared.writer.wake();
             }
         }
         if self.socket.state() == State::TimeWait && stopping {
@@ -433,6 +460,7 @@ impl Connection {
                 accepted,
             };
         }
+        let checksum_offload = self.checksum_offload;
         for _ in 0..32 {
             let mut sent = false;
             let result = self.socket.dispatch_scattered(
@@ -443,8 +471,8 @@ impl Connection {
                         output,
                         ip,
                         repr,
-                        meta.segmentation_offload_size,
-                        storage,
+                        emit::Offload::for_packet(meta.segmentation_offload_size, checksum_offload),
+                        storage.as_tx(),
                         range,
                     );
                     sent = result.is_ok();
@@ -535,5 +563,5 @@ pub(crate) fn reject(
         return Ok(());
     }
     let (ip, repr) = tcp::Socket::<tcp::SocketBuffer>::rst_reply(ip, repr);
-    emit::emit(arena, output, ip, repr, None).map_err(|(error, _)| error)
+    emit::emit(arena, output, ip, repr).map_err(|(error, _)| error)
 }

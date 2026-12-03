@@ -1,11 +1,11 @@
 //! Established sockets execute on the flow's worker after daemon routing.
 use super::*;
 use bytes::Buf;
-use kotoconn_protocol::{BoxStream, ChunkBuffer};
+use kotoconn_protocol::{BoxStream, ChunkBuffer, PeerStoppedReading};
 use std::{
     collections::VecDeque,
     io::IoSlice,
-    task::{Poll, ready},
+    task::{Poll, Waker, ready},
 };
 use tokio::sync::oneshot;
 
@@ -38,8 +38,17 @@ impl Drop for Cancellation {
     }
 }
 
-pub(super) struct Direct {
-    pub attachment: Attachment,
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum UploadPhase {
+    Copying,
+    /// The peer stopped reading; discard client upload until its FIN so the
+    /// peer's reply finishes cleanly without resetting the connection.
+    Draining,
+    Done,
+}
+
+struct State {
+    attachment: Attachment,
     buffer: ChunkBuffer,
     upload: VecDeque<Bytes>,
     /// Leading bytes in `upload` that came from `prefix` and were already released
@@ -47,13 +56,18 @@ pub(super) struct Direct {
     unaccounted: usize,
     download: Bytes,
     peer_eof: bool,
-    upload_done: bool,
+    upload_phase: UploadPhase,
     sent: u64,
     received: u64,
 }
 
+pub(super) struct Direct {
+    waker: Waker,
+    state: State,
+}
+
 impl Direct {
-    pub fn new(mut attachment: Attachment) -> Self {
+    pub fn new(mut attachment: Attachment, waker: Waker) -> Self {
         let mut upload = VecDeque::new();
         let prefix = std::mem::take(&mut attachment.prefix);
         let head = std::mem::take(&mut attachment.head);
@@ -65,15 +79,18 @@ impl Direct {
             upload.push_back(head);
         }
         Self {
-            attachment,
-            buffer: ChunkBuffer::default(),
-            upload,
-            unaccounted,
-            download: Bytes::new(),
-            peer_eof: false,
-            upload_done: false,
-            sent: 0,
-            received: 0,
+            waker,
+            state: State {
+                attachment,
+                buffer: ChunkBuffer::default(),
+                upload,
+                unaccounted,
+                download: Bytes::new(),
+                peer_eof: false,
+                upload_phase: UploadPhase::Copying,
+                sent: 0,
+                received: 0,
+            },
         }
     }
 
@@ -81,18 +98,91 @@ impl Direct {
         &mut self,
         socket: &mut tcp::Socket<'static, Storage>,
         shared: &Shared,
-        cx: &mut Context<'_>,
     ) -> io::Result<bool> {
-        let upload = self.upload(socket, shared, cx)?;
-        let download = self.download(socket, shared, cx)?;
+        let mut cx = Context::from_waker(&self.waker);
+        let upload = self.state.upload(socket, shared, &mut cx)?;
+        let download = self.state.download(socket, shared, &mut cx)?;
         Ok(upload.is_ready() && download.is_ready())
     }
 
     pub fn finish(self, result: io::Result<()>) {
         let _ = self
+            .state
             .attachment
             .done
-            .send(result.map(|()| (self.sent, self.received)));
+            .send(result.map(|()| (self.state.sent, self.state.received)));
+    }
+}
+
+impl State {
+    fn release_upload_credit(&mut self, shared: &Shared, count: usize) {
+        let prefix_consumed = count.min(self.unaccounted);
+        self.unaccounted -= prefix_consumed;
+        let accounted = count - prefix_consumed;
+        if accounted > 0 {
+            let old = shared
+                .rx
+                .outstanding
+                .fetch_sub(accounted, Ordering::Relaxed);
+            debug_assert!(old >= accounted);
+            shared.rx.released.fetch_add(accounted, Ordering::Relaxed);
+        }
+    }
+
+    fn begin_draining(&mut self, shared: &Shared) {
+        let queued: usize = self.upload.drain(..).map(|b| b.len()).sum();
+        self.release_upload_credit(shared, queued);
+        self.upload_phase = UploadPhase::Draining;
+    }
+
+    fn drain_upload(
+        &mut self,
+        socket: &mut tcp::Socket<'static, Storage>,
+        shared: &Shared,
+    ) -> Poll<io::Result<()>> {
+        let mut drained_incoming = 0;
+        for _ in 0..32 {
+            let Some(bytes) = shared.incoming.pop() else {
+                break;
+            };
+            drained_incoming += bytes.len();
+        }
+        if drained_incoming > 0 {
+            let old = shared
+                .rx
+                .outstanding
+                .fetch_sub(drained_incoming, Ordering::Relaxed);
+            debug_assert!(old >= drained_incoming);
+            shared
+                .rx
+                .released
+                .fetch_add(drained_incoming, Ordering::Relaxed);
+        }
+        if socket.can_recv() {
+            socket
+                .recv_buffer(|storage| {
+                    let rx = storage.as_rx_mut();
+                    let mut count = 0;
+                    for _ in 0..32 {
+                        let Some(bytes) = rx.take() else {
+                            break;
+                        };
+                        count += bytes.len();
+                    }
+                    shared.rx.released.fetch_add(count, Ordering::Relaxed);
+                    (count, ())
+                })
+                .map_err(io::Error::other)?;
+        }
+        if socket.can_recv() || !shared.incoming.is_empty() {
+            shared.wake();
+            Poll::Pending
+        } else if !socket.may_recv() {
+            self.upload_phase = UploadPhase::Done;
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
     }
 
     fn upload(
@@ -101,8 +191,10 @@ impl Direct {
         shared: &Shared,
         cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
-        if self.upload_done {
-            return Poll::Ready(Ok(()));
+        match self.upload_phase {
+            UploadPhase::Done => return Poll::Ready(Ok(())),
+            UploadPhase::Draining => return self.drain_upload(socket, shared),
+            UploadPhase::Copying => {}
         }
         // Preserve data published before handoff, then append the socket's
         // contiguous receive prefix. One turn writes at most 32 blocks.
@@ -115,9 +207,10 @@ impl Direct {
         if self.upload.len() < 32 && socket.can_recv() {
             socket
                 .recv_buffer(|storage| {
+                    let rx = storage.as_rx_mut();
                     let mut count = 0;
                     while self.upload.len() < 32 {
-                        let Some(bytes) = storage.take() else {
+                        let Some(bytes) = rx.take() else {
                             break;
                         };
                         count += bytes.len();
@@ -135,12 +228,20 @@ impl Direct {
                 debug_assert!(!bytes.is_empty());
                 *vector = IoSlice::new(bytes);
             }
-            let count = ready!(
-                self.attachment
-                    .peer
-                    .as_mut()
-                    .poll_write_vectored(cx, &vectors[..self.upload.len()],)
-            )?;
+            let count = match self
+                .attachment
+                .peer
+                .as_mut()
+                .poll_write_vectored(cx, &vectors[..self.upload.len()])
+            {
+                Poll::Ready(Ok(count)) => count,
+                Poll::Ready(Err(error)) if PeerStoppedReading::is(&error) => {
+                    self.begin_draining(shared);
+                    return self.drain_upload(socket, shared);
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            };
             if count == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
@@ -158,28 +259,35 @@ impl Direct {
                     self.upload.pop_front();
                 }
             }
-            let prefix_written = count.min(self.unaccounted);
-            self.unaccounted -= prefix_written;
-            let accounted = count - prefix_written;
-            if accounted > 0 {
-                let old = shared
-                    .rx
-                    .outstanding
-                    .fetch_sub(accounted, Ordering::Relaxed);
-                debug_assert!(old >= accounted);
-                shared.rx.released.fetch_add(accounted, Ordering::Relaxed);
-            }
+            self.release_upload_credit(shared, count);
             self.sent += count as u64;
         }
 
         if !self.upload.is_empty() || socket.can_recv() || !shared.incoming.is_empty() {
             shared.wake();
         } else if !socket.may_recv() {
-            ready!(self.attachment.peer.as_mut().poll_shutdown(cx))?;
-            self.upload_done = true;
-            return Poll::Ready(Ok(()));
+            match self.attachment.peer.as_mut().poll_shutdown(cx) {
+                Poll::Ready(Ok(())) => {
+                    self.upload_phase = UploadPhase::Done;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(error)) if PeerStoppedReading::is(&error) => {
+                    self.upload_phase = UploadPhase::Done;
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
         } else {
-            ready!(self.attachment.peer.as_mut().poll_flush(cx))?;
+            match self.attachment.peer.as_mut().poll_flush(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) if PeerStoppedReading::is(&error) => {
+                    self.begin_draining(shared);
+                    return self.drain_upload(socket, shared);
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
         }
         Poll::Pending
     }
@@ -194,7 +302,7 @@ impl Direct {
         // and their already-charged `tx.outstanding` credit can be transmitted and ACKed.
         while let Some(bytes) = shared.outgoing.pop() {
             socket
-                .send_buffer(|storage| (storage.push(bytes), ()))
+                .send_buffer(|storage| (storage.as_tx_mut().push(bytes), ()))
                 .map_err(io::Error::other)?;
         }
         for _ in 0..32 {
@@ -226,7 +334,7 @@ impl Direct {
             let bytes = self.download.split_to(count);
             shared.tx.outstanding.fetch_add(count, Ordering::Relaxed);
             socket
-                .send_buffer(|storage| (storage.push(bytes), ()))
+                .send_buffer(|storage| (storage.as_tx_mut().push(bytes), ()))
                 .map_err(io::Error::other)?;
             self.attachment.peer.as_mut().consume_chunk(count);
             self.received += count as u64;
