@@ -6,7 +6,7 @@ use std::{
     fmt, io,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence},
     },
     task::{Context, Poll, ready},
     time::Duration,
@@ -82,6 +82,35 @@ impl From<Error> for io::Error {
             match error {
                 Error::Full => io::ErrorKind::WouldBlock,
                 Error::Closed => io::ErrorKind::BrokenPipe,
+            },
+            error,
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TryRecvError {
+    Empty,
+    Closed,
+}
+
+impl fmt::Display for TryRecvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Empty => "queue empty",
+            Self::Closed => "queue closed",
+        })
+    }
+}
+
+impl std::error::Error for TryRecvError {}
+
+impl From<TryRecvError> for io::Error {
+    fn from(error: TryRecvError) -> Self {
+        io::Error::new(
+            match error {
+                TryRecvError::Empty => io::ErrorKind::WouldBlock,
+                TryRecvError::Closed => io::ErrorKind::BrokenPipe,
             },
             error,
         )
@@ -272,9 +301,10 @@ impl<T> Permit<'_, T> {
         }
         self.sender.0.items.push((item, self.cost));
         self.cost = 0;
-        // Closure may race publication. Whichever observes the published item
-        // releases its credit; SegQueue gives each item to exactly one consumer.
-        if self.sender.is_closed() {
+        // Pair with Receiver::drop's store + SeqCst fence so neither side can
+        // miss the other's publication and strand pooled items in the queue.
+        fence(Ordering::SeqCst);
+        if self.sender.0.closed.load(Ordering::Acquire) {
             self.sender.0.discard();
         }
         self.sender.0.readable.wake();
@@ -350,20 +380,24 @@ impl<T> Receiver<T> {
         std::future::poll_fn(|cx| self.poll_recv(cx)).await
     }
 
-    pub fn try_recv(&mut self) -> Result<T, Error> {
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         if let Some(item) = self.pop_prefix() {
             return Ok(item);
         }
 
         if let Some((item, cost)) = self.shared.items.pop() {
             self.complete(cost);
-            Ok(item)
+            return Ok(item);
+        }
+        if self.shared.senders.load(Ordering::Acquire) == 0 {
+            // Last-sender publication precedes its Release decrement.
+            if let Some((item, cost)) = self.shared.items.pop() {
+                self.complete(cost);
+                return Ok(item);
+            }
+            Err(TryRecvError::Closed)
         } else {
-            Err(if self.shared.senders.load(Ordering::Acquire) == 0 {
-                Error::Closed
-            } else {
-                Error::Full
-            })
+            Err(TryRecvError::Empty)
         }
     }
 
@@ -410,6 +444,7 @@ impl<T> Receiver<T> {
 impl<T> Drop for Receiver<T> {
     fn drop(&mut self) {
         self.shared.closed.store(true, Ordering::Release);
+        fence(Ordering::SeqCst);
         self.shared.discard();
         self.shared.writable.notify_waiters();
     }
@@ -479,5 +514,28 @@ mod tests {
         while let Some(result) = producers.join_next().await {
             result.unwrap();
         }
+    }
+
+    #[test]
+    fn try_recv_distinguishes_empty_final_item_and_closed() {
+        let (tx, mut rx) = channel(128, Vec::<u8>::len);
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(
+            io::Error::from(TryRecvError::Empty).kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        tx.try_send(vec![1, 2]).unwrap();
+        drop(tx);
+        assert_eq!(rx.try_recv(), Ok(vec![1, 2]));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
+        assert_eq!(
+            io::Error::from(TryRecvError::Closed).kind(),
+            io::ErrorKind::BrokenPipe
+        );
+
+        rx.prepend(vec![vec![3]]);
+        assert_eq!(rx.try_recv(), Ok(vec![3]));
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Closed));
     }
 }

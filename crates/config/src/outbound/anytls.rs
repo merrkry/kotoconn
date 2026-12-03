@@ -1,7 +1,7 @@
-use crate::{Endpoint, TlsClientConfig};
-use std::time::Duration;
+use crate::{Endpoint, Redacted, TlsClientConfig};
+use std::{fmt, time::Duration};
 
-#[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
+#[derive(Clone, PartialEq, Eq, ts_rs::TS)]
 #[ts(rename_all = "camelCase", optional_fields)]
 pub struct AnyTlsOutboundConfig {
     pub server: Endpoint,
@@ -11,4 +11,15 @@ pub struct AnyTlsOutboundConfig {
     pub tls: Option<TlsClientConfig>,
     #[ts(optional, type = "Temporal.DurationLike")]
     pub idle_session_timeout: Option<Duration>,
+}
+
+impl fmt::Debug for AnyTlsOutboundConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnyTlsOutboundConfig")
+            .field("server", &self.server)
+            .field("password", &Redacted)
+            .field("tls", &self.tls)
+            .field("idle_session_timeout", &self.idle_session_timeout)
+            .finish()
+    }
 }

@@ -70,14 +70,16 @@ impl<K: Copy + Eq + Hash + Ord, V> ExpiringTable<K, V> {
     }
 
     pub fn next_expiry(&self, retention: Duration) -> Option<Instant> {
-        self.activity.first().map(|(active, _)| *active + retention)
+        self.activity
+            .first()
+            .and_then(|(active, _)| active.checked_add(retention))
     }
 
     /// Remove all entries whose last activity is older than or equal to `now - retention`.
     pub fn expire(&mut self, retention: Duration, now: Instant) -> usize {
         let mut expired = 0;
         while let Some(&(active, key)) = self.activity.first() {
-            if active + retention > now {
+            if active > now || now.saturating_duration_since(active) < retention {
                 break;
             }
             self.remove(&key);
@@ -134,5 +136,15 @@ mod tests {
         assert!(replacement_scope.is_closed());
         assert!(table.next_expiry(retention).is_none());
         assert!(table.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn max_retention_does_not_overflow_next_expiry_or_expire() {
+        let mut table = ExpiringTable::default();
+        let now = Instant::now();
+        table.insert(1u32, (), now);
+        assert_eq!(table.next_expiry(Duration::MAX), None);
+        assert_eq!(table.expire(Duration::MAX, now), 0);
+        assert_eq!(table.len(), 1);
     }
 }

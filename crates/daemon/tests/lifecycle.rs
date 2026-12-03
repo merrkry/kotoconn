@@ -369,3 +369,56 @@ async fn voluntary_exit_drains_cleanly_and_runtime_throw_fails_wait() {
         "daemon.stopped did not resolve on throw"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn runtime_throw_releases_listeners_before_wait_is_called() {
+    let daemon = start(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {
+            let trigger;
+            const crash = new Promise((resolve) => { trigger = resolve; });
+            const direct = await daemon.outbound({
+                via: k.hostNetwork({}),
+                protocol: k.directOutbound(),
+                resolveServer: () => { trigger(); return []; },
+            });
+            await daemon.inbound({
+                implementation: k.socks5Inbound({
+                    listen: { address: k.ip('127.0.0.1'), port: 0 },
+                }),
+                route: flow => k.route(direct, flow.destination),
+                udpIdleTimeout: { seconds: 1 },
+            });
+            daemon.ready();
+            await crash;
+            throw new Error('policy crashed early');
+        }
+        "#,
+        Duration::from_secs(30),
+    )
+    .await;
+
+    let listen = *daemon.listen_addresses().values().next().unwrap();
+    let id = handler(&daemon);
+    let _ = daemon.policy().resolve(&id, "crash".into()).await;
+
+    // Without calling `daemon.wait()`, the listener must be released promptly.
+    tokio::time::timeout(TIMEOUT, async {
+        while !daemon.listen_addresses().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("listener stayed open after policy crash before wait()");
+    assert!(tokio::net::TcpStream::connect(listen).await.is_err());
+
+    let error = tokio::time::timeout(TIMEOUT, daemon.wait())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("policy crashed early"),
+        "{error}"
+    );
+}

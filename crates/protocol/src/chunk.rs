@@ -15,23 +15,130 @@ use tokio::{
 };
 
 thread_local! {
-    // A speculative read must not leave 64 KiB attached to every idle socket.
-    // Native reads finish synchronously, so sockets can share this scratch.
-    static TCP_RECEIVE: RefCell<Option<Lease>> = const { RefCell::new(None) };
+    // A speculative read must not leave 64 KiB attached to every idle stream.
+    // Reads finish synchronously, so streams on a worker thread share this scratch.
+    static RECEIVE_SCRATCH: RefCell<Option<Lease>> = const { RefCell::new(None) };
+}
+
+fn take_receive_scratch(pool: &Pool) -> Lease {
+    RECEIVE_SCRATCH
+        .with_borrow_mut(Option::take)
+        .unwrap_or_else(|| pool.acquire(65536))
+}
+
+fn restore_receive_scratch(lease: Lease) {
+    RECEIVE_SCRATCH.with_borrow_mut(|scratch| {
+        if scratch.is_none() {
+            *scratch = Some(lease);
+        }
+    });
 }
 
 /// Reusable receive storage for I/O implementations that cannot return owned data.
 pub struct ChunkBuffer {
     pool: Pool,
-    lease: Option<Lease>,
 }
 
 impl Default for ChunkBuffer {
     fn default() -> Self {
         Self {
             pool: Pool::shared(),
-            lease: None,
         }
+    }
+}
+
+/// Buffers one received chunk across `AsyncRead` and `Stream::poll_read_chunk` / `consume_chunk`.
+#[derive(Default)]
+pub struct ChunkReader {
+    pending: Bytes,
+    lent: usize,
+}
+
+impl ChunkReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_prefix(bytes: Bytes) -> Self {
+        Self {
+            pending: bytes,
+            lent: 0,
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn is_lent(&self) -> bool {
+        self.lent != 0
+    }
+
+    pub fn set_pending(&mut self, bytes: Bytes) {
+        debug_assert!(self.pending.is_empty());
+        debug_assert_eq!(self.lent, 0);
+        self.pending = bytes;
+    }
+
+    pub fn take_pending(&mut self) -> Bytes {
+        debug_assert_eq!(self.lent, 0);
+        std::mem::take(&mut self.pending)
+    }
+
+    fn poll_fill(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut fill: impl FnMut(&mut Context<'_>) -> Poll<io::Result<Option<Bytes>>>,
+    ) -> Poll<io::Result<bool>> {
+        for _ in 0..32 {
+            if !self.pending.is_empty() {
+                return Poll::Ready(Ok(true));
+            }
+            match ready!(fill(cx))? {
+                Some(bytes) => self.pending = bytes,
+                None => return Poll::Ready(Ok(false)),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+
+    /// Copy up to `out.remaining()` bytes into `out`, returning the byte count written (0 on EOF).
+    pub fn poll_read(
+        &mut self,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+        fill: impl FnMut(&mut Context<'_>) -> Poll<io::Result<Option<Bytes>>>,
+    ) -> Poll<io::Result<usize>> {
+        debug_assert_eq!(self.lent, 0);
+        if out.remaining() == 0 || !ready!(self.poll_fill(cx, fill))? {
+            return Poll::Ready(Ok(0));
+        }
+        let n = out.remaining().min(self.pending.len());
+        out.put_slice(&self.pending[..n]);
+        self.pending.advance(n);
+        Poll::Ready(Ok(n))
+    }
+
+    /// Lend the next non-empty chunk, or an empty `Bytes` on EOF.
+    /// The caller must release every accepted byte through [`Self::consume_chunk`].
+    pub fn poll_read_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        fill: impl FnMut(&mut Context<'_>) -> Poll<io::Result<Option<Bytes>>>,
+    ) -> Poll<io::Result<Bytes>> {
+        debug_assert_eq!(self.lent, 0);
+        if !ready!(self.poll_fill(cx, fill))? {
+            return Poll::Ready(Ok(Bytes::new()));
+        }
+        self.lent = self.pending.len();
+        Poll::Ready(Ok(self.pending.clone()))
+    }
+
+    pub fn consume_chunk(&mut self, bytes: usize) {
+        debug_assert!(bytes <= self.lent);
+        self.lent -= bytes;
+        self.pending.advance(bytes);
     }
 }
 
@@ -72,6 +179,12 @@ pub trait Stream: AsyncRead + AsyncWrite + Send {
         None
     }
 
+    /// Completes once any deferred connection setup has established the
+    /// underlying stream, or returns the setup error.
+    fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
     /// True only after setup when a worker may poll the established byte stream
     /// directly. Codecs can decline and continue using the ordinary chunk relay.
     fn poll_direct(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
@@ -94,18 +207,30 @@ pub trait Stream: AsyncRead + AsyncWrite + Send {
         cx: &mut Context<'_>,
         buffer: &mut ChunkBuffer,
     ) -> Poll<io::Result<Bytes>> {
-        let lease = buffer
-            .lease
-            .get_or_insert_with(|| buffer.pool.acquire(65536));
+        let mut lease = take_receive_scratch(&buffer.pool);
         let mut out = ReadBuf::new(lease.as_mut());
-        ready!(self.as_mut().poll_read(cx, &mut out))?;
+        let result = self.as_mut().poll_read(cx, &mut out);
         let n = out.filled().len();
-        if n == 0 {
-            buffer.lease = None;
-            return Poll::Ready(Ok(Bytes::new()));
+        match result {
+            Poll::Pending => {
+                restore_receive_scratch(lease);
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) => {
+                restore_receive_scratch(lease);
+                Poll::Ready(Err(error))
+            }
+            Poll::Ready(Ok(())) if n == 0 => {
+                restore_receive_scratch(lease);
+                Poll::Ready(Ok(Bytes::new()))
+            }
+            Poll::Ready(Ok(())) if n < 16384 => {
+                let bytes = buffer.pool.copy(&lease.as_ref()[..n]);
+                restore_receive_scratch(lease);
+                Poll::Ready(Ok(bytes))
+            }
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(lease.freeze(n))),
         }
-        // SAFETY: The lease was installed above and remained owned during the read.
-        Poll::Ready(Ok(buffer.lease.take().expect("read lease").publish(n)))
     }
 
     fn poll_write_chunk(
@@ -133,7 +258,7 @@ impl Stream for tokio::net::TcpStream {
         let budget = ready!(coop::poll_proceed(cx));
         loop {
             ready!(self.poll_read_ready(cx))?;
-            let result: io::Result<Bytes> = TCP_RECEIVE.with_borrow_mut(|scratch| {
+            let result: io::Result<Bytes> = RECEIVE_SCRATCH.with_borrow_mut(|scratch| {
                 let lease = scratch.get_or_insert_with(|| buffer.pool.acquire(65536));
                 let n = self.try_read(lease.as_mut())?;
                 if n == 0 {
@@ -225,6 +350,9 @@ impl AsyncWrite for Prefix {
 impl Stream for Prefix {
     fn scope(&self) -> Option<&Scope> {
         self.inner.scope()
+    }
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner.as_mut().poll_ready(cx)
     }
     fn poll_direct(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         if self.bytes.is_empty() {
@@ -380,6 +508,11 @@ impl Direction {
     }
 }
 
+/// Wait for any deferred connection setup on `stream` to establish or fail.
+pub async fn ready(stream: &mut BoxStream) -> io::Result<()> {
+    std::future::poll_fn(|cx| stream.as_mut().poll_ready(cx)).await
+}
+
 /// One executor advances both halves without a duplex buffer or a stream lock.
 pub async fn copy_bidirectional(a: &mut BoxStream, b: &mut BoxStream) -> io::Result<(u64, u64)> {
     let mut upload = Direction::default();
@@ -465,5 +598,51 @@ mod tests {
         let (relayed, reply) = tokio::time::timeout(limit, relaying).await.unwrap();
         assert_eq!(relayed.unwrap(), (0, 8));
         assert_eq!(reply, b"rejected");
+    }
+
+    #[test]
+    fn chunk_reader_handles_partial_reads_lending_empty_frames_and_eof() {
+        use std::collections::VecDeque;
+
+        let mut frames = VecDeque::from([
+            Bytes::new(),
+            Bytes::from_static(b"hello "),
+            Bytes::new(),
+            Bytes::from_static(b"world"),
+        ]);
+        let mut reader = ChunkReader::new();
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let mut out = [0u8; 4];
+        let mut buf = ReadBuf::new(&mut out);
+        assert!(matches!(
+            reader.poll_read(&mut cx, &mut buf, |_| Poll::Ready(Ok(frames.pop_front()))),
+            Poll::Ready(Ok(4))
+        ));
+        assert_eq!(buf.filled(), b"hell");
+
+        let chunk = match reader.poll_read_chunk(&mut cx, |_| Poll::Ready(Ok(frames.pop_front()))) {
+            Poll::Ready(Ok(chunk)) => chunk,
+            other => panic!("expected buffered tail chunk, got {other:?}"),
+        };
+        assert_eq!(chunk.as_ref(), b"o ");
+        reader.consume_chunk(1);
+        assert!(reader.is_lent());
+        reader.consume_chunk(1);
+        assert!(!reader.is_lent());
+
+        let chunk = match reader.poll_read_chunk(&mut cx, |_| Poll::Ready(Ok(frames.pop_front()))) {
+            Poll::Ready(Ok(chunk)) => chunk,
+            other => panic!("expected next non-empty chunk, got {other:?}"),
+        };
+        assert_eq!(chunk.as_ref(), b"world");
+        reader.consume_chunk(5);
+
+        let eof = match reader.poll_read_chunk(&mut cx, |_| Poll::Ready(Ok(frames.pop_front()))) {
+            Poll::Ready(Ok(chunk)) => chunk,
+            other => panic!("expected EOF chunk, got {other:?}"),
+        };
+        assert!(eof.is_empty());
     }
 }

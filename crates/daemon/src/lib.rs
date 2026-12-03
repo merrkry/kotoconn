@@ -218,12 +218,21 @@ impl Daemon {
         tokio::spawn(
             async move {
                 let result = serve(&serving, ready, &tokens).await;
+                if result.is_err() {
+                    tokens.stopping.cancel();
+                    tokens.force.cancel();
+                }
                 // SAFETY: `launch` set the script before spawning this task.
                 let script = serving.script.get().expect("the script is set");
                 script.stop();
                 // The environment drops all JS state before completion is reported.
                 let stopped = script.finished().await.map_err(Error::from);
-                let _ = finished.send(Some(result.and_then(|shutdown| stopped.map(|()| shutdown))));
+                let final_result = result.and_then(|shutdown| stopped.map(|()| shutdown));
+                if final_result.is_err() {
+                    tokens.stopping.cancel();
+                    tokens.force.cancel();
+                }
+                let _ = finished.send(Some(final_result));
             }
             .in_current_span(),
         );
@@ -380,10 +389,11 @@ async fn drain(
     let ordered = async {
         stopping.cancelled().await;
         tracing::debug!("draining resources");
-        resources.drain_tier(Tier::EntryPoint);
-        tokio::join!(resources.released_tier(Tier::EntryPoint), calls.cancelled());
-        resources.drain_tier(Tier::Service);
-        resources.released_tier(Tier::Service).await;
+        tokio::join!(
+            resources.drain_and_release_tier(Tier::EntryPoint),
+            calls.cancelled(),
+        );
+        resources.drain_and_release_tier(Tier::Service).await;
     };
 
     tokio::select! {
@@ -464,12 +474,29 @@ async fn serve(
             tokio::select! {
                 biased;
                 () = &mut startup, if starting => starting = false,
-                exited = &mut stopped => return exited,
+                exited = &mut stopped => {
+                    if starting {
+                        // Drain a startup result that settled concurrently with exit before
+                        // falling back to the exit error, so wait_ready never loses it.
+                        let _ = futures_util::poll!(&mut startup);
+                        ready.send_if_modified(|slot| {
+                            if slot.is_some() {
+                                return false;
+                            }
+                            *slot = Some(match &exited {
+                                Err(error) => Err(error.clone()),
+                                Ok(()) => Err(Error::Closed),
+                            });
+                            true
+                        });
+                    }
+                    return exited;
+                }
             }
         }
     };
 
-    tokio::select! {
+    let result = tokio::select! {
         biased;
         _ = force.cancelled() => {
             // Calls after the deadline would wait for an environment that is stopping.
@@ -481,5 +508,15 @@ async fn serve(
             Ok(()) => Error::Closed,
             Err(error) => error.into(),
         }),
+    };
+    if let Err(error) = &result {
+        ready.send_if_modified(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(Err(error.clone()));
+            true
+        });
     }
+    result
 }

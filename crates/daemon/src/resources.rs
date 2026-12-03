@@ -15,14 +15,14 @@ use std::{
     collections::HashMap,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::watch,
+    sync::{Notify, watch},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
@@ -43,8 +43,10 @@ pub(crate) struct Manager {
     pub sessions: Sessions,
     next: AtomicU64,
     registry: Mutex<Registry>,
+    /// Woken when a resource is released or loses its last dependent.
+    released_notify: Notify,
     /// The first inbound failure, which also starts daemon shutdown.
-    failure: watch::Sender<Option<String>>,
+    failure: Arc<OnceLock<String>>,
     shutdown: CancellationToken,
     this: Weak<Manager>,
 }
@@ -61,9 +63,9 @@ struct Entry {
     /// find the entry until that finishes.
     live: Option<Live>,
     lifetime: Arc<Lifetime>,
-    /// The resource this one was created on, such as an outbound's carrier.
-    uses: Option<ResourceId>,
-    /// Open resources created on this one; it cannot close while any remain.
+    /// Resources this one was created on, such as an outbound's carrier.
+    uses: Vec<ResourceId>,
+    /// Unreleased resources created on this one; it cannot end while any remain.
     users: usize,
 }
 
@@ -99,7 +101,7 @@ struct Lifetime {
 struct Built {
     native: Native,
     lifetime: Arc<Lifetime>,
-    uses: Option<ResourceId>,
+    uses: Vec<ResourceId>,
     /// Completes when the resource has no accepted work left to drain.
     idle: BoxFuture<'static, ()>,
     /// Releases resources that outlive accepted work, such as idle connection pools.
@@ -108,16 +110,19 @@ struct Built {
     run: Option<BoxFuture<'static, Result<()>>>,
 }
 
-/// A reference held while a resource is created on it, so it cannot close meanwhile.
+/// References held while a resource is created on them, so they cannot end meanwhile.
 struct Reservation<'a> {
     manager: &'a Manager,
-    id: Option<ResourceId>,
+    ids: Vec<ResourceId>,
 }
 
 impl Drop for Reservation<'_> {
     fn drop(&mut self) {
-        if let Some(id) = self.id {
-            self.manager.release_user(&mut self.manager.registry(), id);
+        if !self.ids.is_empty() {
+            let mut registry = self.manager.registry();
+            for id in self.ids.drain(..) {
+                self.manager.release_user(&mut registry, id);
+            }
         }
     }
 }
@@ -149,7 +154,8 @@ impl Manager {
                 accepting: true,
                 entries: HashMap::new(),
             }),
-            failure: watch::Sender::new(None),
+            released_notify: Notify::new(),
+            failure: Arc::new(OnceLock::new()),
             shutdown,
             this: this.clone(),
         })
@@ -164,7 +170,7 @@ impl Manager {
     }
 
     pub fn failure(&self) -> Option<String> {
-        self.failure.borrow().clone()
+        self.failure.get().cloned()
     }
 
     /// Abort every resource, including ones still being created.
@@ -234,7 +240,7 @@ impl Manager {
 
         let mut reservation = Reservation {
             manager: self,
-            id: None,
+            ids: Vec::new(),
         };
         let built = match &config {
             ResourceConfig::Inbound(config) => self.inbound(InboundId(id.0), config).await?,
@@ -244,7 +250,7 @@ impl Manager {
                 self.dns_listener(InboundId(id.0), config).await?
             }
         };
-        debug_assert_eq!(built.uses, reservation.id);
+        debug_assert_eq!(built.uses, reservation.ids);
 
         let lifetime = built.lifetime.clone();
         let mut registry = self.registry();
@@ -252,8 +258,8 @@ impl Manager {
             lifetime.scope.close();
             bail!("the daemon is shutting down");
         }
-        // The reservation becomes the entry's use of the resource it was created on.
-        reservation.id = None;
+        // The reservation becomes the entry's use of the resources it was created on.
+        reservation.ids.clear();
         let label = config.label().map(str::to_owned);
         registry.entries.insert(
             id,
@@ -308,7 +314,7 @@ impl Manager {
         let selected = select(&live.native).context("referenced resource has the wrong kind")?;
 
         entry.users += 1;
-        reservation.id = Some(id);
+        reservation.ids.push(id);
         Ok(selected)
     }
 
@@ -316,6 +322,9 @@ impl Manager {
         if let Some(entry) = registry.entries.get_mut(&id) {
             debug_assert!(entry.users > 0, "each use is released once");
             entry.users = entry.users.saturating_sub(1);
+            if entry.users == 0 {
+                self.released_notify.notify_waiters();
+            }
         }
     }
 
@@ -324,8 +333,14 @@ impl Manager {
             !config.udp_idle_timeout.is_zero(),
             "UDP idle timeout must be positive"
         );
+        Instant::now()
+            .checked_add(config.udp_idle_timeout)
+            .context("UDP idle timeout is out of range")?;
         if let Some(sniff) = &config.sniff {
             ensure!(!sniff.timeout.is_zero(), "sniff timeout must be positive");
+            Instant::now()
+                .checked_add(sniff.timeout)
+                .context("sniff timeout is out of range")?;
         }
 
         let lifetime = Lifetime::new(self.root.child());
@@ -361,7 +376,7 @@ impl Manager {
         Ok(Built {
             native: Native::Inbound(bound.address),
             lifetime,
-            uses: None,
+            uses: Vec::new(),
             idle: Box::pin(async move { scope.wait().await }),
             on_drain: None,
             run: Some(bound.run),
@@ -394,7 +409,7 @@ impl Manager {
         Ok(Built {
             native: Native::Inbound(InboundAddress::Socket(bound.address)),
             lifetime,
-            uses: None,
+            uses: Vec::new(),
             idle: Box::pin(async move { scope.wait().await }),
             on_drain: None,
             run: Some(bound.run),
@@ -457,7 +472,7 @@ impl Manager {
         Ok(Built {
             native: Native::Outbound(outbound),
             lifetime,
-            uses: reservation.id,
+            uses: reservation.ids.clone(),
             idle: Box::pin(async move { idle.connections_closed().await }),
             on_drain: Some(Box::new(move || drain.drain())),
             run: None,
@@ -492,7 +507,7 @@ impl Manager {
         Ok(Built {
             native: Native::DnsService(service),
             lifetime,
-            uses: reservation.id,
+            uses: reservation.ids.clone(),
             idle: Box::pin(async move { queries.wait().await }),
             on_drain: None,
             run: None,
@@ -515,11 +530,17 @@ impl Manager {
         let (outbound, lifetime) = self.open_outbound(id)?;
 
         ensure!(probe.length > 0, "a probe reads at least one response byte");
+        ensure!(!probe.timeout.is_zero(), "probe timeout must be positive");
         let started = Instant::now();
+        let deadline = started
+            .checked_add(probe.timeout)
+            .context("probe timeout is out of range")?;
         let exchange = async {
             let mut stream = outbound.tcp_scoped(probe.target, Scope::new()).await?;
+            kotoconn_protocol::ready(&mut stream).await?;
             if !probe.request.is_empty() {
                 stream.write_all(&probe.request).await?;
+                stream.flush().await?;
             }
 
             let mut response = vec![0; probe.length];
@@ -540,7 +561,7 @@ impl Manager {
         tokio::select! {
             biased;
             _ = lifetime.admission.cancelled() => bail!("outbound is closed"),
-            result = tokio::time::timeout(probe.timeout, exchange) => {
+            result = tokio::time::timeout_at(deadline, exchange) => {
                 result.context("probe timed out")?
             }
         }
@@ -570,10 +591,7 @@ impl Manager {
 
                 if let Err(error) = &result {
                     tracing::error!(error = %format_args!("{error:#}"), "inbound failed; shutting down");
-                    failure.send_if_modified(|failure| {
-                        failure.get_or_insert_with(|| format!("{error:#}"));
-                        true
-                    });
+                    let _ = failure.set(format!("{error:#}"));
                     // A full shutdown unwinds the policy entry function, which may need to
                     // undo host configuration that depended on this inbound.
                     shutdown.cancel();
@@ -604,7 +622,11 @@ impl Manager {
             let deadline = *deadline
                 .wait_for(Option::is_some)
                 .await
-                .unwrap_or_else(|_| unreachable!("the lifetime owns the deadline"));
+                .unwrap_or_else(|_| {
+                    // SAFETY: `lifetime` is held by this supervisor task across `wait_for`,
+                    // so its `deadline` sender cannot be dropped.
+                    unreachable!("the lifetime owns the deadline")
+                });
             // SAFETY: wait_for returned a value that its predicate accepted.
             tokio::time::sleep_until(deadline.expect("deadline is set")).await;
         };
@@ -627,22 +649,39 @@ impl Manager {
         debug_assert!(live.is_some(), "only the supervisor releases its entry");
         drop(live);
 
-        self.registry().entries.remove(&id);
+        {
+            let mut registry = self.registry();
+            if let Some(entry) = registry.entries.remove(&id) {
+                for used in entry.uses {
+                    self.release_user(&mut registry, used);
+                }
+            }
+        }
+        self.released_notify.notify_waiters();
         lifetime.released.cancel();
         tracing::debug!(resource_id = id.0.get(), "resource released");
     }
 
-    /// Starts termination. Policy cannot end a resource that open resources use.
+    /// Starts termination. Policy cannot end a resource while unreleased dependents use it.
     fn terminate(&self, id: ResourceId, ending: Ending) -> Result<()> {
         let mut registry = self.registry();
         let Some(entry) = registry.entries.get(&id) else {
             return Ok(());
         };
-        ensure!(
-            entry.users == 0,
-            "resource is used by {} open resources; close them first",
-            entry.users
-        );
+        if entry.users > 0 {
+            let open = registry
+                .entries
+                .values()
+                .filter(|other| other.lifetime.is_open() && other.uses.contains(&id))
+                .count();
+            if open > 0 {
+                bail!("resource is used by {open} open resources; close them first");
+            }
+            bail!(
+                "resource is used by {} draining resources; wait for them to release first",
+                entry.users
+            );
+        }
         Self::end(&mut registry, id, ending);
         Ok(())
     }
@@ -653,40 +692,50 @@ impl Manager {
             return;
         };
         let lifetime = entry.lifetime.clone();
-        let uses = entry.uses;
 
         if lifetime.is_open() {
             if let Ending::Drain(Some(deadline)) = ending {
                 lifetime.deadline.send_replace(Some(deadline));
             }
             lifetime.admission.cancel();
-
-            if let Some(uses) = uses
-                && let Some(used) = registry.entries.get_mut(&uses)
-            {
-                debug_assert!(used.users > 0, "an open resource counts as a user");
-                used.users = used.users.saturating_sub(1);
-            }
         }
         if let Ending::Abort = ending {
             lifetime.abort.cancel();
         }
     }
 
-    /// Stops creation and drains the open resources of `tier`. The daemon's
-    /// shutdown deadline aborts what remains.
-    pub fn drain_tier(&self, tier: Tier) {
-        let mut registry = self.registry();
-        registry.accepting = false;
+    /// Stops creation and drains every resource of `tier` in reverse dependency order,
+    /// completing once every resource of `tier` has been released.
+    pub async fn drain_and_release_tier(&self, tier: Tier) {
+        loop {
+            let notified = self.released_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
 
-        let ids: Vec<_> = registry
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.tier == tier && entry.lifetime.is_open())
-            .map(|(id, _)| *id)
-            .collect();
-        for id in ids {
-            Self::end(&mut registry, id, Ending::Drain(None));
+            let remaining = {
+                let mut registry = self.registry();
+                registry.accepting = false;
+                let mut remaining = 0usize;
+                let mut ready = Vec::new();
+                for (&id, entry) in &registry.entries {
+                    if entry.tier != tier {
+                        continue;
+                    }
+                    remaining += 1;
+                    if entry.users == 0 && entry.lifetime.is_open() {
+                        ready.push(id);
+                    }
+                }
+                for id in ready {
+                    Self::end(&mut registry, id, Ending::Drain(None));
+                }
+                remaining
+            };
+
+            if remaining == 0 {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -903,5 +952,108 @@ mod tests {
         });
         assert!(manager.create(config).await.is_err());
         assert!(manager.resources().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn close_rejected_while_dependent_drains_and_service_tier_drains_in_dependency_order() {
+        let manager = manager();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = kotoconn_protocol::target(listener.local_addr().unwrap());
+
+        let carrier = manager
+            .create(ResourceConfig::Outbound(OutboundConfig {
+                label: Some("carrier".into()),
+                via: OutboundVia::Host(Default::default()),
+                protocol: OutboundProtocol::Direct(DirectOutboundConfig {}),
+                resolve_server: None,
+            }))
+            .await
+            .unwrap();
+        let upper = manager
+            .create(ResourceConfig::Outbound(OutboundConfig {
+                label: Some("upper".into()),
+                via: OutboundVia::Outbound(OutboundId(carrier.0)),
+                protocol: OutboundProtocol::Direct(DirectOutboundConfig {}),
+                resolve_server: None,
+            }))
+            .await
+            .unwrap();
+
+        let upper_outbound = manager.outbound(OutboundId(upper.0)).unwrap();
+        let mut active = upper_outbound
+            .tcp_scoped(target, Scope::new())
+            .await
+            .unwrap();
+        let (_accepted, _) = listener.accept().await.unwrap();
+        kotoconn_protocol::ready(&mut active).await.unwrap();
+
+        // While `upper` is draining, `carrier` still serves its active stream and cannot close.
+        manager.terminate(upper, Ending::Drain(None)).unwrap();
+        let err = manager.terminate(carrier, Ending::Abort).unwrap_err();
+        assert!(err.to_string().contains("draining resources"), "{err}");
+
+        // `drain_and_release_tier(Tier::Service)` keeps `carrier` open until `upper` releases.
+        let draining = manager.drain_and_release_tier(Tier::Service);
+        tokio::pin!(draining);
+        assert!(futures_util::poll!(draining.as_mut()).is_pending());
+        assert!(manager.outbound(OutboundId(carrier.0)).is_ok());
+
+        drop(active);
+        draining.await;
+        assert!(manager.resources().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn probe_rejects_zero_timeout_and_surfaces_connect_error() {
+        let manager = manager();
+        let outbound = manager
+            .create(ResourceConfig::Outbound(OutboundConfig {
+                label: None,
+                via: OutboundVia::Host(Default::default()),
+                protocol: OutboundProtocol::Direct(DirectOutboundConfig {}),
+                resolve_server: None,
+            }))
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let zero = manager
+            .probe(
+                OutboundId(outbound.0),
+                Probe {
+                    target: kotoconn_protocol::target(closed_addr),
+                    request: Vec::new(),
+                    length: 1,
+                    timeout: Duration::ZERO,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            zero.to_string().contains("probe timeout must be positive"),
+            "{zero}"
+        );
+
+        let refused = manager
+            .probe(
+                OutboundId(outbound.0),
+                Probe {
+                    target: kotoconn_protocol::target(closed_addr),
+                    request: b"ping".to_vec(),
+                    length: 4,
+                    timeout: Duration::from_secs(5),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            !refused
+                .to_string()
+                .contains("connection closed before a response"),
+            "connect error was masked as EOF: {refused}"
+        );
     }
 }

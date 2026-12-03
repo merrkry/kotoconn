@@ -94,12 +94,7 @@ async fn serve_udp(
         let (length, source) = match received {
             Ok(received) => received,
             // Some platforms report ICMP errors of earlier replies on the next receive.
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
+            Err(error) if kotoconn_protocol::is_transient_udp_recv_error(&error) => {
                 tracing::debug!(%error, "DNS UDP receive failed");
                 continue;
             }
@@ -250,21 +245,26 @@ impl Responder {
         source: SocketAddr,
         protocol: TransportProtocol,
     ) -> Option<Vec<u8>> {
-        // A message without a complete header is not a DNS query and gets no response.
-        let header = Header::read(&mut BinDecoder::new(&bytes)).ok()?;
+        // A message without a complete 12-byte header is not a DNS query and gets no response.
+        if bytes.len() < 12 {
+            return None;
+        }
+        // RFC 1035 section 4.1.1: QR bit (0x80 in byte 2) marks responses.
         // Answering a response could start a loop between two listeners.
-        if header.metadata.message_type != MessageType::Query {
+        if bytes[2] & 0x80 != 0 {
             return None;
         }
         let message = match Message::from_vec(&bytes) {
             Ok(message) => message,
             Err(_) => {
+                let header = Header::read(&mut BinDecoder::new(&bytes)).ok()?;
                 let metadata = header.metadata;
                 return Message::error_msg(metadata.id, metadata.op_code, ResponseCode::FormErr)
                     .to_vec()
                     .ok();
             }
         };
+        debug_assert_eq!(message.metadata.message_type, MessageType::Query);
         // RFC 6891 section 6.2.3: values lower than 512 MUST be treated as 512.
         let client_edns_max = message
             .edns
@@ -370,12 +370,16 @@ fn encode(message: &Message, id: u16, limit: u16) -> Option<Vec<u8>> {
         Ok(()) => {
             // Hickory emits OPT after the answer/authority/additional sections,
             // so truncation can drop OPT when those records fill `limit`.
+            // Inspect TC (byte 2 bit 1) and ARCOUNT (bytes 10..12) directly
+            // instead of re-parsing the entire message.
+            let expected_additionals =
+                message.additionals.len() + 1 + usize::from(message.signature.is_some());
+            let arcount = bytes.get(10..12).map_or(0, |slice| {
+                usize::from(u16::from_be_bytes([slice[0], slice[1]]))
+            });
             if let Some(edns) = &message.edns
                 && bytes.get(2).is_some_and(|flags| flags & 0x02 != 0)
-                && Message::from_vec(&bytes)
-                    .ok()
-                    .and_then(|m| m.edns)
-                    .is_none()
+                && arcount < expected_additionals
             {
                 let mut minimal = Message::response(id, message.metadata.op_code);
                 minimal.metadata = message.metadata;
@@ -504,7 +508,7 @@ mod tests {
                 let (mut message, _) = request.into_parts();
                 message.metadata.message_type = MessageType::Response;
                 Ok(DnsHandlerResult::Response(
-                    hickory_server::proto::op::DnsResponse::from_message(message)?,
+                    kotoconn_config::DnsResponse::from_message(message)?,
                 ))
             })
         }
@@ -616,7 +620,7 @@ mod tests {
                 edns.set_max_payload(4096);
                 message.edns = Some(edns);
                 Ok(DnsHandlerResult::Response(
-                    hickory_server::proto::op::DnsResponse::from_message(message)?,
+                    kotoconn_config::DnsResponse::from_message(message)?,
                 ))
             })
         }
@@ -670,7 +674,7 @@ mod tests {
                     message.metadata.message_type = MessageType::Response;
                     message.edns = None;
                     Ok(DnsHandlerResult::Response(
-                        hickory_server::proto::op::DnsResponse::from_message(message)?,
+                        kotoconn_config::DnsResponse::from_message(message)?,
                     ))
                 })
             }
@@ -758,7 +762,7 @@ mod tests {
                             ));
                     }
                     Ok(DnsHandlerResult::Response(
-                        hickory_server::proto::op::DnsResponse::from_message(message)?,
+                        kotoconn_config::DnsResponse::from_message(message)?,
                     ))
                 })
             }

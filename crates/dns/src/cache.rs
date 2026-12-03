@@ -1,7 +1,29 @@
-use hickory_net::proto::op::{DnsRequest, DnsResponse, Message, ResponseCode};
-use hickory_net::proto::rr::RecordType;
+use hickory_net::proto::{
+    op::{DnsRequest, Message, ResponseCode},
+    rr::{DNSClass, Name, RData, RecordType},
+};
+use kotoconn_config::DnsResponse;
 use moka::{Expiry, sync::Cache};
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CacheKey {
+    name: Name,
+    query_type: RecordType,
+    query_class: DNSClass,
+    recursion_desired: bool,
+    checking_disabled: bool,
+    authentic_data: bool,
+    edns: Option<EdnsKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct EdnsKey {
+    version: u8,
+    max_payload: u16,
+    dnssec_ok: bool,
+    z: u16,
+}
 
 #[derive(Clone)]
 struct Entry {
@@ -12,10 +34,10 @@ struct Entry {
 
 struct EntryExpiry;
 
-impl Expiry<Vec<u8>, Entry> for EntryExpiry {
+impl Expiry<CacheKey, Entry> for EntryExpiry {
     fn expire_after_create(
         &self,
-        _key: &Vec<u8>,
+        _key: &CacheKey,
         value: &Entry,
         _created: Instant,
     ) -> Option<Duration> {
@@ -24,7 +46,7 @@ impl Expiry<Vec<u8>, Entry> for EntryExpiry {
 
     fn expire_after_update(
         &self,
-        _key: &Vec<u8>,
+        _key: &CacheKey,
         value: &Entry,
         _updated: Instant,
         _remaining: Option<Duration>,
@@ -33,7 +55,7 @@ impl Expiry<Vec<u8>, Entry> for EntryExpiry {
     }
 }
 
-pub(crate) struct ResponseCache(Cache<Vec<u8>, Entry>);
+pub(crate) struct ResponseCache(Cache<CacheKey, Entry>);
 
 impl ResponseCache {
     pub fn new(capacity: u32) -> Self {
@@ -45,28 +67,47 @@ impl ResponseCache {
         )
     }
 
-    pub fn key(request: &DnsRequest) -> Option<Vec<u8>> {
-        // Client-specific EDNS options and authenticated messages must reach the
-        // upstream. All other flags and EDNS settings remain part of the key.
+    pub fn key(request: &DnsRequest) -> Option<CacheKey> {
+        // Client-specific EDNS options and authenticated/non-standard messages
+        // must reach the upstream. All relevant query and EDNS flags stay in the key.
         if request.signature.is_some()
+            || !request.answers.is_empty()
+            || !request.authorities.is_empty()
             || !request.additionals.is_empty()
-            || request
-                .edns
-                .as_ref()
-                .is_some_and(|edns| !edns.options().as_ref().is_empty())
+            || request.queries.len() != 1
+            || request.metadata.truncation
+            || request.metadata.response_code != ResponseCode::NoError
         {
             return None;
         }
-
-        let (mut message, _) = request.clone().into_parts();
-        message.metadata.id = 0;
-        for query in &mut message.queries {
-            query.name = query.name.to_lowercase();
-        }
-        message.to_vec().ok()
+        let edns = match &request.edns {
+            Some(edns) => {
+                if !edns.options().as_ref().is_empty() {
+                    return None;
+                }
+                let flags = edns.flags();
+                Some(EdnsKey {
+                    version: edns.version(),
+                    max_payload: edns.max_payload(),
+                    dnssec_ok: flags.dnssec_ok,
+                    z: flags.z,
+                })
+            }
+            None => None,
+        };
+        let query = &request.queries[0];
+        Some(CacheKey {
+            name: query.name.to_lowercase(),
+            query_type: query.query_type,
+            query_class: query.query_class,
+            recursion_desired: request.metadata.recursion_desired,
+            checking_disabled: request.metadata.checking_disabled,
+            authentic_data: request.metadata.authentic_data,
+            edns,
+        })
     }
 
-    pub fn get(&self, key: &Vec<u8>, request: &DnsRequest) -> Option<DnsResponse> {
+    pub fn get(&self, key: &CacheKey, request: &DnsRequest) -> Option<DnsResponse> {
         let entry = self.0.get(key)?;
         let elapsed = entry.inserted.elapsed();
         if elapsed >= entry.ttl {
@@ -89,7 +130,7 @@ impl ResponseCache {
         DnsResponse::from_message(message).ok()
     }
 
-    pub fn insert(&self, key: Vec<u8>, response: &DnsResponse) {
+    pub fn insert(&self, key: CacheKey, response: &Message) {
         if response.metadata.truncation
             || response.signature.is_some()
             || !matches!(
@@ -119,15 +160,13 @@ impl ResponseCache {
         let ttl = if positive {
             records_ttl
         } else {
-            response
-                .negative_ttl()
-                .map(|ttl| records_ttl.map_or(ttl, |records| records.min(ttl)))
+            negative_ttl(response).map(|ttl| records_ttl.map_or(ttl, |records| records.min(ttl)))
         };
         let Some(ttl) = ttl.filter(|ttl| *ttl > 0) else {
             return;
         };
 
-        let mut message = response.clone().into_message();
+        let mut message = response.clone();
         if !positive {
             for record in &mut message.authorities {
                 if record.record_type() == RecordType::SOA {
@@ -145,6 +184,16 @@ impl ResponseCache {
             },
         );
     }
+}
+
+fn negative_ttl(message: &Message) -> Option<u32> {
+    message
+        .authorities
+        .iter()
+        .find_map(|record| match &record.data {
+            RData::SOA(soa) => Some(record.ttl.min(soa.minimum)),
+            _ => None,
+        })
 }
 
 #[cfg(test)]
@@ -181,7 +230,7 @@ mod tests {
             60,
             RData::A(A([192, 0, 2, 1].into())),
         ));
-        cache.insert(key.clone(), &DnsResponse::from_message(response).unwrap());
+        cache.insert(key.clone(), &response);
         tokio::time::advance(Duration::from_secs(1)).await;
         request.metadata.id = 42;
         let mut mixed_case = Message::query();
@@ -200,7 +249,10 @@ mod tests {
         assert_eq!(cached.answers[0].ttl, 1);
         assert_eq!(cached.answers[1].ttl, 59);
         assert_eq!(
-            Message::from_vec(cached.as_buffer()).unwrap().metadata.id,
+            Message::from_vec(&cached.to_vec().unwrap())
+                .unwrap()
+                .metadata
+                .id,
             42
         );
         tokio::time::advance(Duration::from_secs(1)).await;
@@ -222,12 +274,51 @@ mod tests {
                 2,
             )),
         ));
-        cache.insert(key.clone(), &DnsResponse::from_message(response).unwrap());
+        cache.insert(key.clone(), &response);
         tokio::time::advance(Duration::from_secs(1)).await;
         let cached = cache.get(&key, &request).unwrap();
         assert_eq!(cached.metadata.response_code, ResponseCode::NXDomain);
         assert_eq!(cached.authorities[0].ttl, 1);
         tokio::time::advance(Duration::from_secs(1)).await;
         assert!(cache.get(&key, &request).is_none());
+    }
+
+    #[test]
+    fn cache_key_distinguishes_query_and_edns_flags_and_skips_options() {
+        use hickory_net::proto::{op::Edns, rr::rdata::opt::EdnsOption};
+
+        let make_query = |name: &str| {
+            let mut message = Message::query();
+            message
+                .queries
+                .push(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+            message
+        };
+
+        let base = ResponseCache::key(&DnsRequest::from(make_query("Example.COM."))).unwrap();
+        let lower = ResponseCache::key(&DnsRequest::from(make_query("example.com."))).unwrap();
+        assert_eq!(base, lower);
+
+        let mut cd = make_query("example.com.");
+        cd.metadata.checking_disabled = true;
+        assert_ne!(ResponseCache::key(&DnsRequest::from(cd)).unwrap(), base);
+
+        let mut ad = make_query("example.com.");
+        ad.metadata.authentic_data = true;
+        assert_ne!(ResponseCache::key(&DnsRequest::from(ad)).unwrap(), base);
+
+        let mut edns_msg = make_query("example.com.");
+        let mut edns = Edns::new();
+        edns.set_dnssec_ok(true);
+        edns_msg.edns = Some(edns);
+        let with_do = ResponseCache::key(&DnsRequest::from(edns_msg)).unwrap();
+        assert_ne!(with_do, base);
+
+        let mut edns_opt = make_query("example.com.");
+        let mut edns = Edns::new();
+        edns.options_mut()
+            .insert(EdnsOption::Subnet("192.0.2.0/24".parse().unwrap()));
+        edns_opt.edns = Some(edns);
+        assert!(ResponseCache::key(&DnsRequest::from(edns_opt)).is_none());
     }
 }

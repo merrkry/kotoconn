@@ -41,8 +41,46 @@ pub trait Server: Send + Sync {
     ) -> BoxFuture<'_, Result<BoundServer>>;
 }
 
+/// Default time limit for completing an inbound protocol handshake.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default time limit for completing an outbound protocol handshake.
+pub const OUTBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Retry after other accept errors, such as descriptor exhaustion, without spinning.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
+
+/// Bound an inbound handshake by both [`HANDSHAKE_TIMEOUT`] and `stopping`.
+/// Returns `Ok(None)` when draining stops admission before the handshake finishes.
+pub async fn accept_handshake<T>(
+    stopping: &CancellationToken,
+    work: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    tokio::select! {
+        biased;
+        _ = stopping.cancelled() => Ok(None),
+        result = tokio::time::timeout(HANDSHAKE_TIMEOUT, work) => {
+            result
+                .context("inbound handshake timed out")?
+                .map(Some)
+        }
+    }
+}
+
+/// Bound an outbound handshake by [`OUTBOUND_HANDSHAKE_TIMEOUT`].
+pub async fn with_handshake_timeout<T>(work: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(OUTBOUND_HANDSHAKE_TIMEOUT, work)
+        .await
+        .context("outbound handshake timed out")?
+}
+
+/// Whether a UDP `recv_from` error is a transient platform ICMP error from an
+/// earlier reply rather than a fatal socket failure.
+pub fn is_transient_udp_recv_error(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
+    )
+}
 
 /// The next connection, or `None` once `stop` completes. Accept errors never end
 /// the loop: they come from one connection or from a condition the OS can recover
@@ -198,4 +236,24 @@ fn is_connection_error(error: &std::io::Error) -> bool {
             | NetworkUnreachable
             | TimedOut
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn accept_handshake_stops_on_cancellation_and_timeout() {
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        let result = accept_handshake(&stopping, std::future::pending::<Result<u8>>()).await;
+        assert_eq!(result.unwrap(), None);
+
+        let open = CancellationToken::new();
+        let timed_out = accept_handshake(&open, std::future::pending::<Result<u8>>()).await;
+        assert!(timed_out.is_err());
+
+        let outbound_timeout = with_handshake_timeout(std::future::pending::<Result<u8>>()).await;
+        assert!(outbound_timeout.is_err());
+    }
 }

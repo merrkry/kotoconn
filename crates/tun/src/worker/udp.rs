@@ -101,7 +101,7 @@ impl Worker {
             let scope = self.context.scope.child();
             let lifetime = p::UdpSession::new(scope.clone(), self.context.udp_idle_timeout);
             let activity = lifetime.activity();
-            let (mut association, mut driver) = p::packet_pair(scope.clone());
+            let (mut association, driver) = p::packet_pair(scope.clone());
             association.session_activity = Some(activity.clone());
             association.single_target = Some(p::target(flow.destination));
             association.worker = Some(Arc::new(crate::udp_direct::Handoff {
@@ -110,12 +110,11 @@ impl Worker {
                 sender: self.transfers.clone(),
                 scope: scope.clone(),
             }));
-            let packets = driver.tx.clone();
-            let replies = driver.take_receiver();
             // The worker task owns association shutdown. Retain only the
             // reply receiver so native handoff can free the ingress queue.
-            driver.disarm();
-            drop(driver);
+            let parts = driver.into_parts();
+            let (packets, replies) = (parts.tx, parts.rx);
+            parts.close.disarm();
             let handler = self.context.handler.clone();
             let output = self.output.clone();
             let completion = Completion {

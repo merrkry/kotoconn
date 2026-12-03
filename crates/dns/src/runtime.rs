@@ -6,6 +6,7 @@ use kotoconn_protocol::{
     BoxStream, Connector, Datagram, Endpoint, Packet, Scope,
     pool::Pool,
     queue::{self, Sender},
+    target,
 };
 use parking_lot::Mutex;
 use std::{
@@ -81,16 +82,21 @@ impl RuntimeProvider for Runtime {
                 ));
             }
 
-            let connect = runtime
-                .carrier
-                .tcp_scoped(target(server), runtime.scope.clone());
+            let connect = async {
+                let mut stream = runtime
+                    .carrier
+                    .tcp_scoped(target(server), runtime.scope.clone())
+                    .await
+                    .map_err(io::Error::other)?;
+                kotoconn_protocol::ready(&mut stream).await?;
+                Ok::<_, io::Error>(stream)
+            };
             let stream = match timeout {
                 Some(timeout) => tokio::time::timeout(timeout, connect)
                     .await
-                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?,
-                None => connect.await,
-            }
-            .map_err(io::Error::other)?;
+                    .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??,
+                None => connect.await?,
+            };
 
             Ok(Tcp(AsyncIoTokioAsStd(SyncStream(Mutex::new(stream)))))
         })
@@ -120,13 +126,6 @@ impl RuntimeProvider for Runtime {
                 sending: Mutex::new(None),
             })
         })
-    }
-}
-
-fn target(address: SocketAddr) -> Endpoint {
-    Endpoint::Ip {
-        address: address.ip(),
-        port: address.port(),
     }
 }
 
@@ -239,13 +238,15 @@ impl DnsUdpSocket for Udp {
             if self.scope.is_closed() {
                 return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
             }
-            let packet = Packet {
-                target: target(address),
-                payload: self.pool.copy(buffer),
-            };
             let length = buffer.len();
-            match self.tx.try_send(packet) {
-                Ok(()) => return Poll::Ready(Ok(length)),
+            match self.tx.try_reserve(length) {
+                Ok(permit) => {
+                    permit.send(Packet {
+                        target: target(address),
+                        payload: self.pool.copy(buffer),
+                    });
+                    return Poll::Ready(Ok(length));
+                }
                 Err(queue::Error::Closed) => {
                     return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
                 }
