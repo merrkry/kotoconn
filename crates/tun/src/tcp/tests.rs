@@ -46,21 +46,21 @@ fn native_gso_preserves_dual_stack_payload_sequence_and_checksums() {
         .unwrap();
         let Transmit::TcpOffload {
             packet,
-            segment_size,
+            offload,
             payload,
         } = input.try_recv().unwrap()
         else {
             panic!()
         };
         assert!(payload.len() > 1);
-        assert_eq!(segment_size, std::num::NonZeroU16::new(1200));
+        assert_eq!(offload.segment_size, std::num::NonZeroU16::new(1200));
         smoltcp::socket::tcp::Buffer::dequeue_allocated(&mut storage, data.len());
         let mut full_packet = packet.to_vec();
         for part in payload {
             full_packet.extend_from_slice(&part);
         }
         let packet = Bytes::from(full_packet);
-        let header = crate::platform::offload::tcp_offload_header(&packet, segment_size).unwrap();
+        let header = crate::platform::offload::tcp_offload_header(offload).unwrap();
         let header = tun_rs::VirtioNetHdr::decode(&header).unwrap();
         assert_eq!(header.flags, 1);
         assert_eq!(header.gso_size, 1200);
@@ -270,14 +270,14 @@ fn single_segment_tcp_uses_checksum_offload_without_gso() {
         let Transmit::TcpOffload {
             packet,
             payload,
-            segment_size,
+            offload,
         } = input.try_recv().unwrap()
         else {
             panic!("expected single-segment TcpOffload");
         };
         assert!(payload.is_empty());
-        assert!(segment_size.is_none());
-        let header = crate::platform::offload::tcp_offload_header(&packet, None).unwrap();
+        assert!(offload.segment_size.is_none());
+        let header = crate::platform::offload::tcp_offload_header(offload).unwrap();
         let header = tun_rs::VirtioNetHdr::decode(&header).unwrap();
         assert_eq!(header.flags, 1);
         assert_eq!(header.gso_type, 0);
@@ -432,4 +432,55 @@ async fn idle_established_tcp_survives_past_timeout_with_keepalive_and_expires_w
     assert!(!conn.closed_normally);
     assert!(now - silence_start >= Duration::from_secs(115));
     assert!(now - silence_start <= Duration::from_secs(125));
+}
+
+#[test]
+fn scattered_gso_frame_fits_alongside_queued_packet_in_initial_budget() {
+    let mut storage = Storage::tx(Pool::default(), Counters::new(128 * 1024));
+    let payload_len = 65495usize;
+    let data = vec![0x5au8; payload_len];
+    let tx = storage.as_tx_mut();
+    tx.push(Bytes::from(data));
+
+    let ip = IpRepr::Ipv4(Ipv4Repr {
+        src_addr: Ipv4Address::new(198, 51, 100, 1),
+        dst_addr: Ipv4Address::new(192, 0, 2, 2),
+        next_header: IpProtocol::Tcp,
+        payload_len: 20 + payload_len,
+        hop_limit: 64,
+    });
+    let repr = TcpRepr {
+        src_port: 443,
+        dst_port: 50000,
+        control: TcpControl::Psh,
+        seq_number: TcpSeqNumber(1),
+        ack_number: Some(TcpSeqNumber(1)),
+        window_len: 65535,
+        window_scale: None,
+        max_seg_size: None,
+        sack_permitted: false,
+        sack_ranges: [None; 3],
+        timestamp: None,
+        payload: &[],
+    };
+
+    let (output, mut rx) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
+    // Pre-occupy the queue with an unrelated packet; a 65535-byte scattered GSO
+    // frame must not double-charge its zero-copy payload and stall.
+    output
+        .try_send(Transmit::Packet(Bytes::from_static(&[0u8; 64])))
+        .unwrap();
+    emit::emit_scattered(
+        &mut PacketArena::default(),
+        &output,
+        ip,
+        repr,
+        emit::Offload::Gso(std::num::NonZeroU16::new(1460).unwrap()),
+        storage.as_tx(),
+        0..payload_len,
+    )
+    .expect("scattered GSO frame must fit within INITIAL_BYTES alongside queued packet");
+    let _ = rx.try_recv().unwrap();
+    let item = rx.try_recv().unwrap();
+    assert!(item.size() < 70_000, "size={}", item.size());
 }

@@ -391,6 +391,7 @@ pub(crate) fn parse(data: &[u8]) -> Option<Parsed<'_>> {
             if !ipv4_options(&data[20..packet.header_len() as usize]) {
                 return None;
             }
+            let header_len = usize::from(packet.header_len());
             let fragment = (packet.more_frags() || packet.frag_offset() != 0).then_some((
                 u32::from(packet.ident()),
                 packet.frag_offset(),
@@ -398,7 +399,7 @@ pub(crate) fn parse(data: &[u8]) -> Option<Parsed<'_>> {
             ));
             if let Some((_, offset, more)) = fragment
                 && (packet.payload().is_empty()
-                    || usize::from(offset) + packet.payload().len() > 65515
+                    || usize::from(offset) + packet.payload().len() > 65535 - header_len
                     || (more && !packet.payload().len().is_multiple_of(8)))
             {
                 return None;
@@ -519,17 +520,22 @@ fn ipv6_extensions(
                 let more = fragment.more_frags;
                 let id = fragment.ident;
                 let prefix_len = u16::try_from(initial_len - payload.len()).ok()?;
+                let data = &payload[8..];
                 // RFC 6946 atomic fragments never interact with queued fragments.
-                return Some((
-                    protocol,
-                    &payload[8..],
-                    (offset != 0 || more).then_some(Fragment {
-                        id,
-                        offset,
-                        more,
-                        prefix_len,
-                    }),
-                ));
+                let fragment = (offset != 0 || more).then_some(Fragment {
+                    id,
+                    offset,
+                    more,
+                    prefix_len,
+                });
+                if fragment.is_some()
+                    && (data.is_empty()
+                        || usize::from(offset) + data.len() > 65535 - usize::from(prefix_len)
+                        || (more && !data.len().is_multiple_of(8)))
+                {
+                    return None;
+                }
+                return Some((protocol, data, fragment));
             }
             IpProtocol::Tcp | IpProtocol::Udp | IpProtocol::Icmpv6 => {
                 return Some((protocol, payload, None));

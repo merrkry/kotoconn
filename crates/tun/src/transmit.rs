@@ -1,6 +1,6 @@
-use crate::storage;
+use crate::{TcpOffload, storage};
 use bytes::Bytes;
-use std::{net::SocketAddr, num::NonZeroU16};
+use std::net::SocketAddr;
 
 /// TCP already produced an IP packet. UDP is packetized by the endpoint so
 /// all associations share the same fragment identification state.
@@ -14,7 +14,7 @@ pub(crate) enum Transmit {
     TcpOffload {
         packet: Bytes,
         payload: Vec<Bytes>,
-        segment_size: Option<NonZeroU16>,
+        offload: TcpOffload,
     },
     Datagrams {
         source: SocketAddr,
@@ -31,7 +31,11 @@ impl Transmit {
             | Self::TcpOffload {
                 packet, payload, ..
             } => {
-                storage::charge(packet.len() + payload.iter().map(Bytes::len).sum::<usize>())
+                // Only `packet` came from `PacketArena`; `payload` holds zero-copy
+                // `Bytes` slices from `TxStorage`, so do not double-charge payload.
+                let payload_len: usize = payload.iter().map(Bytes::len).sum();
+                storage::charge(packet.len())
+                    + payload_len
                     + payload.len() * std::mem::size_of::<Bytes>()
             }
             Self::Datagrams { payload, .. } => payload.iter().map(|p| p.len() + 48).sum(),

@@ -1,8 +1,10 @@
 //! RFC 1071 Internet checksum with runtime-dispatched SIMD.
 use fearless_simd::{Level, Simd, dispatch, prelude::*};
 use smoltcp::wire::{IpAddress, IpProtocol, TcpPacket, UdpPacket, checksum as smol_checksum};
+use std::sync::LazyLock;
 
 const SIMD_THRESHOLD: usize = 64;
+static LEVEL: LazyLock<Level> = LazyLock::new(Level::new);
 
 /// Compute an RFC 1071 one's-complement sum (without final bitwise complement),
 /// matching `smoltcp::wire::checksum::data`.
@@ -10,7 +12,7 @@ pub(crate) fn data(bytes: &[u8]) -> u16 {
     if bytes.len() < SIMD_THRESHOLD {
         return data_scalar(bytes);
     }
-    dispatch!(Level::new(), simd => data_simd(simd, bytes))
+    dispatch!(*LEVEL, simd => data_simd(simd, bytes))
 }
 
 pub(crate) fn verify_tcp(packet: &TcpPacket<&[u8]>, src: &IpAddress, dst: &IpAddress) -> bool {

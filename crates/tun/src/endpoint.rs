@@ -44,29 +44,41 @@ impl ReceiveBuffer {
         self.lease = None;
     }
 
-    pub(crate) fn publish(&mut self, len: usize) -> (Bytes, usize) {
+    pub(crate) fn publish_range(&mut self, range: std::ops::Range<usize>) -> (Bytes, usize) {
         // SAFETY: Receive paths install a lease with get_or_insert_with,
         // receive into it, and publish only after that receive completed. The
         // receive initialized this prefix.
         let lease = self.lease.take().expect("receive lease");
-        debug_assert!(len <= lease.as_ref().len());
+        debug_assert!(range.start <= range.end && range.end <= lease.as_ref().len());
 
         // Keep private scratch for short frames; only large frames take it.
-        // Non-GSO MTU leases require filling over half the backing power-of-two
-        // pool class so mid-size packets do not inflate downstream queue memory
-        // beyond ~2x their payload length.
-        let allocation_size = lease.as_ref().len().max(256).next_power_of_two();
+        // Non-GSO MTU leases require filling over half the backing pool class
+        // so mid-size packets do not inflate downstream queue memory beyond ~2x
+        // their payload length.
+        let payload_len = range.end - range.start;
+        let allocation_size = lease.capacity();
         let compact = if allocation_size > 65536 {
-            len < allocation_size / 4
+            payload_len < allocation_size / 4
         } else {
-            len <= allocation_size / 2
+            payload_len <= allocation_size / 2
         };
         if compact {
-            let bytes = self.pool.copy(&lease.as_ref()[..len]);
+            let bytes = self.pool.copy(&lease.as_ref()[range]);
             self.lease = Some(lease);
-            (bytes, len.max(256).next_power_of_two())
+            let compacted_size = if payload_len == 0 {
+                0
+            } else {
+                payload_len.max(256).next_power_of_two()
+            };
+            (bytes, compacted_size)
         } else {
-            (lease.freeze(len), allocation_size)
+            let bytes = lease.freeze(range.end);
+            let bytes = if range.start == 0 {
+                bytes
+            } else {
+                bytes.slice(range.start..range.end)
+            };
+            (bytes, allocation_size)
         }
     }
 }
@@ -96,6 +108,16 @@ impl Received {
     }
 }
 
+/// Precomputed header geometry for TCP checksum and GSO offload so the Linux
+/// transmitter does not re-parse emitted IP/TCP headers per frame.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TcpOffload {
+    pub ip_header_len: u8,
+    pub tcp_header_len: u8,
+    pub is_ipv6: bool,
+    pub segment_size: Option<NonZeroU16>,
+}
+
 /// A queue has one transmit owner, independent of its receive owner.
 pub trait PacketSend: Send {
     fn poll_send(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>;
@@ -111,12 +133,18 @@ pub trait PacketSend: Send {
         false
     }
 
+    /// Whether this writer accepts single UDP datagrams with partial checksums.
+    fn udp_checksum(&self) -> bool {
+        false
+    }
+
     fn udp_gso(&self) -> bool {
         false
     }
 
-    /// Write complete equal-size UDP datagrams as one frame. A single datagram
-    /// uses checksum offload only. Oversized datagrams still require fragmentation.
+    /// Write complete UDP datagrams as one frame (uniform segments with an
+    /// optional shorter final segment). A single datagram uses checksum offload
+    /// only. Oversized datagrams still require fragmentation.
     fn send_udp_segments(
         &mut self,
         _header: &[u8],
@@ -127,13 +155,13 @@ pub trait PacketSend: Send {
     }
 
     /// Write one TCP packet with partial checksum offload, optionally segmented
-    /// by the device when `segment_size` is `Some`.
+    /// by the device when `offload.segment_size` is `Some`.
     /// Only called when `tcp_checksum` (or `tcp_gso` for segmented frames) returned true.
     fn send_tcp_segments(
         &mut self,
         _header: &[u8],
         _payload: &[Bytes],
-        _segment_size: Option<NonZeroU16>,
+        _offload: TcpOffload,
     ) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(io::ErrorKind::Unsupported.into()) }
     }
@@ -159,23 +187,6 @@ pub trait PacketSend: Send {
             let len = poll_fn(|cx| self.poll_send(cx, &packet)).await?;
             if len != packet.len() {
                 return Err(io::Error::other("partial TUN packet write"));
-            }
-            Ok(())
-        }
-    }
-
-    /// Send only packets already available. Cancellation may transmit a prefix;
-    /// the caller must not retry a cancelled batch.
-    fn send_batch(&mut self, packets: &[Bytes]) -> impl Future<Output = io::Result<()>> + Send {
-        async move {
-            for (index, packet) in packets.iter().enumerate() {
-                let len = poll_fn(|cx| self.poll_send(cx, packet)).await?;
-                if len != packet.len() {
-                    return Err(io::Error::other("partial TUN packet write"));
-                }
-                if (index + 1).is_multiple_of(64) {
-                    tokio::task::yield_now().await;
-                }
             }
             Ok(())
         }
@@ -354,6 +365,8 @@ where
     context.scope.close();
     workers.abort_all();
     while workers.join_next().await.is_some() {}
+    context.scope.wait().await;
+    drop(runtimes);
     result
 }
 
@@ -366,7 +379,15 @@ async fn flush_packets<W: PacketSend>(
     if packets.is_empty() {
         return Ok(());
     }
-    device.send_batch(packets).await?;
+    for (index, packet) in packets.iter().enumerate() {
+        let len = poll_fn(|cx| device.poll_send(cx, packet)).await?;
+        if len != packet.len() {
+            return Err(io::Error::other("partial TUN packet write"));
+        }
+        if (index + 1).is_multiple_of(64) {
+            tokio::task::yield_now().await;
+        }
+    }
     *sent_packets += packets.len() as u64;
     *sent_bytes += packets.iter().map(|p| p.len() as u64).sum::<u64>();
     packets.clear();
@@ -406,7 +427,7 @@ async fn transmit<W: PacketSend>(
                 Transmit::TcpOffload {
                     packet,
                     payload,
-                    segment_size,
+                    offload,
                 } => {
                     flush_packets(
                         &mut device,
@@ -415,9 +436,7 @@ async fn transmit<W: PacketSend>(
                         &mut sent_bytes,
                     )
                     .await?;
-                    device
-                        .send_tcp_segments(&packet, &payload, segment_size)
-                        .await?;
+                    device.send_tcp_segments(&packet, &payload, offload).await?;
                     sent_packets += 1;
                     sent_bytes +=
                         packet.len() as u64 + payload.iter().map(|p| p.len() as u64).sum::<u64>();
@@ -427,27 +446,45 @@ async fn transmit<W: PacketSend>(
                     destination,
                     payload,
                 } => {
+                    let udp_gso = device.udp_gso();
+                    let udp_checksum = device.udp_checksum() || udp_gso;
+                    let max_total = if source.is_ipv4() { 65507 } else { 65527 };
                     let mut pending = payload.into_iter().peekable();
                     let mut frames_since_yield = 0usize;
                     while let Some(payload) = pending.next() {
                         let size = payload.len();
-                        if device.udp_gso()
+                        if udp_checksum
                             && size != 0
                             && encoder.can_offload(source, destination, size)
                         {
                             debug_assert!(parts.is_empty());
+                            let mut total = size;
                             parts.push(payload);
-                            while parts.len() < 64 && (parts.len() + 1) * size <= 65507 {
-                                if !pending.peek().is_some_and(|payload| payload.len() == size) {
-                                    break;
+                            if udp_gso {
+                                while parts.len() < 64 {
+                                    let Some(next) = pending.peek() else {
+                                        break;
+                                    };
+                                    let next_len = next.len();
+                                    if next_len == 0
+                                        || next_len > size
+                                        || total + next_len > max_total
+                                    {
+                                        break;
+                                    }
+                                    // SAFETY: peek found a payload in this local iterator.
+                                    parts.push(pending.next().expect("peeked UDP payload"));
+                                    total += next_len;
+                                    // Linux UDP_SEGMENT allows at most one shorter trailing datagram.
+                                    if next_len < size {
+                                        break;
+                                    }
                                 }
-                                // SAFETY: peek found a payload in this local iterator.
-                                parts.push(pending.next().expect("peeked UDP payload"));
                             }
                             // SAFETY: The first size was validated and aggregation stops
-                            // before exceeding the IPv4 limit, also valid for IPv6.
+                            // before exceeding the address-family UDP payload limit.
                             let header = encoder
-                                .header(source, destination, size, size * parts.len())
+                                .header(source, destination, size, total)
                                 .expect("validated UDP aggregate");
                             let head = header.as_slice();
                             flush_packets(
@@ -459,7 +496,7 @@ async fn transmit<W: PacketSend>(
                             .await?;
                             device.send_udp_segments(head, &parts, size as u16).await?;
                             sent_packets += parts.len() as u64;
-                            sent_bytes += (head.len() * parts.len() + size * parts.len()) as u64;
+                            sent_bytes += (head.len() * parts.len() + total) as u64;
                             parts.clear();
                             continue;
                         }
@@ -600,5 +637,115 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn receive_buffer_publish_range_reports_virtio_class_and_compacts_payload_only() {
+        let mut buffer = ReceiveBuffer::default();
+        // VirtIO receive buffer length (65575 + 10) maps to the 65600 pool class.
+        let lease = buffer.pool.acquire(65585);
+        assert_eq!(lease.capacity(), 65600);
+        buffer.lease = Some(lease);
+        // Compaction copies only the payload range without the 10-byte virtio header.
+        let (compact, size) = buffer.publish_range(10..1034);
+        assert_eq!(compact.len(), 1024);
+        assert_eq!(size, 1024);
+        assert!(buffer.lease.is_some());
+
+        // Large payload freezes the lease and reports its actual 65600 backing class.
+        let (frozen, size) = buffer.publish_range(10..30010);
+        assert_eq!(frozen.len(), 30000);
+        assert_eq!(size, 65600);
+        assert!(buffer.lease.is_none());
+    }
+
+    #[tokio::test]
+    async fn udp_offload_supports_single_checksum_and_shorter_gso_tail() {
+        struct OffloadSink {
+            gso: bool,
+            calls: mpsc::UnboundedSender<(usize, Vec<usize>, u16)>,
+        }
+        impl PacketSend for OffloadSink {
+            fn poll_send(&mut self, _: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(bytes.len()))
+            }
+            fn udp_checksum(&self) -> bool {
+                true
+            }
+            fn udp_gso(&self) -> bool {
+                self.gso
+            }
+            async fn send_udp_segments(
+                &mut self,
+                header: &[u8],
+                payload: &[Bytes],
+                segment_size: u16,
+            ) -> io::Result<()> {
+                let lens = payload.iter().map(Bytes::len).collect();
+                self.calls.send((header.len(), lens, segment_size)).unwrap();
+                Ok(())
+            }
+        }
+
+        let source: std::net::SocketAddr = "198.51.100.1:443".parse().unwrap();
+        let destination: std::net::SocketAddr = "192.0.2.2:12345".parse().unwrap();
+        let encoder = udp::Encoder::new(1500);
+
+        // Checksum-only mode offloads single datagrams without aggregating.
+        let (output, rx) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
+        let (tx_calls, mut calls) = mpsc::unbounded_channel();
+        let writer = transmit(
+            0,
+            OffloadSink {
+                gso: false,
+                calls: tx_calls,
+            },
+            rx,
+            encoder.clone(),
+        );
+        output
+            .send(Transmit::Datagrams {
+                source,
+                destination,
+                payload: vec![vec![1; 200].into(), vec![2; 200].into()],
+            })
+            .await
+            .unwrap();
+        drop(output);
+        writer.await.unwrap();
+        assert_eq!(calls.try_recv().unwrap(), (28, vec![200], 200));
+        assert_eq!(calls.try_recv().unwrap(), (28, vec![200], 200));
+        assert!(calls.try_recv().is_err());
+
+        // GSO mode batches uniform segments plus one shorter trailing datagram.
+        let (output, rx) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
+        let (tx_calls, mut calls) = mpsc::unbounded_channel();
+        let writer = transmit(
+            0,
+            OffloadSink {
+                gso: true,
+                calls: tx_calls,
+            },
+            rx,
+            encoder,
+        );
+        output
+            .send(Transmit::Datagrams {
+                source,
+                destination,
+                payload: vec![
+                    vec![1; 1000].into(),
+                    vec![2; 1000].into(),
+                    vec![3; 400].into(),
+                    vec![4; 1000].into(),
+                ],
+            })
+            .await
+            .unwrap();
+        drop(output);
+        writer.await.unwrap();
+        assert_eq!(calls.try_recv().unwrap(), (28, vec![1000, 1000, 400], 1000));
+        assert_eq!(calls.try_recv().unwrap(), (28, vec![1000], 1000));
+        assert!(calls.try_recv().is_err());
     }
 }

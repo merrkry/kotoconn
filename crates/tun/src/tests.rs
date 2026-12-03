@@ -1888,3 +1888,124 @@ impl kotoconn_protocol::Stream for DirectPeer {
         std::task::Poll::Ready(Ok(true))
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn offload_normalize_passes_non_gso_data_valid_fragments_to_reassembly() {
+    use std::net::SocketAddr;
+    use tun_rs::{VIRTIO_NET_HDR_LEN, VirtioNetHdr};
+
+    let encoder = udp::Encoder::new(1280);
+    let source: SocketAddr = "192.0.2.2:1234".parse().unwrap();
+    let destination: SocketAddr = "198.51.100.1:443".parse().unwrap();
+    let payload = vec![0xabu8; 2000];
+    let frames = encoder.encode(source, destination, &payload).unwrap();
+    assert!(frames.len() >= 2);
+
+    let mut decoder = Decoder::default();
+    let now = Instant::now();
+    let mut reassembled = None;
+    for raw in frames {
+        let mut virtio_frame = vec![0u8; VIRTIO_NET_HDR_LEN + raw.len()];
+        VirtioNetHdr {
+            flags: 2, // VIRTIO_NET_HDR_F_DATA_VALID only
+            gso_type: 0,
+            hdr_len: 0,
+            gso_size: 0,
+            csum_start: 0,
+            csum_offset: 0,
+        }
+        .encode(&mut virtio_frame[..VIRTIO_NET_HDR_LEN])
+        .unwrap();
+        virtio_frame[VIRTIO_NET_HDR_LEN..].copy_from_slice(&raw);
+        let meta = crate::platform::offload::normalize(&mut virtio_frame)
+            .expect("DATA_VALID IP fragment must not be dropped");
+        assert!(!meta.checksum_verified);
+        assert!(meta.ip.is_some());
+        if let Some(packet) =
+            decoder.decode_received(&virtio_frame[VIRTIO_NET_HDR_LEN..], meta.ip.as_ref(), now)
+        {
+            reassembled = Some(packet.into_owned());
+        }
+    }
+    let packet = reassembled.expect("fragments must reassemble");
+    let (_, decoded) = packet.udp().unwrap();
+    assert_eq!(decoded, payload.as_slice());
+}
+
+#[test]
+fn malformed_ipv6_fragments_are_rejected_at_parse_and_rejected_assemblies_sweep() {
+    use crate::packet::RouteKey;
+    use std::{net::SocketAddr, sync::Arc};
+    // Empty non-atomic fragment must be rejected before fragment routing.
+    let empty_more = ipv6_fragment(&[], IpProtocol::Udp, 0, true, 10);
+    assert!(packet::parse(&empty_more).is_none());
+    let empty_tail = ipv6_fragment(&[], IpProtocol::Udp, 8, false, 11);
+    assert!(packet::parse(&empty_tail).is_none());
+
+    // Non-final fragment whose length is not a multiple of 8 bytes must be rejected.
+    let unaligned = ipv6_fragment(&[0u8; 10], IpProtocol::Udp, 0, true, 12);
+    assert!(packet::parse(&unaligned).is_none());
+
+    // Fragment whose end exceeds 65535 - prefix_len must be rejected.
+    let overflow = ipv6_fragment(&[0u8; 16], IpProtocol::Udp, 65528, false, 13);
+    assert!(packet::parse(&overflow).is_none());
+
+    // Rejected assemblies are preferred for reclamation under pressure.
+    let limits = packet::ReassemblyLimits::default();
+    let routes = fragments::Routes::new(1, limits.clone());
+    let mut decoder = Decoder::with_max_assemblies(limits, 2);
+    let now = Instant::now();
+    let encoder = udp::Encoder::new(1280);
+    let src6: SocketAddr = "[2001:db8::2]:1234".parse().unwrap();
+    let dst6: SocketAddr = "[2001:db8::1]:443".parse().unwrap();
+    let frames_a = encoder.encode(src6, dst6, &vec![1u8; 2000]).unwrap();
+    let frames_b = encoder.encode(src6, dst6, &vec![2u8; 2000]).unwrap();
+    let parsed_a = packet::parse(&frames_a[0]).unwrap();
+    let RouteKey::Fragment(key_a) = parsed_a.route().unwrap() else {
+        panic!()
+    };
+    let delivery_a = routes
+        .route(
+            0,
+            key_a,
+            Some(0),
+            true,
+            Received::new(frames_a[0].clone(), frames_a[0].len()),
+            now,
+        )
+        .unwrap();
+    assert!(
+        decoder
+            .decode_fragment(&delivery_a.frame.bytes, now, &delivery_a.binding)
+            .is_none()
+    );
+    let parsed_b = packet::parse(&frames_b[0]).unwrap();
+    let RouteKey::Fragment(key_b) = parsed_b.route().unwrap() else {
+        panic!()
+    };
+    let delivery_b = routes
+        .route(
+            0,
+            key_b,
+            Some(0),
+            true,
+            Received::new(frames_b[0].clone(), frames_b[0].len()),
+            now + Duration::from_secs(1),
+        )
+        .unwrap();
+    assert!(
+        decoder
+            .decode_fragment(
+                &delivery_b.frame.bytes,
+                now + Duration::from_secs(1),
+                &delivery_b.binding
+            )
+            .is_none()
+    );
+    // Reject the newer assembly; discard_oldest must reclaim it before the older live one.
+    delivery_b.binding.reject();
+    let evicted = decoder.discard_oldest().unwrap();
+    assert!(Arc::ptr_eq(&evicted, &delivery_b.binding));
+    assert!(decoder.retains(&delivery_a.binding));
+}

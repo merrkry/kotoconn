@@ -93,6 +93,7 @@ struct State {
     received: Vec<p::Packet>,
     received_offset: usize,
     bytes: usize,
+    send_blocked: bool,
     capacity: queue::Capacity,
     activity: p::Activity,
     done: Option<oneshot::Sender<()>>,
@@ -129,6 +130,7 @@ impl Direct {
                 received: Vec::new(),
                 received_offset: 0,
                 bytes,
+                send_blocked: false,
                 capacity: queue::Capacity::new(queue::INITIAL_BYTES),
                 activity: transfer.activity,
                 done: Some(transfer.done),
@@ -149,9 +151,12 @@ impl Direct {
             && self.state.bytes.saturating_add(cost) > self.state.capacity.target(Instant::now())
         {
             // A receive batch can exceed this flow's byte allowance. Submit its
-            // current prefix before dropping input that a writable socket accepts.
-            self.state
-                .flush_requests(&mut Context::from_waker(&self.waker));
+            // current prefix before dropping input that a writable socket accepts,
+            // unless an earlier packet in the same batch already hit Pending.
+            if !self.state.send_blocked {
+                self.state
+                    .flush_requests(&mut Context::from_waker(&self.waker));
+            }
             if self.state.bytes != 0
                 && self.state.bytes.saturating_add(cost)
                     > self.state.capacity.target(Instant::now())
@@ -170,9 +175,11 @@ impl Direct {
     pub fn poll(&mut self, output: &queue::Sender<Transmit>) -> Progress {
         self.state.ready.queued.store(false, Ordering::Release);
         let mut cx = Context::from_waker(&self.waker);
+        self.state.send_blocked = false;
         self.state.flush_requests(&mut cx);
+        let mut produced = false;
         match self.state.flush_replies(output) {
-            Progress::Idle => {}
+            Progress::Idle { produced: flushed } => produced |= flushed,
             blocked => return blocked,
         }
         for _ in 0..4 {
@@ -180,12 +187,15 @@ impl Direct {
                 Poll::Ready(Ok(0)) => return Progress::Closed,
                 Poll::Ready(Ok(_)) => {
                     let progress = self.state.flush_replies(output);
-                    if matches!(progress, Progress::Idle) {
+                    if let Progress::Idle { produced: flushed } = progress {
                         self.wake();
+                        return Progress::Idle {
+                            produced: produced || flushed,
+                        };
                     }
                     return progress;
                 }
-                Poll::Ready(Err(error)) if is_transient_receive_error(&error) => {
+                Poll::Ready(Err(error)) if p::is_transient_udp_recv_error(&error) => {
                     tracing::debug!(%error, "transient direct UDP receive error");
                     continue;
                 }
@@ -193,7 +203,7 @@ impl Direct {
                     tracing::warn!(%error, "direct UDP receive failed");
                     return Progress::Closed;
                 }
-                Poll::Pending => return Progress::Idle,
+                Poll::Pending => return Progress::Idle { produced },
             }
         }
         tracing::warn!("repeated transient direct UDP receive errors; closing flow");
@@ -204,7 +214,7 @@ impl Direct {
 impl State {
     fn flush_replies(&mut self, output: &queue::Sender<Transmit>) -> Progress {
         let mut completed = false;
-        let mut progress = Progress::Idle;
+        let mut blocked = None;
         while let Some(packet) = self.received.get(self.received_offset) {
             let flow = p::socket_addr(&packet.target)
                 .ok()
@@ -230,11 +240,11 @@ impl State {
             let permit = match output.try_reserve(cost) {
                 Ok(permit) => permit,
                 Err(queue::Error::Full) => {
-                    progress = Progress::Blocked(cost);
+                    blocked = Some(Progress::Blocked(cost));
                     break;
                 }
                 Err(queue::Error::Closed) => {
-                    progress = Progress::Closed;
+                    blocked = Some(Progress::Closed);
                     break;
                 }
             };
@@ -258,7 +268,9 @@ impl State {
             self.received.clear();
             self.received_offset = 0;
         }
-        progress
+        blocked.unwrap_or(Progress::Idle {
+            produced: completed,
+        })
     }
 
     fn flush_requests(&mut self, cx: &mut Context<'_>) {
@@ -267,14 +279,19 @@ impl State {
             let count = match self.io.poll_send(cx, &packets[..packets.len().min(32)]) {
                 Poll::Ready(Ok(count)) => {
                     debug_assert!(count > 0 && count <= packets.len().min(32));
+                    self.send_blocked = false;
                     self.activity.record();
                     count
                 }
                 Poll::Ready(Err(error)) => {
                     tracing::warn!(%error, "direct UDP send");
+                    self.send_blocked = false;
                     1
                 }
-                Poll::Pending => 0,
+                Poll::Pending => {
+                    self.send_blocked = true;
+                    0
+                }
             };
             if count != 0 {
                 // SAFETY: PacketIo accepted a prefix of the offered batch.
@@ -302,19 +319,8 @@ impl Drop for State {
     }
 }
 
-fn is_transient_receive_error(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::ConnectionRefused
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::HostUnreachable
-            | io::ErrorKind::NetworkUnreachable
-            | io::ErrorKind::Interrupted
-    )
-}
-
 pub(crate) enum Progress {
-    Idle,
+    Idle { produced: bool },
     Blocked(usize),
     Closed,
 }
@@ -432,7 +438,10 @@ mod tests {
         assert_eq!(payload.len(), 2);
         assert!(payload[0].is_empty());
         assert_eq!(payload[1], [3][..]);
-        assert!(matches!(direct.poll(&output), Progress::Idle));
+        assert!(matches!(
+            direct.poll(&output),
+            Progress::Idle { produced: true }
+        ));
         let Transmit::Datagrams {
             source, payload, ..
         } = packets.try_recv().unwrap()
@@ -477,8 +486,14 @@ mod tests {
             assert!(direct.enqueue(packet(2)));
             assert!(direct.enqueue(packet(3)));
             let (output, _packets) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
-            assert!(matches!(direct.poll(&output), Progress::Idle));
-            assert!(matches!(direct.poll(&output), Progress::Idle));
+            assert!(matches!(
+                direct.poll(&output),
+                Progress::Idle { produced: false }
+            ));
+            assert!(matches!(
+                direct.poll(&output),
+                Progress::Idle { produced: false }
+            ));
             for byte in 0..4 {
                 assert_eq!(received.recv().await.unwrap(), byte);
             }
@@ -548,11 +563,80 @@ mod tests {
             ready,
         );
         let (output, mut packets) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
-        assert!(matches!(direct.poll(&output), Progress::Idle));
+        assert!(matches!(
+            direct.poll(&output),
+            Progress::Idle { produced: true }
+        ));
         let Transmit::Datagrams { payload, .. } = packets.try_recv().unwrap() else {
             panic!("expected datagram after transient error")
         };
         assert_eq!(payload, [bytes::Bytes::from_static(b"ok")]);
         assert!(matches!(direct.poll(&output), Progress::Closed));
+    }
+
+    #[tokio::test]
+    async fn congested_batch_skips_repeated_flush_syscalls_until_polled() {
+        struct PendingSend {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl p::PacketIo for PendingSend {
+            fn poll_recv(
+                &mut self,
+                _: &mut Context<'_>,
+                _: &mut Vec<p::Packet>,
+            ) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+            fn poll_send(
+                &mut self,
+                _: &mut Context<'_>,
+                _: &[p::Packet],
+            ) -> Poll<io::Result<usize>> {
+                self.calls.fetch_add(1, Ordering::Relaxed);
+                Poll::Pending
+            }
+        }
+
+        let flow = FlowKey {
+            source: "192.0.2.2:1000".parse().unwrap(),
+            destination: "198.51.100.1:2000".parse().unwrap(),
+        };
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (tx, rx) = queue::channel(queue::INITIAL_BYTES, |p: &p::Packet| p.payload.len());
+        drop(tx);
+        let (done, _completion) = oneshot::channel();
+        let (ready, _events) = mpsc::unbounded_channel();
+        let mut direct = Direct::new(
+            Transfer {
+                flow,
+                generation: 1,
+                io: Box::new(PendingSend {
+                    calls: calls.clone(),
+                }),
+                incoming: rx,
+                activity: p::Activity::default(),
+                done,
+            },
+            ready,
+        );
+        let big = || p::Packet {
+            target: p::target(flow.destination),
+            payload: vec![7u8; 60000].into(),
+        };
+        assert!(direct.enqueue(big()));
+        assert!(direct.enqueue(big()));
+        // Next 10 packets exceed budget; only the first triggers poll_send and hits Pending.
+        for _ in 0..10 {
+            assert!(!direct.enqueue(big()));
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        // Polling clears send_blocked and attempts poll_send again.
+        let (output, _packets) = queue::channel(queue::INITIAL_BYTES, Transmit::size);
+        assert!(matches!(
+            direct.poll(&output),
+            Progress::Idle { produced: false }
+        ));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
     }
 }

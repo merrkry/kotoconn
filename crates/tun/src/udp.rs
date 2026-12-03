@@ -30,21 +30,18 @@ impl FrameHeader {
     }
 }
 
+enum FragmentKind {
+    Ipv4 { repr: Ipv4Repr, id: u16 },
+    Ipv6 { repr: Ipv6Repr, id: u32 },
+}
+
 enum FramePlan {
     Single {
         ip: IpRepr,
         emitted: bool,
     },
-    Ipv4Fragments {
-        repr: Ipv4Repr,
-        id: u16,
-        chunk_size: usize,
-        index: usize,
-        count: usize,
-    },
-    Ipv6Fragments {
-        repr: Ipv6Repr,
-        id: u32,
+    Fragments {
+        kind: FragmentKind,
         chunk_size: usize,
         index: usize,
         count: usize,
@@ -80,9 +77,8 @@ impl<'a> Iterator for Frames<'a> {
                     self.payload,
                 ))
             }
-            FramePlan::Ipv4Fragments {
-                repr,
-                id,
+            FramePlan::Fragments {
+                kind,
                 chunk_size,
                 index,
                 count,
@@ -94,72 +90,60 @@ impl<'a> Iterator for Frames<'a> {
                 *index += 1;
                 let offset = current * *chunk_size;
                 let len = (total - offset).min(*chunk_size);
-                repr.payload_len = len;
+                let more = current + 1 < *count;
                 let mut bytes = [0u8; 56];
-                // SAFETY: `bytes[..20]` holds the fixed IPv4 header; validated
-                // UDP length bounds the 13-bit fragment offset field.
-                debug_assert!(offset <= 0xfff8 && offset.is_multiple_of(8));
-                let mut ipv4 = Ipv4Packet::new_unchecked(&mut bytes[..20]);
-                repr.emit(&mut ipv4, &ChecksumCapabilities::ignored());
-                ipv4.set_ident(*id);
-                ipv4.set_dont_frag(false);
-                ipv4.set_more_frags(current + 1 < *count);
-                ipv4.set_frag_offset(offset as u16);
-                ipv4.fill_checksum();
+                let ip_prefix = match kind {
+                    FragmentKind::Ipv4 { repr, id } => {
+                        repr.payload_len = len;
+                        // SAFETY: `bytes[..20]` holds the fixed IPv4 header; validated
+                        // UDP length bounds the 13-bit fragment offset field.
+                        debug_assert!(offset <= 0xfff8 && offset.is_multiple_of(8));
+                        let mut ipv4 = Ipv4Packet::new_unchecked(&mut bytes[..20]);
+                        repr.emit(&mut ipv4, &ChecksumCapabilities::ignored());
+                        ipv4.set_ident(*id);
+                        ipv4.set_dont_frag(false);
+                        ipv4.set_more_frags(more);
+                        ipv4.set_frag_offset(offset as u16);
+                        ipv4.fill_checksum();
+                        20
+                    }
+                    FragmentKind::Ipv6 { repr, id } => {
+                        repr.next_header = IpProtocol::Ipv6Frag;
+                        repr.payload_len = len + 8;
+                        // SAFETY: `bytes[..48]` holds the IPv6 header and 8-byte
+                        // fragment extension; validated UDP length bounds `offset / 8`.
+                        debug_assert!(offset / 8 <= 0x1fff && offset.is_multiple_of(8));
+                        repr.emit(&mut Ipv6Packet::new_unchecked(&mut bytes[..40]));
+                        bytes[40] = u8::from(IpProtocol::Udp);
+                        Ipv6FragmentRepr {
+                            frag_offset: (offset / 8) as u16,
+                            more_frags: more,
+                            ident: *id,
+                        }
+                        .emit(&mut Ipv6FragmentHeader::new_unchecked(&mut bytes[42..48]));
+                        48
+                    }
+                };
                 if offset == 0 {
                     // SAFETY: MTU >= 1280 ensures the first fragment chunk holds
                     // the 8-byte UDP header and `len <= 8 + payload.len()`.
                     debug_assert!(len >= 8 && len - 8 <= self.payload.len());
-                    bytes[20..28].copy_from_slice(&self.udp_header);
-                    Some((FrameHeader { bytes, len: 28 }, &self.payload[..len - 8]))
-                } else {
-                    let start = offset - 8;
-                    debug_assert!(start + len <= self.payload.len());
+                    bytes[ip_prefix..ip_prefix + 8].copy_from_slice(&self.udp_header);
                     Some((
-                        FrameHeader { bytes, len: 20 },
-                        &self.payload[start..start + len],
+                        FrameHeader {
+                            bytes,
+                            len: ip_prefix + 8,
+                        },
+                        &self.payload[..len - 8],
                     ))
-                }
-            }
-            FramePlan::Ipv6Fragments {
-                repr,
-                id,
-                chunk_size,
-                index,
-                count,
-            } => {
-                if *index >= *count {
-                    return None;
-                }
-                let current = *index;
-                *index += 1;
-                let offset = current * *chunk_size;
-                let len = (total - offset).min(*chunk_size);
-                repr.next_header = IpProtocol::Ipv6Frag;
-                repr.payload_len = len + 8;
-                let mut bytes = [0u8; 56];
-                // SAFETY: `bytes[..48]` holds the IPv6 header and 8-byte
-                // fragment extension; validated UDP length bounds `offset / 8`.
-                debug_assert!(offset / 8 <= 0x1fff && offset.is_multiple_of(8));
-                repr.emit(&mut Ipv6Packet::new_unchecked(&mut bytes[..40]));
-                bytes[40] = u8::from(IpProtocol::Udp);
-                Ipv6FragmentRepr {
-                    frag_offset: (offset / 8) as u16,
-                    more_frags: current + 1 < *count,
-                    ident: *id,
-                }
-                .emit(&mut Ipv6FragmentHeader::new_unchecked(&mut bytes[42..48]));
-                if offset == 0 {
-                    // SAFETY: MTU >= 1280 ensures the first fragment chunk holds
-                    // the 8-byte UDP header and `len <= 8 + payload.len()`.
-                    debug_assert!(len >= 8 && len - 8 <= self.payload.len());
-                    bytes[48..56].copy_from_slice(&self.udp_header);
-                    Some((FrameHeader { bytes, len: 56 }, &self.payload[..len - 8]))
                 } else {
                     let start = offset - 8;
                     debug_assert!(start + len <= self.payload.len());
                     Some((
-                        FrameHeader { bytes, len: 48 },
+                        FrameHeader {
+                            bytes,
+                            len: ip_prefix,
+                        },
                         &self.payload[start..start + len],
                     ))
                 }
@@ -273,9 +257,8 @@ impl Encoder {
         } else if let IpRepr::Ipv4(repr) = ip {
             let chunk_size = (self.mtu - 20) / 8 * 8;
             let id = self.identifiers.ipv4.fetch_add(1, Ordering::Relaxed);
-            FramePlan::Ipv4Fragments {
-                repr,
-                id,
+            FramePlan::Fragments {
+                kind: FragmentKind::Ipv4 { repr, id },
                 chunk_size,
                 index: 0,
                 count: length.div_ceil(chunk_size),
@@ -290,9 +273,8 @@ impl Encoder {
             let chunk_size = (self.mtu - 48) / 8 * 8;
             debug_assert!(chunk_size > 0 && chunk_size.is_multiple_of(8));
             let id = self.identifiers.ipv6.fetch_add(1, Ordering::Relaxed);
-            FramePlan::Ipv6Fragments {
-                repr,
-                id,
+            FramePlan::Fragments {
+                kind: FragmentKind::Ipv6 { repr, id },
                 chunk_size,
                 index: 0,
                 count: length.div_ceil(chunk_size),

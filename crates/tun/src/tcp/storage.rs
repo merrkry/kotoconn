@@ -281,34 +281,46 @@ impl RxStorage {
     }
 }
 
-/// FIFO TX payload queue. Segments are always appended in order and retired
-/// from the front on cumulative ACK, without tree lookups.
+/// FIFO TX payload queue with cumulative end offsets for O(log B) lookup.
+/// Segments are always appended in order and retired from the front on cumulative ACK.
 pub(crate) struct TxStorage {
-    blocks: VecDeque<Bytes>,
+    blocks: VecDeque<(Bytes, u64)>,
+    head_offset: u64,
     length: usize,
     pub counters: Arc<Counters>,
     pool: Pool,
-    scratch: Bytes,
 }
 
 impl TxStorage {
     pub fn new(pool: Pool, counters: Arc<Counters>) -> Self {
         Self {
             blocks: VecDeque::new(),
+            head_offset: 0,
             length: 0,
             counters,
             pool,
-            scratch: Bytes::new(),
         }
     }
 
     pub fn push(&mut self, bytes: Bytes) -> usize {
         let len = bytes.len();
         if len != 0 {
-            self.blocks.push_back(bytes);
             self.length += len;
+            let end = self.head_offset + self.length as u64;
+            self.blocks.push_back((bytes, end));
         }
         len
+    }
+
+    fn locate(&self, offset: usize) -> usize {
+        debug_assert!(offset < self.length);
+        let target = self.head_offset + offset as u64;
+        if self.blocks.front().is_some_and(|&(_, end)| end > target) {
+            return 0;
+        }
+        let idx = self.blocks.partition_point(|&(_, end)| end <= target);
+        debug_assert!(idx < self.blocks.len());
+        idx
     }
 
     pub fn segment_count(&self, range: Range<usize>) -> usize {
@@ -316,19 +328,9 @@ impl TxStorage {
             return 0;
         }
         debug_assert!(range.end <= self.length);
-        let mut offset = 0;
-        let mut count = 0;
-        for block in &self.blocks {
-            let block_end = offset + block.len();
-            if block_end > range.start {
-                count += 1;
-                if block_end >= range.end {
-                    break;
-                }
-            }
-            offset = block_end;
-        }
-        count
+        let start_idx = self.locate(range.start);
+        let end_idx = self.locate(range.end - 1);
+        end_idx - start_idx + 1
     }
 
     pub fn segments(&self, range: Range<usize>, capacity: usize) -> Vec<Bytes> {
@@ -337,19 +339,19 @@ impl TxStorage {
             return result;
         }
         debug_assert!(range.end <= self.length);
-        let mut offset = 0;
-        for block in &self.blocks {
-            let block_end = offset + block.len();
-            if block_end > range.start {
-                let local_start = range.start.saturating_sub(offset);
-                let local_end = (range.end - offset).min(block.len());
-                debug_assert!(local_start < local_end);
-                result.push(block.slice(local_start..local_end));
-                if block_end >= range.end {
-                    break;
-                }
+        let start_idx = self.locate(range.start);
+        let range_start = self.head_offset + range.start as u64;
+        let range_end = self.head_offset + range.end as u64;
+        for i in start_idx..self.blocks.len() {
+            let (block, block_end) = &self.blocks[i];
+            let block_start = *block_end - block.len() as u64;
+            let local_start = range_start.saturating_sub(block_start) as usize;
+            let local_end = (range_end - block_start).min(block.len() as u64) as usize;
+            debug_assert!(local_start < local_end);
+            result.push(block.slice(local_start..local_end));
+            if *block_end >= range_end {
+                break;
             }
-            offset = block_end;
         }
         result
     }
@@ -360,21 +362,21 @@ impl TxStorage {
             return;
         }
         debug_assert!(range.end <= self.length);
-        let mut offset = 0;
+        let start_idx = self.locate(range.start);
+        let range_start = self.head_offset + range.start as u64;
+        let range_end = self.head_offset + range.end as u64;
         let mut at = 0;
-        for block in &self.blocks {
-            let block_end = offset + block.len();
-            if block_end > range.start {
-                let local_start = range.start.saturating_sub(offset);
-                let local_end = (range.end - offset).min(block.len());
-                let count = local_end - local_start;
-                out[at..at + count].copy_from_slice(&block[local_start..local_end]);
-                at += count;
-                if block_end >= range.end {
-                    break;
-                }
+        for i in start_idx..self.blocks.len() {
+            let (block, block_end) = &self.blocks[i];
+            let block_start = *block_end - block.len() as u64;
+            let local_start = range_start.saturating_sub(block_start) as usize;
+            let local_end = (range_end - block_start).min(block.len() as u64) as usize;
+            let count = local_end - local_start;
+            out[at..at + count].copy_from_slice(&block[local_start..local_end]);
+            at += count;
+            if *block_end >= range_end {
+                break;
             }
-            offset = block_end;
         }
         debug_assert_eq!(at, out.len());
     }
@@ -384,17 +386,11 @@ impl TxStorage {
         if wanted == 0 {
             return &[];
         }
-        let mut block_start = 0;
-        for block in &self.blocks {
-            let block_end = block_start + block.len();
-            if block_end > offset {
-                let local = offset - block_start;
-                return &block[local..block.len().min(local + wanted)];
-            }
-            block_start = block_end;
-        }
-        // SAFETY: `offset < self.length` and `self.length` equals the sum of all block lengths.
-        unreachable!("TX block missing for offset inside length")
+        let idx = self.locate(offset);
+        let (block, block_end) = &self.blocks[idx];
+        let block_start = *block_end - block.len() as u64;
+        let local = (self.head_offset + offset as u64 - block_start) as usize;
+        &block[local..block.len().min(local + wanted)]
     }
 
     fn segment_len(&self, offset: usize, size: usize) -> usize {
@@ -402,38 +398,11 @@ impl TxStorage {
         if wanted == 0 {
             return 0;
         }
-        let end = offset + wanted;
-        let mut block_start = 0;
-        let mut gathered = 0;
-        let mut vectors = 0;
-        // Bound descriptor work and the number of vectors in one syscall.
-        for block in &self.blocks {
-            let block_end = block_start + block.len();
-            if block_end > offset {
-                let local_start = offset.saturating_sub(block_start);
-                let local_end = (end - block_start).min(block.len());
-                gathered += local_end - local_start;
-                vectors += 1;
-                if block_end >= end || vectors == 64 {
-                    break;
-                }
-            }
-            block_start = block_end;
-        }
-        gathered
-    }
-
-    fn get_segment(&mut self, offset: usize, size: usize) -> &[u8] {
-        let wanted = size.min(self.length.saturating_sub(offset));
-        if self.get_allocated(offset, wanted).len() == wanted {
-            return self.get_allocated(offset, wanted);
-        }
-        // Only a segment crossing a block boundary needs gathering. Full MSS
-        // packets let the Linux writer keep coalescing across application writes.
-        self.scratch = self.pool.fill(wanted, |out| {
-            self.copy_range(offset..offset + wanted, out);
-        });
-        &self.scratch
+        // Bound descriptor work and the number of vectors in one syscall to 64 blocks.
+        let start_idx = self.locate(offset);
+        let max_idx = (start_idx + 63).min(self.blocks.len() - 1);
+        let available = (self.blocks[max_idx].1 - (self.head_offset + offset as u64)) as usize;
+        available.min(wanted)
     }
 
     fn read_allocated(&self, offset: usize, out: &mut [u8]) -> usize {
@@ -448,7 +417,7 @@ impl TxStorage {
         while remaining > 0 {
             // SAFETY: `count <= self.length` and `self.length` equals the sum
             // of block lengths in `self.blocks`.
-            let front = self.blocks.front_mut().expect("TX block missing");
+            let (front, _) = self.blocks.front_mut().expect("TX block missing");
             if front.len() <= remaining {
                 remaining -= front.len();
                 self.blocks.pop_front();
@@ -458,8 +427,10 @@ impl TxStorage {
             }
         }
         self.length -= count;
-        if self.length == 0 {
-            self.scratch = Bytes::new();
+        if self.blocks.is_empty() {
+            self.head_offset = 0;
+        } else {
+            self.head_offset += count as u64;
         }
         if count != 0 {
             let old = self.counters.outstanding.fetch_sub(count, Ordering::AcqRel);
@@ -471,6 +442,7 @@ impl TxStorage {
     fn clear(&mut self) {
         self.dequeue_allocated(self.length);
         self.blocks.clear();
+        self.head_offset = 0;
         self.length = 0;
     }
 }
@@ -559,6 +531,7 @@ impl Buffer for Storage {
         if n > 0 {
             let tx = self.as_tx_mut();
             let bytes = tx.pool.copy(&data[..n]);
+            tx.counters.outstanding.fetch_add(n, Ordering::AcqRel);
             tx.push(bytes);
         }
         n
@@ -581,13 +554,6 @@ impl Buffer for Storage {
         match self {
             Self::Tx(tx) => tx.segment_len(offset, size),
             Self::Rx(rx) => rx.get_allocated(offset, size).len(),
-        }
-    }
-
-    fn get_segment(&mut self, offset: usize, size: usize) -> &[u8] {
-        match self {
-            Self::Tx(tx) => tx.get_segment(offset, size),
-            Self::Rx(rx) => rx.get_allocated(offset, size),
         }
     }
 
@@ -732,17 +698,46 @@ mod tests {
     }
 
     #[test]
-    fn wire_segments_cross_application_blocks_without_shortening() {
+    fn wire_segments_cross_application_blocks_and_track_cumulative_offsets() {
         let mut storage = tx_storage();
-        let a = storage.as_tx_mut().pool.copy(&[1; 8192]);
-        let b = storage.as_tx_mut().pool.copy(&[2; 8192]);
-        storage.as_tx_mut().push(a);
-        storage.as_tx_mut().push(b);
-        let segment = storage.get_segment(8000, 1460);
-        assert_eq!(segment.len(), 1460);
-        assert_eq!(&segment[..192], &[1; 192]);
-        assert_eq!(&segment[192..], &[2; 1268]);
-        assert_eq!(storage.get_allocated(8000, 1460), &[1; 192]);
+        for i in 0..80u8 {
+            let block = vec![i; 100];
+            assert_eq!(storage.enqueue_slice(&block), 100);
+        }
+        assert_eq!(storage.len(), 8000);
+        // segment_len caps at 64 blocks from any offset.
+        assert_eq!(storage.segment_len(0, 8000), 6400);
+        assert_eq!(storage.segment_len(50, 8000), 6350);
+        assert_eq!(storage.segment_len(2000, 1460), 1460);
+
+        let tx = storage.as_tx();
+        assert_eq!(tx.segment_count(50..250), 3);
+        let parts = tx.segments(50..250, 3);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(&parts[0][..], &[0u8; 50]);
+        assert_eq!(&parts[1][..], &[1u8; 100]);
+        assert_eq!(&parts[2][..], &[2u8; 50]);
+
+        let mut copied = vec![0u8; 200];
+        tx.copy_range(50..250, &mut copied);
+        assert_eq!(&copied[..50], &[0u8; 50]);
+        assert_eq!(&copied[50..150], &[1u8; 100]);
+        assert_eq!(&copied[150..], &[2u8; 50]);
+
+        // Partial dequeue advances head_offset while preserving lookups across remaining blocks.
+        storage.dequeue_allocated(150);
+        assert_eq!(storage.get_allocated(0, 100), &[1u8; 50]);
+        assert_eq!(storage.get_allocated(50, 100), &[2u8; 100]);
+        assert_eq!(storage.as_tx().segment_count(25..175), 3);
+        storage.dequeue_allocated(storage.len());
+        assert_eq!(
+            storage.as_tx().counters.outstanding.load(Ordering::Acquire),
+            0
+        );
+        assert_eq!(
+            storage.as_tx().counters.released.load(Ordering::Acquire),
+            8000
+        );
     }
 
     #[test]
