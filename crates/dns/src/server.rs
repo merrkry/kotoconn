@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
 use hickory_server::{
-    proto::op::{DnsRequest, Header, Message, MessageType, OpCode, ResponseCode},
+    proto::op::{DnsRequest, Edns, Header, Message, MessageType, OpCode, ResponseCode},
     proto::rr::RecordType,
     proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder},
 };
@@ -312,8 +312,13 @@ impl Responder {
         let request_edns = message.edns.clone();
         let id = request_metadata.id;
 
-        let error_code = if request_metadata.op_code != OpCode::Query || message.signature.is_some()
+        // RFC 6891 section 6.1.3: respond with BADVERS for unsupported EDNS versions.
+        let error_code = if request_edns
+            .as_ref()
+            .is_some_and(|edns| edns.version() != 0)
         {
+            Some(ResponseCode::BADVERS)
+        } else if request_metadata.op_code != OpCode::Query || message.signature.is_some() {
             Some(ResponseCode::NotImp)
         } else if request_queries.len() != 1 {
             Some(ResponseCode::FormErr)
@@ -349,11 +354,17 @@ impl Responder {
                 message.metadata.id = id;
                 message.metadata.message_type = MessageType::Response;
                 message.queries = request_queries;
-                // RFC 6891 section 7: do not send OPT to a client that did not use EDNS.
-                // Otherwise honor the client's UDP limit even when the upstream used TCP.
-                if let Some(maximum) = client_edns_max {
+                // RFC 6891 section 7: include OPT if and only if the client sent EDNS,
+                // normalized to version 0 and capped to the client's UDP payload limit.
+                if let (Some(req_edns), Some(maximum)) = (&request_edns, client_edns_max) {
                     if let Some(edns) = &mut message.edns {
+                        edns.set_version(0);
                         edns.set_max_payload(edns.max_payload().max(512).min(maximum));
+                        if !req_edns.flags().dnssec_ok {
+                            edns.set_dnssec_ok(false);
+                        }
+                    } else {
+                        message.edns = Some(response_edns(maximum));
                     }
                 } else {
                     message.edns = None;
@@ -365,11 +376,18 @@ impl Responder {
                 error.metadata.recursion_desired = request_metadata.recursion_desired;
                 error.metadata.checking_disabled = request_metadata.checking_disabled;
                 error.queries = request_queries;
-                error.edns = request_edns;
+                error.edns = client_edns_max.map(response_edns);
                 encode(&error, id, limit)
             }
         }
     }
+}
+
+fn response_edns(max_payload: u16) -> Edns {
+    let mut edns = Edns::new();
+    edns.set_version(0);
+    edns.set_max_payload(max_payload.max(512));
+    edns
 }
 
 /// Emitting truncates a response that exceeds `limit`; a response that still
@@ -646,5 +664,74 @@ mod tests {
             .unwrap();
         let parsed = Message::from_vec(&reply).unwrap();
         assert_eq!(parsed.edns.unwrap().max_payload(), 512);
+
+        // A plain policy answer to an EDNS query still emits a version-0 OPT record.
+        struct PlainAnswer;
+        impl Handler for PlainAnswer {
+            fn handle(
+                &self,
+                request: DnsRequest,
+                _: DnsRequestInfo,
+            ) -> BoxFuture<'_, Result<DnsHandlerResult>> {
+                Box::pin(async move {
+                    let (mut message, _) = request.into_parts();
+                    message.metadata.message_type = MessageType::Response;
+                    message.edns = None;
+                    Ok(DnsHandlerResult::Response(
+                        hickory_server::proto::op::DnsResponse::from_message(message)?,
+                    ))
+                })
+            }
+        }
+        let plain_responder =
+            Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(PlainAnswer));
+        let mut edns_query = plain.clone();
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        edns_query.edns = Some(edns);
+        let reply = plain_responder
+            .respond(
+                edns_query.to_vec().unwrap(),
+                "127.0.0.1:53".parse().unwrap(),
+                TransportProtocol::Udp,
+            )
+            .await
+            .unwrap();
+        let parsed = Message::from_vec(&reply).unwrap();
+        let out_edns = parsed.edns.unwrap();
+        assert_eq!(out_edns.version(), 0);
+        assert_eq!(out_edns.max_payload(), 1232);
+
+        // EDNS version 1 must be rejected with BADVERS before invoking policy,
+        // and local error responses must not copy client OPT options.
+        let unused_responder =
+            Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(Unused));
+        let mut bad_ver = plain.clone();
+        let mut v1 = Edns::new();
+        v1.set_version(1);
+        v1.set_max_payload(1232);
+        v1.options_mut()
+            .insert(hickory_server::proto::rr::rdata::opt::EdnsOption::Subnet(
+                "192.0.2.0/24".parse().unwrap(),
+            ));
+        bad_ver.edns = Some(v1);
+        let reply = unused_responder
+            .respond(
+                bad_ver.to_vec().unwrap(),
+                "127.0.0.1:53".parse().unwrap(),
+                TransportProtocol::Udp,
+            )
+            .await
+            .unwrap();
+        let parsed = Message::from_vec(&reply).unwrap();
+        // RFC 6891 / RFC 2845 share extended RCODE 16 for BADVERS and BADSIG;
+        // hickory decodes wire code 16 as BADSIG without TSIG context.
+        assert_eq!(
+            u16::from(parsed.metadata.response_code),
+            u16::from(ResponseCode::BADVERS)
+        );
+        let out_edns = parsed.edns.unwrap();
+        assert_eq!(out_edns.version(), 0);
+        assert!(out_edns.options().as_ref().is_empty());
     }
 }
