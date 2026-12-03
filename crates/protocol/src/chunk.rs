@@ -1,8 +1,8 @@
 use crate::{
-    BoxStream,
+    BoxStream, Scope,
     pool::{Lease, Pool},
 };
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use std::{
     cell::RefCell,
     io,
@@ -67,17 +67,24 @@ impl std::error::Error for PeerStoppedReading {}
 /// Streams that can tell the peer will not read their writes fail them with
 /// [`PeerStoppedReading`]; other write errors fail the whole relay.
 pub trait Stream: AsyncRead + AsyncWrite + Send {
+    /// Scope owning this stream's cancellation when wrapped by `stream_task`.
+    fn scope(&self) -> Option<&Scope> {
+        None
+    }
+
     /// True only after setup when a worker may poll the established byte stream
     /// directly. Codecs can decline and continue using the ordinary chunk relay.
     fn poll_direct(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         Poll::Ready(Ok(false))
     }
 
-    /// Called before relay I/O. Acceptance takes the peer and returns completion;
-    /// dropping that future must cancel the handoff. Declining leaves peer intact.
+    /// Called before relay I/O. Acceptance takes the peer and any sniffed prefix
+    /// bytes and returns completion; dropping that future must cancel the handoff.
+    /// Declining leaves both peer and prefix intact.
     fn take_over<'a>(
         self: Pin<&'a mut Self>,
         _peer: &mut Option<BoxStream>,
+        _prefix: &mut Bytes,
     ) -> Option<futures_util::future::BoxFuture<'a, io::Result<(u64, u64)>>> {
         None
     }
@@ -216,11 +223,36 @@ impl AsyncWrite for Prefix {
 }
 
 impl Stream for Prefix {
+    fn scope(&self) -> Option<&Scope> {
+        self.inner.scope()
+    }
     fn poll_direct(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         if self.bytes.is_empty() {
             self.inner.as_mut().poll_direct(cx)
         } else {
             Poll::Ready(Ok(false))
+        }
+    }
+    fn take_over<'a>(
+        self: Pin<&'a mut Self>,
+        peer: &mut Option<BoxStream>,
+        prefix: &mut Bytes,
+    ) -> Option<futures_util::future::BoxFuture<'a, io::Result<(u64, u64)>>> {
+        let this = self.get_mut();
+        if prefix.is_empty() {
+            this.inner.as_mut().take_over(peer, &mut this.bytes)
+        } else if this.bytes.is_empty() {
+            this.inner.as_mut().take_over(peer, prefix)
+        } else {
+            let mut combined = BytesMut::with_capacity(prefix.len() + this.bytes.len());
+            combined.extend_from_slice(prefix);
+            combined.extend_from_slice(&this.bytes);
+            let mut combined = combined.freeze();
+            let completion = this.inner.as_mut().take_over(peer, &mut combined)?;
+            debug_assert!(combined.is_empty());
+            prefix.clear();
+            this.bytes.clear();
+            Some(completion)
         }
     }
     fn poll_read_chunk(
@@ -366,7 +398,9 @@ pub async fn copy_bidirectional(a: &mut BoxStream, b: &mut BoxStream) -> io::Res
 pub async fn relay(a: &mut BoxStream, mut b: BoxStream) -> io::Result<(u64, u64)> {
     if std::future::poll_fn(|cx| b.as_mut().poll_direct(cx)).await? {
         let mut peer = Some(b);
-        if let Some(completion) = a.as_mut().take_over(&mut peer) {
+        let mut prefix = Bytes::new();
+        if let Some(completion) = a.as_mut().take_over(&mut peer, &mut prefix) {
+            debug_assert!(prefix.is_empty());
             return completion.await;
         }
         // SAFETY: The takeover contract leaves a declined peer in its slot.

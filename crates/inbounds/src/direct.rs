@@ -2,10 +2,7 @@ use anyhow::Result;
 use futures_util::future::BoxFuture;
 use kotoconn_protocol::{self as p, *};
 use std::{collections::HashMap, net::SocketAddr};
-use tokio::{
-    net::{TcpListener, UdpSocket},
-    sync::mpsc,
-};
+use tokio::{net::UdpSocket, sync::mpsc};
 
 pub struct Server(pub Endpoint);
 
@@ -16,7 +13,10 @@ impl p::Server for Server {
         context: ServerContext,
     ) -> BoxFuture<'_, Result<BoundServer>> {
         Box::pin(async move {
-            let (listener, local_addr, socket) = bind_sockets(address).await?;
+            let (local_addr, listener, socket) = bind_tcp_udp(address, true, true).await?;
+            // SAFETY: bind_tcp_udp was called with both tcp=true and udp=true.
+            let listener = listener.expect("bound TCP listener");
+            let socket = socket.expect("bound UDP socket");
             let target = self.0.clone();
 
             Ok(BoundServer {
@@ -40,26 +40,6 @@ impl p::Server for Server {
             })
         })
     }
-}
-
-async fn bind_sockets(address: SocketAddr) -> Result<(TcpListener, SocketAddr, UdpSocket)> {
-    for attempt in 0..8 {
-        let listener = TcpListener::bind(address).await?;
-        let local_addr = listener.local_addr()?;
-        match UdpSocket::bind(local_addr).await {
-            Ok(socket) => return Ok((listener, local_addr, socket)),
-            Err(error)
-                if error.kind() == std::io::ErrorKind::AddrInUse
-                    && address.port() == 0
-                    && attempt < 7 =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error.into()),
-        }
-    }
-    // SAFETY: Every iteration returns except retryable port-zero collisions on attempts 0..7.
-    unreachable!("final bind attempt returns its result")
 }
 
 struct SessionEntry {

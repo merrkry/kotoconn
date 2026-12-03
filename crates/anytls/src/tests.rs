@@ -389,6 +389,7 @@ async fn uot_datagram_mode_uses_distinct_address_families() -> Result<()> {
             assert_eq!(response, bytes);
             assert_eq!(fixture.targets.recv().await, Some(destination));
         }
+        drop(stream);
         drop(client);
         fixture.close().await;
         Ok::<_, anyhow::Error>(())
@@ -466,9 +467,10 @@ async fn cancellation_waits_for_release_and_leaves_other_streams_usable() -> Res
         let fixture = Fixture::new(None).await?;
         let client = fixture.client()?;
         let cancelled = fixture.scope.child();
-        let mut first =
+        let first_stream =
             p::OutboundAdapter::tcp(&client, target("127.0.0.1:80".parse()?), cancelled.clone())
                 .await?;
+        let mut first = p::stream_task(cancelled.clone(), async move { Ok(first_stream) })?;
         let mut second = p::OutboundAdapter::tcp(
             &client,
             target("127.0.0.1:80".parse()?),
@@ -493,6 +495,7 @@ async fn cancellation_waits_for_release_and_leaves_other_streams_usable() -> Res
         .await?;
         reused.read_exact(&mut [0; 5]).await?;
         assert_eq!(fixture.network.connections.load(Ordering::Relaxed), 2);
+        drop((second, reused));
         drop(client);
         fixture.close().await;
         Ok::<_, anyhow::Error>(())

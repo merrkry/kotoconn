@@ -1,8 +1,8 @@
 use crate::{BoxStream, Datagram, Endpoint, Scope};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio_util::sync::CancellationToken;
 
 pub trait InboundHandler: Send + Sync {
@@ -132,6 +132,54 @@ where
             return Ok(());
         }
     }
+}
+
+/// Bind TCP and/or UDP sockets on `address`. When both protocols are requested
+/// on port 0, retry TCP/UDP port collisions up to 8 times.
+pub async fn bind_tcp_udp(
+    address: SocketAddr,
+    tcp: bool,
+    udp: bool,
+) -> Result<(SocketAddr, Option<TcpListener>, Option<UdpSocket>)> {
+    ensure!(tcp || udp, "at least one transport protocol is required");
+    for attempt in 0..8 {
+        let mut bound = address;
+        let listener = if tcp {
+            let listener = TcpListener::bind(bound)
+                .await
+                .with_context(|| format!("TCP listener {bound}"))?;
+            bound = listener.local_addr()?;
+            Some(listener)
+        } else {
+            None
+        };
+        let socket = if udp {
+            match UdpSocket::bind(bound).await {
+                Ok(socket) => {
+                    bound = socket.local_addr()?;
+                    Some(socket)
+                }
+                // TCP port-zero allocation cannot see UDP reservations. A new
+                // allocation may resolve that collision; explicit ports fail.
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::AddrInUse
+                        && address.port() == 0
+                        && listener.is_some()
+                        && attempt < 7 =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("UDP listener {bound}"));
+                }
+            }
+        } else {
+            None
+        };
+        return Ok((bound, listener, socket));
+    }
+    // SAFETY: Every iteration returns except retryable port-zero collisions on attempts 0..7.
+    unreachable!("final bind attempt returns its result")
 }
 
 /// Errors that belong to one pending connection. Linux also reports pending

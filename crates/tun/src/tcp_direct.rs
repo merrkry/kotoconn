@@ -6,6 +6,10 @@ use std::{collections::VecDeque, io::IoSlice};
 
 pub(super) struct Attachment {
     pub peer: BoxStream,
+    /// Sniffed bytes already read from `Stream` (already released from `rx.outstanding`).
+    pub prefix: Bytes,
+    /// Unread suffix of the chunk partially consumed by `Stream` (still counted in `rx.outstanding`).
+    pub head: Bytes,
     pub done: oneshot::Sender<io::Result<(u64, u64)>>,
 }
 
@@ -33,6 +37,9 @@ pub(super) struct Direct {
     pub attachment: Attachment,
     buffer: ChunkBuffer,
     upload: VecDeque<Bytes>,
+    /// Leading bytes in `upload` that came from `prefix` and were already released
+    /// from `shared.rx.outstanding`.
+    unaccounted: usize,
     download: Bytes,
     peer_eof: bool,
     upload_done: bool,
@@ -41,11 +48,22 @@ pub(super) struct Direct {
 }
 
 impl Direct {
-    pub fn new(attachment: Attachment) -> Self {
+    pub fn new(mut attachment: Attachment) -> Self {
+        let mut upload = VecDeque::new();
+        let prefix = std::mem::take(&mut attachment.prefix);
+        let head = std::mem::take(&mut attachment.head);
+        let unaccounted = prefix.len();
+        if !prefix.is_empty() {
+            upload.push_back(prefix);
+        }
+        if !head.is_empty() {
+            upload.push_back(head);
+        }
         Self {
             attachment,
             buffer: ChunkBuffer::default(),
-            upload: VecDeque::new(),
+            upload,
+            unaccounted,
             download: Bytes::new(),
             peer_eof: false,
             upload_done: false,
@@ -135,9 +153,17 @@ impl Direct {
                     self.upload.pop_front();
                 }
             }
-            let old = shared.rx.outstanding.fetch_sub(count, Ordering::Relaxed);
-            debug_assert!(old >= count);
-            shared.rx.released.fetch_add(count, Ordering::Relaxed);
+            let prefix_written = count.min(self.unaccounted);
+            self.unaccounted -= prefix_written;
+            let accounted = count - prefix_written;
+            if accounted > 0 {
+                let old = shared
+                    .rx
+                    .outstanding
+                    .fetch_sub(accounted, Ordering::Relaxed);
+                debug_assert!(old >= accounted);
+                shared.rx.released.fetch_add(accounted, Ordering::Relaxed);
+            }
             self.sent += count as u64;
         }
 

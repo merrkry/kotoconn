@@ -235,6 +235,9 @@ impl AsyncWrite for Scoped {
 }
 
 impl Stream for Scoped {
+    fn scope(&self) -> Option<&Scope> {
+        Some(&self.scope)
+    }
     fn poll_direct(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
         self.shared.reader.register(cx.waker());
         self.with(|stream| stream.poll_direct(cx))

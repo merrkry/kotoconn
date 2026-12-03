@@ -244,3 +244,185 @@ async fn rejected_options_leave_no_work_on_the_carrier() {
     };
     assert!(released, "rejected options left work on the carrier");
 }
+
+#[tokio::test]
+async fn direct_tcp_respects_single_and_nested_control_cancellation() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = target(listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            accepted.push(socket);
+        }
+        accepted
+    });
+
+    let root = Scope::new();
+    let system = Arc::new(System::new(root.clone(), Default::default()).unwrap());
+    let middle = Arc::new(
+        Outbound::new(
+            OutboundProtocol::Direct(DirectOutboundConfig {}),
+            system,
+            Arc::new(SystemResolver),
+        )
+        .unwrap(),
+    );
+    let leaf = Outbound::new(
+        OutboundProtocol::Direct(DirectOutboundConfig {}),
+        middle.clone(),
+        Arc::new(SystemResolver),
+    )
+    .unwrap();
+
+    let caller = Scope::new();
+    let mut leaf_stream = leaf
+        .tcp_scoped(destination.clone(), caller.clone())
+        .await
+        .unwrap();
+    let mut sibling_stream = middle
+        .tcp_scoped(destination, caller.clone())
+        .await
+        .unwrap();
+    // Single-hop Direct(System) adopts its own TCP connection scope directly.
+    assert!(sibling_stream.scope().is_some_and(|scope| {
+        middle
+            .control(TransportProtocol::Tcp)
+            .is_strict_ancestor_of(scope)
+    }));
+
+    let mut peers = server.await.unwrap();
+    leaf_stream.write_all(b"leaf").await.unwrap();
+    let mut buf = [0u8; 4];
+    peers[0].read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"leaf");
+
+    // Closing leaf's TCP scope must revoke leaf's stream without affecting middle's sibling.
+    let leaf_tcp = leaf.control(TransportProtocol::Tcp);
+    leaf_tcp.close();
+    leaf_tcp.wait().await;
+    assert_eq!(peers[0].read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(leaf_stream.read(&mut [0]).await.unwrap(), 0);
+
+    sibling_stream.write_all(b"keep").await.unwrap();
+    peers[1].read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"keep");
+    assert!(!middle.control(TransportProtocol::Tcp).is_closed());
+
+    drop(sibling_stream);
+    caller.wait().await;
+    root.close();
+    root.wait().await;
+}
+
+#[tokio::test]
+async fn dropping_one_system_connection_keeps_shared_caller_scope_and_siblings_alive() {
+    use std::{future::poll_fn, time::Duration};
+    use tokio::io::AsyncWriteExt;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_dest = target(listener.local_addr().unwrap());
+        let tcp_server = tokio::spawn(async move {
+            let (mut a, _) = listener.accept().await.unwrap();
+            let mut tag = [0u8; 1];
+            a.read_exact(&mut tag).await.unwrap();
+            let (mut b, _) = listener.accept().await.unwrap();
+            b.read_exact(&mut tag).await.unwrap();
+            assert_eq!(a.read(&mut [0]).await.unwrap(), 0);
+            let mut buf = [0u8; 4];
+            b.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"live");
+        });
+
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_dest = target(udp_echo.local_addr().unwrap());
+        let udp_server = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            for _ in 0..2 {
+                let (n, peer) = udp_echo.recv_from(&mut buf).await.unwrap();
+                udp_echo.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+
+        let root = Scope::new();
+        let system = System::new(root.clone(), Default::default()).unwrap();
+        let shared = root.child();
+
+        let mut tcp_a = system
+            .tcp_scoped(tcp_dest.clone(), shared.clone())
+            .await
+            .unwrap();
+        tcp_a.write_all(b"a").await.unwrap();
+        let mut tcp_b = system.tcp_scoped(tcp_dest, shared.clone()).await.unwrap();
+        tcp_b.write_all(b"b").await.unwrap();
+        let udp_a = system
+            .udp_scoped(udp_dest.clone(), shared.clone())
+            .await
+            .unwrap();
+        let mut udp_b = system
+            .udp_scoped(udp_dest.clone(), shared.clone())
+            .await
+            .unwrap();
+        let native_a = system
+            .udp_native_scoped(udp_dest.clone(), shared.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut native_b = system
+            .udp_native_scoped(udp_dest.clone(), shared.clone())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Dropping one connection from each kind must not close the shared caller scope.
+        drop((tcp_a, udp_a, native_a));
+        assert!(!shared.is_closed());
+
+        tcp_b.write_all(b"live").await.unwrap();
+        tcp_server.await.unwrap();
+
+        udp_b
+            .tx
+            .send(Packet {
+                target: udp_dest.clone(),
+                payload: b"ping".as_slice().into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(udp_b.rx.recv().await.unwrap().payload, b"ping"[..]);
+
+        let packet = Packet {
+            target: udp_dest,
+            payload: b"pong".as_slice().into(),
+        };
+        assert_eq!(
+            poll_fn(|cx| native_b.io.poll_send(cx, std::slice::from_ref(&packet)))
+                .await
+                .unwrap(),
+            1
+        );
+        let mut received = Vec::new();
+        assert_eq!(
+            poll_fn(|cx| native_b.io.poll_recv(cx, &mut received))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(received[0].payload, b"pong"[..]);
+        udp_server.await.unwrap();
+
+        // Closing the shared caller scope revokes all remaining sibling connections.
+        shared.close();
+        shared.wait().await;
+        assert_eq!(tcp_b.read(&mut [0]).await.unwrap(), 0);
+        assert!(udp_b.scope.is_closed());
+        assert!(native_b.scope.is_closed());
+        root.close();
+        root.wait().await;
+    })
+    .await
+    .unwrap();
+}

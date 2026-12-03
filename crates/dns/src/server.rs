@@ -223,45 +223,13 @@ pub async fn serve_stream(
 async fn bind_sockets(
     config: &DnsListenerConfig,
 ) -> Result<(SocketAddr, Option<TcpListener>, Option<UdpSocket>)> {
-    for attempt in 0..8 {
-        let mut address = config.listen;
-        let tcp = if config.protocols.contains(&TransportProtocol::Tcp) {
-            let listener = TcpListener::bind(address)
-                .await
-                .with_context(|| format!("DNS TCP listener {address}"))?;
-            address = listener.local_addr()?;
-            Some(listener)
-        } else {
-            None
-        };
-        let udp = if config.protocols.contains(&TransportProtocol::Udp) {
-            match UdpSocket::bind(address).await {
-                Ok(socket) => {
-                    address = socket.local_addr()?;
-                    Some(socket)
-                }
-                // TCP port-zero allocation cannot see UDP reservations. A new
-                // allocation may resolve that collision; explicit ports fail.
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::AddrInUse
-                        && config.listen.port() == 0
-                        && tcp.is_some()
-                        && attempt < 7 =>
-                {
-                    continue;
-                }
-                Err(error) => {
-                    return Err(error).with_context(|| format!("DNS UDP listener {address}"));
-                }
-            }
-        } else {
-            None
-        };
-        return Ok((address, tcp, udp));
-    }
-    // SAFETY: every iteration returns except retryable collisions, and the last
-    // iteration does not allow a retry.
-    unreachable!("final bind attempt returns its result")
+    kotoconn_protocol::bind_tcp_udp(
+        config.listen,
+        config.protocols.contains(&TransportProtocol::Tcp),
+        config.protocols.contains(&TransportProtocol::Udp),
+    )
+    .await
+    .with_context(|| format!("DNS listener {}", config.listen))
 }
 
 /// Answers DNS messages that `inbound` received with a policy handler.

@@ -138,7 +138,7 @@ impl p::OutboundAdapter for Client {
     fn tcp(&self, target: Endpoint, scope: Scope) -> BoxFuture<'_, Result<BoxStream>> {
         Box::pin(async move {
             let lease = self.session(&scope).await?;
-            let stream = scope
+            scope
                 .run(async {
                     let session = &lease.session;
                     let mut stream = tokio::time::timeout(tls::IO_TIMEOUT, async {
@@ -153,8 +153,7 @@ impl p::OutboundAdapter for Client {
                     stream.retain(Box::new(lease));
                     Ok::<_, anyhow::Error>(Box::pin(stream) as BoxStream)
                 })
-                .await?;
-            p::stream_task(scope, async move { Ok(stream) })
+                .await
         })
     }
 

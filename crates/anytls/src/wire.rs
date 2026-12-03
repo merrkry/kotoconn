@@ -1,9 +1,7 @@
 use crate::padding::PaddingScheme;
 use anyhow::{Result, ensure};
-use fast_socks5::util::target_addr::{TargetAddr, read_address};
-use kotoconn_protocol::Endpoint;
+use kotoconn_protocol::{Endpoint, socks5_addr};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -44,30 +42,16 @@ pub(crate) async fn send_authentication(
 }
 
 pub(crate) fn address(target: &Endpoint) -> Result<Vec<u8>> {
-    let address = match target {
-        Endpoint::Ip { address, port } => TargetAddr::Ip(SocketAddr::new(*address, *port)),
-        Endpoint::Domain { name, port } => {
-            ensure!(!name.is_empty(), "empty destination domain");
-            TargetAddr::Domain(name.clone(), *port)
-        }
-    };
-    Ok(address.to_be_bytes()?)
+    socks5_addr::encode_vec(target)
 }
 
 pub(crate) async fn read_target(io: &mut (impl AsyncRead + Unpin)) -> Result<Endpoint> {
-    let family = io.read_u8().await?;
-    read_target_family(io, family).await
+    socks5_addr::read(io).await
 }
 
 pub(crate) async fn read_target_family(
     io: &mut (impl AsyncRead + Unpin),
     family: u8,
 ) -> Result<Endpoint> {
-    Ok(match read_address(io, family).await? {
-        TargetAddr::Ip(socket) => kotoconn_protocol::target(socket),
-        TargetAddr::Domain(name, port) => {
-            ensure!(!name.is_empty(), "empty destination domain");
-            Endpoint::Domain { name, port }
-        }
-    })
+    socks5_addr::read_with_family(io, family).await
 }

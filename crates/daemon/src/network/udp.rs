@@ -279,13 +279,6 @@ async fn session(
                     return Ok(());
                 }
                 let mut outgoing = client.udp_scoped(destination, scope.clone()).await?;
-                if let Some(worker) = worker
-                    && let Some(native) = outgoing.take_native().await?
-                {
-                    tracing::debug!("UDP transport transferred to TUN worker");
-                    worker.transfer(native, incoming, activity.clone()).await?;
-                    return Ok(());
-                }
                 let forward = async {
                     let mut batch = Vec::with_capacity(32);
                     while incoming.recv_many(&mut batch, 32).await != 0 {
