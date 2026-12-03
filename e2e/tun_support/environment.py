@@ -520,6 +520,8 @@ def traffic(
 
     def sample():
         try:
+            if inject:
+                inject.send()
             while not stop.wait(0.1):
                 samples.append(
                     {

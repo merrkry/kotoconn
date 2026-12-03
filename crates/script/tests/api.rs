@@ -976,3 +976,159 @@ async fn temporal_durations_are_validated_and_converted() {
         Duration::new(86_400 + 7_200 + 180 + 4, 5_006_007)
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_route_validates_drain_up_front_and_removes_rules_when_drain_throws() {
+    load(
+        r#"
+        import { autoRoute } from '@kotoconn/api';
+        export default async function (daemon) {
+            let calls = 0;
+            let rejected = false;
+            try {
+                await autoRoute({
+                    interface: 'testtun0',
+                    mark: 8226,
+                    drain: { seconds: -1 },
+                    inbound: { drain() {}, async wait() {} },
+                    exec: async (argv) => {
+                        calls++;
+                        return { status: argv[3] === 'del' ? 2 : 0, stderr: '' };
+                    },
+                });
+            } catch {
+                rejected = true;
+            }
+            if (!rejected || calls !== 0) {
+                throw Error(`expected invalid drain to reject before ip calls (calls=${calls})`);
+            }
+
+            const rules = new Set();
+            const exec = async (argv) => {
+                const [, family, kind, op] = argv;
+                if (kind === 'rule') {
+                    const key = `${family}/${argv[5]}`;
+                    if (op === 'add') rules.add(key);
+                    if (op === 'del') return { status: rules.delete(key) ? 0 : 2, stderr: '' };
+                }
+                return { status: 0, stderr: '' };
+            };
+            const handle = await autoRoute({
+                interface: 'testtun0',
+                mark: 8226,
+                exec,
+                inbound: {
+                    drain() { throw Error('already closed'); },
+                    async wait() {},
+                },
+            });
+            if (rules.size !== 6) throw Error(`expected 6 installed rules, got ${rules.size}`);
+            let closeFailed = false;
+            try { await handle.close(); } catch { closeFailed = true; }
+            if (!closeFailed) throw Error('expected close() to surface drain error');
+            if (rules.size !== 0) throw Error(`rules remained after drain error: ${[...rules]}`);
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn checked_group_keeps_tolerance_across_equal_wrappers_and_stops_after_close() {
+    load(
+        r#"
+        import { fastest } from '@kotoconn/api';
+        export default async function (daemon) {
+            const make = (id) => ({ id, equals: (other) => other.id === id });
+            const a = make(1);
+            // Distinct object representing the same resource identity as `a`.
+            const aCopy = make(1);
+            const b = make(2);
+
+            let checks = 0;
+            const group = fastest({
+                outbounds: [a, b],
+                interval: { hours: 1 },
+                tolerance: { milliseconds: 50 },
+                check: async (member) => {
+                    checks++;
+                    return Temporal.Duration.from({ milliseconds: member.id === a.id ? 60 : 30 });
+                },
+            });
+            await group.check();
+            if (!group.current.equals(a)) throw Error('expected tolerance to keep a');
+
+            // Replace list with distinct wrapper object for `a` and re-check tolerance.
+            group.update([aCopy, b]);
+            await group.check();
+            if (!group.current.equals(a)) throw Error('expected tolerance across wrapper identity');
+
+            group.close();
+            const before = checks;
+            group.update([b]);
+            await group.check();
+            if (checks !== before) throw Error(`check ran after close: ${checks} !== ${before}`);
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() {
+    let (_script, recorder) = load(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        import { subscription } from '@kotoconn/api';
+        export default async function (daemon) {
+            const config = { via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound() };
+            let phase = 0;
+            let enteredCreate;
+            let releaseCreate;
+            const createStarted = new Promise((resolve) => { enteredCreate = resolve; });
+            const createGate = new Promise((resolve) => { releaseCreate = resolve; });
+            let updates = 0;
+
+            const wrappedDaemon = {
+                signal: daemon.signal,
+                outbound: async (cfg) => {
+                    const outbound = await daemon.outbound(cfg);
+                    if (phase === 2) {
+                        enteredCreate();
+                        await createGate;
+                    }
+                    return outbound;
+                },
+            };
+
+            const sub = await subscription(wrappedDaemon, {
+                interval: { hours: 1 },
+                load: async () => {
+                    phase++;
+                    if (phase === 1) return new Map([['a', config]]);
+                    return new Map([['a', config], ['b', config]]);
+                },
+                update: () => { updates++; },
+            });
+            const pending = sub.refresh();
+            await createStarted;
+            sub.close();
+            releaseCreate();
+            await pending;
+            if (updates !== 1) throw Error(`closed subscription called update: ${updates}`);
+            if (sub.outbounds.length !== 1) throw Error('closed subscription replaced outbounds');
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
+
+    use kotoconn_config::ResourceId;
+    use std::num::NonZeroU64;
+    let id = |id| ResourceId(NonZeroU64::new(id).unwrap());
+    assert_eq!(recorder.created().len(), 2);
+    assert_eq!(recorder.ended(id(1)), None);
+    assert_eq!(recorder.ended(id(2)), Some(Ending::Abort));
+}

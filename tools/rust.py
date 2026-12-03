@@ -51,9 +51,19 @@ def linux_target(target: str):
     return f"{architecture}-unknown-linux-gnu"
 
 
+def ensure_target(target: str):
+    installed = subprocess.check_output(
+        ["rustup", "target", "list", "--installed"],
+        cwd=ROOT,
+        text=True,
+    ).splitlines()
+    if target not in installed:
+        run(["rustup", "target", "add", target])
+
+
 def stage_anytls_interop(target: str):
     target = linux_target(target)
-    run(["rustup", "target", "add", target])
+    ensure_target(target)
     result = subprocess.run(
         [
             "cargo-zigbuild",
@@ -104,7 +114,7 @@ def main():
         stage.add_argument("profile", choices=["debug", "release"])
         options = stage.parse_args(extra)
         target = linux_target(target)
-        run(["rustup", "target", "add", target])
+        ensure_target(target)
         command = [
             "cargo-zigbuild",
             "zigbuild",

@@ -285,7 +285,7 @@ impl Daemon {
     }
 
     pub async fn sessions(&self) -> anyhow::Result<Vec<SessionHandle>> {
-        self.resources.sessions.list().await
+        Ok(self.resources.sessions.list())
     }
 
     pub fn outbound_control(

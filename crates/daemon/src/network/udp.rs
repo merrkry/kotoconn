@@ -202,10 +202,10 @@ async fn session(
     // Keep the relay state in one allocation instead of embedding it in each
     // enclosing cancellation and idle-timeout future.
     let work = Box::pin(async {
-        let registration = handler
-            .sessions
-            .register(destination.clone(), TransportProtocol::Udp, scope.clone())
-            .await?;
+        let registration =
+            handler
+                .sessions
+                .register(destination.clone(), TransportProtocol::Udp, scope.clone());
         tracing::Span::current().record("session_id", registration.id.0);
         tracing::debug!("session started");
 

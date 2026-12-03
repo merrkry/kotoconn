@@ -1,5 +1,6 @@
 //! The policy thread and the bootstrap script that prepares its environment.
 
+use crate::class::panic_message;
 use crate::convert::{FromJs, IntoJs, Result, Undefined, invalid};
 use crate::executor::Executor;
 use crate::host::{Bootstrap, Host};
@@ -12,18 +13,20 @@ use napi::{
     sys,
 };
 use std::{
-    collections::HashMap,
+    cell::RefCell,
     ffi::c_void,
+    panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
     rc::Rc,
     sync::{
-        Arc, LazyLock, Mutex, PoisonError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, LazyLock,
+        atomic::{AtomicBool, Ordering},
     },
 };
 use tokio::sync::watch;
 
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
+const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 /// `@kotoconn/api` as JavaScript, transpiled once per process.
 static API: LazyLock<std::result::Result<String, String>> = LazyLock::new(|| {
@@ -45,8 +48,33 @@ struct Startup {
     done: Outcome,
 }
 
-/// Environments that have not called `start` yet, by the ID in their arguments.
-static STARTING: LazyLock<Mutex<HashMap<u64, Startup>>> = LazyLock::new(Default::default);
+thread_local! {
+    /// Pending startup handoff installed on the policy thread while `kotoconn_node::run` runs.
+    static STARTING: RefCell<Option<Startup>> = const { RefCell::new(None) };
+}
+
+struct StartupGuard;
+
+impl StartupGuard {
+    fn install(startup: Startup) -> Self {
+        STARTING.with(|slot| {
+            let previous = slot.borrow_mut().replace(startup);
+            debug_assert!(
+                previous.is_none(),
+                "policy thread starts one environment at a time"
+            );
+        });
+        Self
+    }
+}
+
+impl Drop for StartupGuard {
+    fn drop(&mut self) {
+        STARTING.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
 
 pub(crate) struct Launch {
     pub entry: PathBuf,
@@ -65,28 +93,21 @@ pub(crate) struct Started {
 }
 
 pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, Ordering::Relaxed);
-
     let (executor, executor_receiver) = watch::channel(None);
     let (ready, ready_receiver) = watch::channel(None);
     let (done, done_receiver) = watch::channel(None);
     let (finished, finished_receiver) = watch::channel(None);
-    starting().insert(
-        id,
-        Startup {
-            resources: launch.resources,
-            runtime: launch.runtime,
-            executor,
-            ready: ready.clone(),
-            done: done.clone(),
-        },
-    );
+    let startup = Startup {
+        resources: launch.resources,
+        runtime: launch.runtime,
+        executor,
+        ready: ready.clone(),
+        done: done.clone(),
+    };
 
     let args = vec![
         "kotoconn".to_owned(),
         launch.entry.to_string_lossy().into_owned(),
-        id.to_string(),
     ];
     // The thread logs to the caller's subscriber, within the caller's span.
     let span = tracing::Span::current();
@@ -96,13 +117,13 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
         .spawn(move || {
             let _dispatch = tracing::dispatcher::set_default(&dispatch);
             let _span = span.enter();
+            let _startup = StartupGuard::install(startup);
 
             let mut exit = None;
             let ran = kotoconn_node::run(&args, BOOTSTRAP, binding(), &launch.stop, |code| {
                 exit = Some(code);
             });
-            // An environment that failed before `start` leaves its entry behind.
-            starting().remove(&id);
+            drop(_startup);
 
             let result = match (ran, exit) {
                 (Err(error), _) => Err(Error(format!("policy environment: {error}"))),
@@ -131,7 +152,6 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
         });
 
     if let Err(error) = thread {
-        starting().remove(&id);
         return Err(Error(format!("policy thread: {error}")));
     }
     Ok(Started {
@@ -142,19 +162,38 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
     })
 }
 
-fn starting() -> std::sync::MutexGuard<'static, HashMap<u64, Startup>> {
-    // The map stays consistent: each operation is a single insert or removal.
-    STARTING.lock().unwrap_or_else(PoisonError::into_inner)
+fn settle_outcome(outcome: &Outcome, failure: Option<String>) {
+    outcome.send_if_modified(|slot| {
+        let unset = slot.is_none();
+        if unset {
+            *slot = Some(failure.map_or(Ok(()), |failure| Err(Error(failure))));
+        }
+        unset
+    });
 }
 
 fn binding() -> kotoconn_node::Binding {
     unsafe extern "C" fn register(env: *mut c_void, exports: *mut c_void) -> *mut c_void {
         let env = Env::from_raw(env.cast());
-        // SAFETY: Node.js calls this with the module's exports object in the current handle scope.
-        let object = unsafe { Object::from_napi_value(env.raw(), exports.cast()) };
-        let added = object.and_then(|mut object| add(&env, &mut object, "start", start));
-        if let Err(error) = added {
-            let _ = env.throw_error(&error.reason, None);
+        let added = catch_unwind(AssertUnwindSafe(|| {
+            // SAFETY: Node.js calls this with the module's exports object in the current handle scope.
+            let object = unsafe { Object::from_napi_value(env.raw(), exports.cast()) };
+            object.and_then(|mut object| add(&env, &mut object, "start", start))
+        }));
+        match added {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                let _ = env.throw_error(&error.reason, None);
+            }
+            Err(payload) => {
+                let _ = env.throw_error(
+                    &format!(
+                        "binding registration panicked: {}",
+                        panic_message(&*payload)
+                    ),
+                    None,
+                );
+            }
         }
         exports
     }
@@ -166,17 +205,12 @@ fn binding() -> kotoconn_node::Binding {
     }
 }
 
-/// Called once by the bootstrap with the ID from its arguments and the functions
-/// that native code calls. Returns the `kotoconn` object and functions for the
-/// bootstrap.
+/// Called once by the bootstrap with the functions that native code calls.
+/// Returns the `kotoconn` object and functions for the bootstrap.
 fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value> {
-    let id: String = crate::api::argument(context, 0, "id")?;
-    let options: Unknown = context.get(1)?;
-    let id = id
-        .parse::<u64>()
-        .map_err(|_| invalid("invalid environment ID"))?;
-    let startup = starting()
-        .remove(&id)
+    let options: Unknown = context.get(0)?;
+    let startup = STARTING
+        .with(|slot| slot.borrow_mut().take())
         .ok_or_else(|| invalid("the environment has already started"))?;
 
     let options = crate::convert::object(options)?;
@@ -185,6 +219,8 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
         shutdown: crate::convert::property(env, &options, "shutdown")?,
         parse_duration: crate::convert::property(env, &options, "parseDuration")?,
         make_duration: crate::convert::property(env, &options, "makeDuration")?,
+        set_dns_answer: crate::convert::property(env, &options, "setDnsAnswer")?,
+        get_dns_answer: crate::convert::property(env, &options, "getDnsAnswer")?,
     };
     let executor = Executor::new(env)?;
     let (classes, resources) = crate::native::register_classes(env)?;
@@ -217,40 +253,23 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     let ready = startup.ready;
     add(env, &mut internal, "ready", move |env, context| {
         let failure: Option<String> = crate::api::argument(context, 0, "failure")?;
-        ready.send_if_modified(|ready| {
-            let unset = ready.is_none();
-            if unset {
-                *ready = Some(
-                    failure
-                        .clone()
-                        .map_or(Ok(()), |failure| Err(Error(failure))),
-                );
-            }
-            unset
-        });
+        settle_outcome(&ready, failure);
         Ok(Undefined.into_js(env)?.raw())
     })?;
 
     let done = startup.done;
     add(env, &mut internal, "done", move |env, context| {
         let failure: Option<String> = crate::api::argument(context, 0, "failure")?;
-        done.send_if_modified(|done| {
-            let unset = done.is_none();
-            if unset {
-                *done = Some(
-                    failure
-                        .clone()
-                        .map_or(Ok(()), |failure| Err(Error(failure))),
-                );
-            }
-            unset
-        });
+        settle_outcome(&done, failure);
         Ok(Undefined.into_js(env)?.raw())
     })?;
 
     let settling = host.clone();
     add(env, &mut internal, "settle", move |env, context| {
         let call: f64 = crate::api::argument(context, 0, "call")?;
+        if !call.is_finite() || call.fract() != 0.0 || call < 0.0 || call > MAX_SAFE_INTEGER {
+            return Err(invalid("call: integer out of range"));
+        }
         let fulfilled: bool = crate::api::argument(context, 1, "fulfilled")?;
         let value = context.get::<Unknown>(2)?;
         let result = if fulfilled {

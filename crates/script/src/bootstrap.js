@@ -7,9 +7,7 @@ const { createRequire, registerHooks } = require("node:module");
 const { readFileSync } = require("node:fs");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 
-const [, entry, id] = process.argv;
-// Policy sees the entry module as its only argument.
-process.argv.length = 2;
+const [, entry] = process.argv;
 
 const BINDINGS = "kotoconn:bindings";
 const API = "kotoconn:api";
@@ -56,16 +54,28 @@ function makeDuration(seconds, milliseconds, microseconds, nanoseconds) {
   return new TemporalDuration(0, 0, 0, 0, 0, 0, seconds, milliseconds, microseconds, nanoseconds);
 }
 
+const dnsDecisions = new WeakMap();
+const weakMapSet = WeakMap.prototype.set.bind(dnsDecisions);
+const weakMapGet = WeakMap.prototype.get.bind(dnsDecisions);
+const promiseThen = Promise.prototype.then;
+const reflectApply = Reflect.apply;
+const setDnsAnswer = (decision, answer) => {
+  weakMapSet(decision, answer);
+};
+const getDnsAnswer = (decision) => weakMapGet(decision);
+
 const {
   exports: bindings,
   daemon,
   internal,
   resources,
-} = binding.start(id, {
+} = binding.start({
   invoke,
   shutdown,
   parseDuration,
   makeDuration,
+  setDnsAnswer,
+  getDnsAnswer,
 });
 for (const Resource of resources) {
   Resource.prototype[Symbol.asyncDispose] = async function () {
@@ -78,6 +88,7 @@ binding.exports = Object.freeze(bindings);
 
 let shuttingDown = false;
 let readyCalled = false;
+let readyTimer;
 let readySettled = false;
 let doneSettled = false;
 
@@ -141,7 +152,8 @@ Object.defineProperties(daemon, {
     value() {
       if (readyCalled) return;
       readyCalled = true;
-      nextImmediate().then(() => {
+      readyTimer = setImmediate(() => {
+        readyTimer = undefined;
         if (readySettled) return;
         const entries = takeFailures();
         reportReady(entries.length > 0 ? entries.map(formatFailure).join("; ") : undefined);
@@ -180,7 +192,7 @@ registerHooks({
       const source = "module.exports = (url) => import(url);";
       return { format: "commonjs", source, shortCircuit: true };
     }
-    if (url.startsWith("file:") && /\.m?ts$/.test(url)) {
+    if (url.startsWith("file:") && /\.m?ts$/.test(new URL(url).pathname)) {
       const path = fileURLToPath(url);
       const source = internal.transpile(path, readFileSync(path, "utf8"));
       return { format: "module", source, shortCircuit: true };
@@ -202,16 +214,29 @@ function describe(value) {
 /** Calls a policy function and reports its settled result for `call`. */
 function invoke(fn, input, call) {
   let result;
+  let then;
   try {
     result = fn(input);
+    if (result !== null && (typeof result === "object" || typeof result === "function")) {
+      then = result.then;
+    }
   } catch (error) {
     internal.settle(call, false, describe(error));
     return;
   }
-  Promise.resolve(result).then(
-    (value) => internal.settle(call, true, value),
-    (error) => internal.settle(call, false, describe(error)),
-  );
+  if (typeof then !== "function") {
+    internal.settle(call, true, result);
+    return;
+  }
+  const onFulfilled = (value) => internal.settle(call, true, value);
+  const onRejected = (error) => internal.settle(call, false, describe(error));
+  if (result instanceof Promise && then === promiseThen) {
+    reflectApply(promiseThen, result, [onFulfilled, onRejected]);
+    return;
+  }
+  Promise.resolve()
+    .then(() => new Promise((resolve, reject) => reflectApply(then, result, [resolve, reject])))
+    .then(onFulfilled, onRejected);
 }
 
 function isShutdownAbort(error) {
@@ -264,6 +289,10 @@ const mainDone = run().then(
     await reportDone(undefined);
   },
   async (error) => {
+    if (readyTimer !== undefined) {
+      clearImmediate(readyTimer);
+      readyTimer = undefined;
+    }
     await nextImmediate();
     if (!readySettled) {
       flushStartupFailures();

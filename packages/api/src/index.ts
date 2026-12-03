@@ -77,8 +77,9 @@ export function dnsResolver(query: DnsQuery): (name: string) => Promise<IpAddr[]
     }
 
     // Addresses count only for the queried name and the aliases its CNAME chain reaches.
+    const answers = response.answers;
     const aliases = new Map(
-      response.answers.flatMap((record) =>
+      answers.flatMap((record) =>
         record.type === "CNAME" ? [[record.name, record.data] as const] : [],
       ),
     );
@@ -91,7 +92,7 @@ export function dnsResolver(query: DnsQuery): (name: string) => Promise<IpAddr[]
       chain.add(owner);
     }
 
-    return response.answers.flatMap((record) =>
+    return answers.flatMap((record) =>
       (record.type === "A" || record.type === "AAAA") &&
       record.type === type &&
       chain.has(record.name)
@@ -510,12 +511,13 @@ function checked(
   let rounds = 0;
 
   const check = async () => {
+    if (signal.aborted) return;
     const round = ++rounds;
     const checked = members;
     // A check that throws instead of rejecting fails only its own member.
     const results = await Promise.allSettled(checked.map(async (member) => options.check(member)));
-    // A later round or an update makes these measurements stale.
-    if (round !== rounds || checked !== members) return;
+    // A later round, an update, or closing makes these measurements stale.
+    if (signal.aborted || round !== rounds || checked !== members) return;
 
     const latencies = new Map<Outbound, number>();
     checked.forEach((member, index) => {
@@ -544,8 +546,10 @@ function checked(
     },
     update(outbounds) {
       members = nonEmpty(outbounds);
-      if (!members.some((member) => member.equals(current))) current = members[0];
-      check().catch((error) => log("warn", `group check failed: ${String(error)}`));
+      current = members.find((member) => member.equals(current)) ?? members[0];
+      if (!signal.aborted) {
+        check().catch((error) => log("warn", `group check failed: ${String(error)}`));
+      }
     },
     check,
     close,
@@ -595,7 +599,9 @@ export async function subscription(
   options: SubscriptionOptions,
 ): Promise<Subscription> {
   const intervalMs = durationMilliseconds(options.interval);
+  if (options.drain !== undefined) durationMilliseconds(options.drain);
   let outbounds = new Map<string, Outbound>();
+  let initialized = false;
   const stopped = new AbortController();
   const signal = AbortSignal.any([daemon.signal, stopped.signal]);
   // Refreshes run one at a time, so each compares against the outbounds the last one left.
@@ -607,20 +613,46 @@ export async function subscription(
     return applied;
   };
 
-  const apply = async () => {
-    const loaded = await options.load();
-    const next = new Map<string, Outbound>();
-    for (const [key, config] of loaded) {
-      const existing = outbounds.get(key);
-      if (existing) {
-        next.set(key, existing);
-        continue;
-      }
+  const abortIfStopped = (created: readonly Outbound[]) => {
+    if (!signal.aborted) return false;
+    for (const outbound of created) {
       try {
-        next.set(key, await daemon.outbound(config));
+        outbound.close();
       } catch (error) {
-        log("warn", `subscription outbound ${key} failed: ${String(error)}`);
+        log("warn", `subscription outbound cleanup failed: ${String(error)}`);
       }
+    }
+    if (!initialized) {
+      throw signal.reason ?? new Error("subscription aborted");
+    }
+    return true;
+  };
+
+  const apply = async () => {
+    if (abortIfStopped([])) return;
+    const loaded = await options.load();
+    if (abortIfStopped([])) return;
+
+    const created: Outbound[] = [];
+    const resolved = await Promise.all(
+      [...loaded].map(async ([key, config]): Promise<[string, Outbound] | undefined> => {
+        const existing = outbounds.get(key);
+        if (existing) return [key, existing];
+        try {
+          const outbound = await daemon.outbound(config);
+          created.push(outbound);
+          return [key, outbound];
+        } catch (error) {
+          log("warn", `subscription outbound ${key} failed: ${String(error)}`);
+          return undefined;
+        }
+      }),
+    );
+    if (abortIfStopped(created)) return;
+
+    const next = new Map<string, Outbound>();
+    for (const entry of resolved) {
+      if (entry) next.set(entry[0], entry[1]);
     }
 
     // Routing needs an outbound, so an update without any keeps the current ones.
@@ -631,12 +663,13 @@ export async function subscription(
       options.update([...next.values()]);
     } catch (error) {
       // Routing kept the current outbounds, so the new ones were never used.
-      for (const [key, outbound] of next) {
-        if (!outbounds.has(key)) outbound.close();
+      for (const outbound of created) {
+        outbound.close();
       }
       throw error;
     }
     outbounds = next;
+    initialized = true;
     const drainOptions = options.drain ? { timeout: options.drain } : undefined;
     for (const [key, outbound] of removed) {
       try {
@@ -740,6 +773,7 @@ export interface AutoRoute extends AsyncDisposable {
  * Manage the returned handle with `await using` or call `close()`.
  */
 export async function autoRoute(options: AutoRouteOptions): Promise<AutoRoute> {
+  if (options.drain !== undefined) durationMilliseconds(options.drain);
   const table = String(options.table ?? 2022);
   const priority = options.priority ?? 9000;
   const rules: [priority: string, selector: string[]][] = [
@@ -769,11 +803,14 @@ export async function autoRoute(options: AutoRouteOptions): Promise<AutoRoute> {
   let closed: Promise<void> | undefined;
   const close = () => {
     closed ??= (async () => {
-      if (options.drainFirst ?? true) {
-        options.inbound.drain({ timeout: options.drain ?? { seconds: 5 } });
-        await options.inbound.wait();
+      try {
+        if (options.drainFirst ?? true) {
+          options.inbound.drain({ timeout: options.drain ?? { seconds: 5 } });
+          await options.inbound.wait();
+        }
+      } finally {
+        await remove();
       }
-      await remove();
     })();
     return closed;
   };
