@@ -1083,21 +1083,28 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
         import * as k from '@kotoconn/bindings';
         import { subscription } from '@kotoconn/api';
         export default async function (daemon) {
-            const config = { via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound() };
+            const config = (label) => ({ label, via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound() });
             let phase = 0;
-            let enteredCreate;
-            let releaseCreate;
-            const createStarted = new Promise((resolve) => { enteredCreate = resolve; });
-            const createGate = new Promise((resolve) => { releaseCreate = resolve; });
+            let bReady;
+            let cEntered;
+            let releaseC;
+            const bCreated = new Promise((resolve) => { bReady = resolve; });
+            const cStarted = new Promise((resolve) => { cEntered = resolve; });
+            const cGate = new Promise((resolve) => { releaseC = resolve; });
             let updates = 0;
+            let bOutbound;
 
             const wrappedDaemon = {
                 signal: daemon.signal,
                 outbound: async (cfg) => {
+                    if (cfg.label === 'c') {
+                        cEntered();
+                        await cGate;
+                    }
                     const outbound = await daemon.outbound(cfg);
-                    if (phase === 2) {
-                        enteredCreate();
-                        await createGate;
+                    if (cfg.label === 'b') {
+                        bOutbound = outbound;
+                        bReady();
                     }
                     return outbound;
                 },
@@ -1107,15 +1114,26 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
                 interval: { hours: 1 },
                 load: async () => {
                     phase++;
-                    if (phase === 1) return new Map([['a', config]]);
-                    return new Map([['a', config], ['b', config]]);
+                    if (phase === 1) return new Map([['a', config('a')]]);
+                    return new Map([['a', config('a')], ['b', config('b')], ['c', config('c')]]);
                 },
                 update: () => { updates++; },
             });
             const pending = sub.refresh();
-            await createStarted;
+            await Promise.all([bCreated, cStarted]);
+            // Flush microtasks so `b` is recorded in the in-flight batch before closing.
+            await Promise.resolve();
             sub.close();
-            releaseCreate();
+            // `b` must be closed immediately on `close()`, without waiting for `c` to resolve.
+            let bRejected = false;
+            try {
+                await daemon.outbound({ via: bOutbound, resolveServer: () => [], protocol: k.directOutbound() });
+            } catch (error) {
+                bRejected = String(error).includes('referenced resource is closed');
+            }
+            if (!bRejected) throw Error('completed sibling outbound stayed open until batch finished');
+
+            releaseC();
             await pending;
             if (updates !== 1) throw Error(`closed subscription called update: ${updates}`);
             if (sub.outbounds.length !== 1) throw Error('closed subscription replaced outbounds');
@@ -1128,7 +1146,8 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
     use kotoconn_config::ResourceId;
     use std::num::NonZeroU64;
     let id = |id| ResourceId(NonZeroU64::new(id).unwrap());
-    assert_eq!(recorder.created().len(), 2);
+    assert_eq!(recorder.created().len(), 3);
     assert_eq!(recorder.ended(id(1)), None);
     assert_eq!(recorder.ended(id(2)), Some(Ending::Abort));
+    assert_eq!(recorder.ended(id(3)), Some(Ending::Abort));
 }
