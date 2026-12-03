@@ -44,6 +44,7 @@ async fn server_stream(stopping: CancellationToken) -> Result<(BoxStream, Peer)>
                 .map_err(|_| anyhow::anyhow!("admission closed"))
         }),
         stopping,
+        kotoconn_protocol::HANDSHAKE_TIMEOUT,
     )?;
     let (reader, mut writer) = tokio::io::split(peer);
     let mut opening = BytesMut::new();
@@ -541,4 +542,80 @@ async fn control_flood_under_backpressure_does_not_deadlock_session_run() -> Res
         Ok(())
     })
     .await?
+}
+
+#[tokio::test(start_paused = true)]
+async fn server_closes_session_when_settings_timeout_expires() -> Result<()> {
+    let (transport, _peer) = tokio::io::duplex(64);
+    let scope = Scope::new();
+    let done = Session::server(
+        transport,
+        &scope,
+        PaddingScheme::default(),
+        Box::new(|_| Ok(())),
+        CancellationToken::new(),
+        Duration::from_millis(50),
+    )?;
+    tokio::time::advance(Duration::from_millis(100)).await;
+    done.cancelled().await;
+    scope.wait().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn server_rejects_streams_past_max_streams_limit() -> Result<()> {
+    let (transport, peer) = tokio::io::duplex(64 * 1024);
+    let scope = Scope::new();
+    let (admitted, mut accepted) = mpsc::unbounded_channel();
+    let _done = Session::server(
+        transport,
+        &scope,
+        PaddingScheme::default(),
+        Box::new(move |stream| {
+            admitted
+                .send(stream)
+                .map_err(|_| anyhow::anyhow!("admission closed"))
+        }),
+        CancellationToken::new(),
+        kotoconn_protocol::HANDSHAKE_TIMEOUT,
+    )?;
+    let (reader, mut writer) = tokio::io::split(peer);
+    let mut frames = FrameReader::new(reader);
+    let mut out = BytesMut::new();
+    let settings = format!("v=2\npadding-md5={}", PaddingScheme::default().md5());
+    Frame::Settings(settings.into()).encode(&mut out);
+    for id in 1..=(super::MAX_STREAMS as u32 + 1) {
+        Frame::Syn(Sid::new(id).unwrap()).encode(&mut out);
+    }
+    writer.write_all(&out).await?;
+    assert!(matches!(
+        frames.next().await?,
+        Some(Frame::ServerSettings(_))
+    ));
+
+    let mut held = Vec::with_capacity(super::MAX_STREAMS);
+    for id in 1..=(super::MAX_STREAMS as u32) {
+        let Some(Frame::SynAck(sid, err)) = frames.next().await? else {
+            panic!("expected SynAck for stream {id}");
+        };
+        assert_eq!(sid.get(), id);
+        assert!(err.is_empty());
+        held.push(accepted.recv().await.unwrap());
+    }
+    // Stream MAX_STREAMS + 1 must be rejected with an error SynAck and Fin.
+    let overflow = super::MAX_STREAMS as u32 + 1;
+    let Some(Frame::SynAck(sid, err)) = frames.next().await? else {
+        panic!("expected rejecting SynAck");
+    };
+    assert_eq!(sid.get(), overflow);
+    assert!(!err.is_empty());
+    assert_eq!(
+        frames.next().await?,
+        Some(Frame::Fin(Sid::new(overflow).unwrap()))
+    );
+
+    drop(held);
+    scope.close();
+    scope.wait().await;
+    Ok(())
 }

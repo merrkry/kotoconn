@@ -1,6 +1,5 @@
 use crate::padding::PaddingScheme;
 use anyhow::{Result, ensure};
-use kotoconn_protocol::{Endpoint, socks5_addr};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -43,19 +42,4 @@ pub(crate) async fn send_authentication(
     io.write_all(&bytes).await?;
     io.flush().await?;
     Ok(())
-}
-
-pub(crate) fn address(target: &Endpoint) -> Result<Vec<u8>> {
-    socks5_addr::encode_vec(target)
-}
-
-pub(crate) async fn read_target(io: &mut (impl AsyncRead + Unpin)) -> Result<Endpoint> {
-    socks5_addr::read(io).await
-}
-
-pub(crate) async fn read_target_family(
-    io: &mut (impl AsyncRead + Unpin),
-    family: u8,
-) -> Result<Endpoint> {
-    socks5_addr::read_with_family(io, family).await
 }

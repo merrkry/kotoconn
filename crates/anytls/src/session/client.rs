@@ -36,6 +36,10 @@ impl Handle {
         }
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.is_cancelled() || self.sender.is_closed()
+    }
+
     /// Returns once SYN is queued, as the reference client does. A rejecting
     /// SYNACK closes the stream with its error.
     pub async fn open(&self, address: Bytes, work: WorkGuard) -> Result<BoxStream> {
@@ -222,12 +226,4 @@ impl ClientRole {
         }
         Ok(())
     }
-}
-
-pub(super) async fn acknowledgement_deadline(unacknowledged: Option<(Sid, Instant)>) -> Sid {
-    let Some((sid, deadline)) = unacknowledged else {
-        return std::future::pending().await;
-    };
-    tokio::time::sleep_until(deadline).await;
-    sid
 }

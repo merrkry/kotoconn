@@ -1,6 +1,7 @@
 //! Session frames: a 7-byte header (command, big-endian stream ID, big-endian
 //! payload length) followed by the payload.
 use bytes::{BufMut, Bytes, BytesMut};
+use kotoconn_protocol::pool::{Lease, Pool};
 use std::{
     io,
     num::NonZeroU32,
@@ -93,15 +94,24 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message)
 }
 
-/// Reads each payload straight into its own uninitialized buffer, as the
-/// reference reads it: one plaintext copy, nothing to zero-fill, and a
-/// retained frame pins only its own bytes, so receive credit stays an
-/// accurate memory bound. Progress survives a cancelled `next`.
+enum PayloadState {
+    /// Zero-allocation discard for `Waste` and unknown frames.
+    Discard(usize),
+    /// Pooled backing storage for data-plane `Push` frames.
+    Pooled { lease: Lease, read: usize },
+    /// Exact-sized buffer for control frames.
+    Control(BytesMut),
+}
+
+/// Reads each payload straight into its own buffer: `Push` frames reuse the
+/// thread-local pool, `Waste`/unknown frames discard without allocating, and
+/// progress survives a cancelled `next`.
 pub(crate) struct FrameReader<R> {
     io: R,
     header: [u8; HEADER],
     header_read: usize,
-    payload: Option<BytesMut>,
+    payload: Option<PayloadState>,
+    pool: Pool,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
@@ -111,6 +121,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             header: [0; HEADER],
             header_read: 0,
             payload: None,
+            pool: Pool::shared(),
         }
     }
 
@@ -133,22 +144,111 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             self.header_read += read;
         }
 
+        let command = self.header[0];
         let length = usize::from(u16::from_be_bytes([self.header[5], self.header[6]]));
         let payload = if length == 0 {
             Bytes::new()
         } else {
-            let payload = self
-                .payload
-                .get_or_insert_with(|| BytesMut::with_capacity(length));
-            while payload.len() < length {
-                let mut unread = payload.limit(length - payload.len());
-                let read = ready!(poll_read_buf(Pin::new(&mut self.io), cx, &mut unread))?;
-                if read == 0 {
-                    return Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+            let mut state = self.payload.take().unwrap_or_else(|| {
+                if command == Command::Waste as u8 || command > Command::ServerSettings as u8 {
+                    PayloadState::Discard(0)
+                } else if command == Command::Push as u8 {
+                    PayloadState::Pooled {
+                        lease: self.pool.acquire(length),
+                        read: 0,
+                    }
+                } else {
+                    PayloadState::Control(BytesMut::with_capacity(length))
                 }
+            });
+            let read_result = match &mut state {
+                PayloadState::Discard(read) => {
+                    let mut scratch = [0u8; 1024];
+                    let mut status = Poll::Ready(Ok(()));
+                    while *read < length {
+                        let remaining = (length - *read).min(scratch.len());
+                        let mut out = ReadBuf::new(&mut scratch[..remaining]);
+                        match Pin::new(&mut self.io).poll_read(cx, &mut out) {
+                            Poll::Pending => {
+                                status = Poll::Pending;
+                                break;
+                            }
+                            Poll::Ready(Err(error)) => {
+                                status = Poll::Ready(Err(error));
+                                break;
+                            }
+                            Poll::Ready(Ok(())) => {
+                                let n = out.filled().len();
+                                if n == 0 {
+                                    status = Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                                    break;
+                                }
+                                *read += n;
+                            }
+                        }
+                    }
+                    status
+                }
+                PayloadState::Pooled { lease, read } => {
+                    let mut status = Poll::Ready(Ok(()));
+                    while *read < length {
+                        let mut out = ReadBuf::new(&mut lease.as_mut()[*read..length]);
+                        match Pin::new(&mut self.io).poll_read(cx, &mut out) {
+                            Poll::Pending => {
+                                status = Poll::Pending;
+                                break;
+                            }
+                            Poll::Ready(Err(error)) => {
+                                status = Poll::Ready(Err(error));
+                                break;
+                            }
+                            Poll::Ready(Ok(())) => {
+                                let n = out.filled().len();
+                                if n == 0 {
+                                    status = Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                                    break;
+                                }
+                                *read += n;
+                            }
+                        }
+                    }
+                    status
+                }
+                PayloadState::Control(buf) => {
+                    let mut status = Poll::Ready(Ok(()));
+                    while buf.len() < length {
+                        let mut unread = buf.limit(length - buf.len());
+                        match poll_read_buf(Pin::new(&mut self.io), cx, &mut unread) {
+                            Poll::Pending => {
+                                status = Poll::Pending;
+                                break;
+                            }
+                            Poll::Ready(Err(error)) => {
+                                status = Poll::Ready(Err(error));
+                                break;
+                            }
+                            Poll::Ready(Ok(0)) => {
+                                status = Poll::Ready(Err(io::ErrorKind::UnexpectedEof.into()));
+                                break;
+                            }
+                            Poll::Ready(Ok(_)) => {}
+                        }
+                    }
+                    status
+                }
+            };
+            match read_result {
+                Poll::Pending => {
+                    self.payload = Some(state);
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(())) => match state {
+                    PayloadState::Discard(_) => Bytes::new(),
+                    PayloadState::Pooled { lease, .. } => lease.freeze(length),
+                    PayloadState::Control(buf) => buf.freeze(),
+                },
             }
-            // SAFETY: get_or_insert_with above installed the payload buffer.
-            self.payload.take().expect("payload buffer").freeze()
         };
 
         self.header_read = 0;
@@ -158,7 +258,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             self.header[3],
             self.header[4],
         ]);
-        Poll::Ready(decode(self.header[0], sid, payload).map(Some))
+        Poll::Ready(decode(command, sid, payload).map(Some))
     }
 }
 

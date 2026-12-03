@@ -6,15 +6,35 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use bytes::Bytes;
 use kotoconn_protocol::BoxStream;
-use tokio::sync::oneshot;
+use std::time::Duration;
+use tokio::{sync::oneshot, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+/// Close idle server sessions that have no open streams after this duration so
+/// abandoned authenticated TLS connections cannot accumulate indefinitely.
+const IDLE_SESSION_TIMEOUT: Duration = Duration::from_secs(180);
+
 pub(crate) type Incoming = Box<dyn Fn(BoxStream) -> Result<()> + Send + Sync>;
+
+pub(super) enum ServerDeadline {
+    Settings(Instant),
+    Idle(Instant),
+}
+
+impl ServerDeadline {
+    pub(super) fn at(&self) -> Instant {
+        match *self {
+            Self::Settings(at) | Self::Idle(at) => at,
+        }
+    }
+}
 
 pub(super) struct ServerRole {
     padding: PaddingScheme,
     incoming: Incoming,
     settings: bool,
+    settings_deadline: Option<Instant>,
+    idle_since: Option<Instant>,
     stopping: CancellationToken,
 }
 
@@ -23,11 +43,14 @@ impl ServerRole {
         padding: PaddingScheme,
         incoming: Incoming,
         stopping: CancellationToken,
+        handshake_timeout: Duration,
     ) -> Self {
         Self {
             padding,
             incoming,
             settings: false,
+            settings_deadline: Some(Instant::now() + handshake_timeout),
+            idle_since: None,
             stopping,
         }
     }
@@ -42,12 +65,34 @@ impl ServerRole {
             padding,
             incoming,
             settings: true,
+            settings_deadline: None,
+            idle_since: Some(Instant::now()),
             stopping,
         }
     }
 
     pub(super) fn stopping(&self) -> CancellationToken {
         self.stopping.clone()
+    }
+
+    pub(super) fn touch_idle(&mut self, state: &State) {
+        if self.settings && state.entries.is_empty() {
+            self.idle_since = Some(Instant::now());
+        } else {
+            self.idle_since = None;
+        }
+    }
+
+    pub(super) fn deadline(&self, state: &State) -> Option<ServerDeadline> {
+        if let Some(at) = self.settings_deadline {
+            return Some(ServerDeadline::Settings(at));
+        }
+        if state.entries.is_empty() {
+            return self
+                .idle_since
+                .map(|since| ServerDeadline::Idle(since + IDLE_SESSION_TIMEOUT));
+        }
+        None
     }
 
     async fn alert(state: &mut State, message: &'static str) -> Result<()> {
@@ -82,6 +127,8 @@ impl ServerRole {
                 }
                 replies.push(Frame::ServerSettings(Bytes::from_static(b"v=2")));
                 self.settings = true;
+                self.settings_deadline = None;
+                self.touch_idle(state);
                 state.queue_control(&replies)
             }
             Frame::Syn(_) if !self.settings => {
@@ -104,6 +151,7 @@ impl ServerRole {
 
                 // Acknowledge on admission; routing failures close the stream.
                 let stream = state.stream(sid, None);
+                self.idle_since = None;
                 state.queue_control(&[Frame::SynAck(sid, Bytes::new())])?;
                 (self.incoming)(Box::pin(stream))
             }

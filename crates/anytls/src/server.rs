@@ -2,7 +2,7 @@ use crate::{padding::PaddingScheme, session::Session, tls, udp, wire};
 use anyhow::Result;
 use futures_util::future::BoxFuture;
 use kotoconn_config::AnyTlsInboundConfig;
-use kotoconn_protocol::{self as p, *};
+use kotoconn_protocol::{self as p, socks5_addr, *};
 use std::net::SocketAddr;
 use tokio::net::TcpListener;
 use tokio_rustls::TlsAcceptor;
@@ -81,7 +81,7 @@ impl p::Server for Server {
                                         let Some(destination) = accept_handshake_with(
                                             &stopping,
                                             handshake_timeout,
-                                            wire::read_target(&mut stream),
+                                            socks5_addr::read(&mut stream),
                                         )
                                         .await?
                                         else {
@@ -106,6 +106,7 @@ impl p::Server for Server {
                                     })
                                 }),
                                 stopping,
+                                handshake_timeout,
                             )?;
                             // Streams closed by the peer's FIN still deliver
                             // their queued bytes; open streams fail when the

@@ -69,6 +69,7 @@ pub(crate) struct LogicalStream {
     closed: Pin<Box<WaitForCancellationFutureOwned>>,
     pool: Pool,
     shutdown: bool,
+    shutdown_completed: bool,
     closing_complete: Option<oneshot::Receiver<()>>,
 }
 
@@ -93,6 +94,7 @@ impl LogicalStream {
             status,
             pool: Pool::shared(),
             shutdown: false,
+            shutdown_completed: false,
             closing_complete: None,
         }
     }
@@ -148,6 +150,9 @@ impl LogicalStream {
 
 impl Drop for LogicalStream {
     fn drop(&mut self) {
+        if self.shutdown_completed {
+            return;
+        }
         // At most a shutdown and a drop notice exist per admitted stream, so
         // this channel stays bounded independently of data backpressure.
         let _ = self.closing.send(Closed {
@@ -212,6 +217,7 @@ impl AsyncWrite for LogicalStream {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         if !self.shutdown {
             self.shutdown = true;
+            self.outgoing.abort_send();
             if !self.status.closed.is_cancelled() {
                 let (complete, completed) = oneshot::channel();
                 let closed = Closed {
@@ -228,6 +234,7 @@ impl AsyncWrite for LogicalStream {
             self.closing_complete = None;
             sent.map_err(|_| self.status.error())?;
         }
+        self.shutdown_completed = true;
         // A session failure or a rejected handshake leaves an error behind.
         match self.status.error.get() {
             Some(_) => Poll::Ready(Err(self.status.error())),
