@@ -1682,7 +1682,6 @@ dependencies = [
  "anyhow",
  "futures-util",
  "httparse",
- "kotoconn-config",
  "kotoconn-protocol",
  "tokio",
  "tokio-util",
@@ -1783,7 +1782,6 @@ dependencies = [
  "libc",
  "socket2 0.6.5",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
@@ -1830,7 +1828,6 @@ dependencies = [
  "anyhow",
  "bytes",
  "futures-util",
- "kotoconn-config",
  "kotoconn-protocol",
  "rand 0.9.5",
  "shadowsocks",
@@ -1847,7 +1844,6 @@ dependencies = [
  "anyhow",
  "fast-socks5",
  "futures-util",
- "kotoconn-config",
  "kotoconn-protocol",
  "tokio",
  "tokio-util",

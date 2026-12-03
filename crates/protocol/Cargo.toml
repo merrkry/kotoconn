@@ -7,11 +7,11 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
-crossbeam-queue = "0.3"
+crossbeam-queue.workspace = true
 futures-util.workspace = true
 kotoconn-config.workspace = true
 rustls.workspace = true
-rustls-pki-types = { version = "1.15.1", features = ["std"] }
+rustls-pki-types.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time", "rt"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true

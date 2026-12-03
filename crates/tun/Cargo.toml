@@ -9,10 +9,10 @@ rustix = { workspace = true, features = ["net"] }
 tun-rs = { workspace = true, features = ["async_tokio"] }
 
 [dependencies]
-ahash = "0.8.12"
+ahash.workspace = true
 anyhow.workspace = true
 bytes.workspace = true
-crossbeam-queue = "0.3"
+crossbeam-queue.workspace = true
 fearless_simd.workspace = true
 futures-util.workspace = true
 kotoconn-config.workspace = true
