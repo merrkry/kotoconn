@@ -10,12 +10,11 @@ IMAGE = (
 FIXTURES = Path(__file__).resolve().parent / "hysteria2"
 PASSWORD = "hysteria-interop-password"
 OBFS = "salamander-interop-password"
-SUITES = ("hysteria2", "hysteria2-salamander")
 
 
-def policy_options(kind: str, outbound: bool = False, obfuscated: bool = False):
-    if kind != "hysteria2":
-        return ""
+def policy_options(
+    outbound: bool = False, obfuscated: bool = False
+) -> dict[str, object]:
     values: dict[str, object] = {"password": PASSWORD}
     if outbound:
         values["tls"] = {
@@ -29,9 +28,7 @@ def policy_options(kind: str, outbound: bool = False, obfuscated: bool = False):
         }
     if obfuscated:
         values["obfsPassword"] = OBFS
-    return ", " + ", ".join(
-        f"{key}: {json.dumps(value)}" for key, value in values.items()
-    )
+    return values
 
 
 def override(directory: Path, direction: str):

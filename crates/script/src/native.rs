@@ -193,11 +193,16 @@ native_class! {
 /// Identifies one native resource handle type (`OutboundId`, `InboundId`, `DnsServiceId`).
 pub(crate) trait ResourceIdKind: Copy + Eq + Into<config::ResourceId> + 'static {
     fn raw_id(self) -> NonZeroU64;
+    fn from_resource_id(id: config::ResourceId) -> Self;
 }
 
 impl ResourceIdKind for config::OutboundId {
     fn raw_id(self) -> NonZeroU64 {
         self.0
+    }
+
+    fn from_resource_id(id: config::ResourceId) -> Self {
+        Self(id.0)
     }
 }
 
@@ -205,11 +210,19 @@ impl ResourceIdKind for config::InboundId {
     fn raw_id(self) -> NonZeroU64 {
         self.0
     }
+
+    fn from_resource_id(id: config::ResourceId) -> Self {
+        Self(id.0)
+    }
 }
 
 impl ResourceIdKind for config::DnsServiceId {
     fn raw_id(self) -> NonZeroU64 {
         self.0
+    }
+
+    fn from_resource_id(id: config::ResourceId) -> Self {
+        Self(id.0)
     }
 }
 

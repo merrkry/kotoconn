@@ -96,3 +96,32 @@ async fn propagates_module_resolution_syntax_and_execution_errors() {
         assert!(error.to_string().contains(message), "{error}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn maps_runtime_stack_traces_to_typescript_lines() {
+    // Leading type-only lines are stripped during transpilation, shifting the
+    // generated JS line far earlier than line 10 in the TypeScript source.
+    let source = concat!(
+        "type A = { a: string };\n",
+        "type B = { b: number };\n",
+        "interface C {\n",
+        "    one: A;\n",
+        "    two: B;\n",
+        "}\n",
+        "export type Unused = C;\n",
+        "export default async function () {\n",
+        "    const label: string = 'mapped boom';\n",
+        "    throw new Error(label);\n",
+        "}\n",
+    );
+    let error = resources::start(&[("main.ts", source)])
+        .await
+        .err()
+        .expect("expected policy failure");
+    let text = error.to_string();
+    assert!(text.contains("mapped boom"), "{text}");
+    assert!(
+        text.contains("main.ts:10:"),
+        "expected stack trace mapped to TypeScript line 10, got:\n{text}"
+    );
+}

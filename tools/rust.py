@@ -139,6 +139,8 @@ def main():
                 ROOT / "target" / target / options.profile / binary,
                 destination / binary,
             )
+        for stale in destination.glob("libnode.so.*"):
+            stale.unlink()
         for native in native_libraries(target):
             shutil.copy2(native, destination / native.name)
     elif args.command == "stage-anytls-interop":

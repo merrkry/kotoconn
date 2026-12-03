@@ -7,17 +7,17 @@ tasks:
       cache: false
   format:
     inputs: ["@group(sources)"]
-    command: pnpm exec oxfmt packages package.json pnpm-workspace.yaml tsconfig.json .oxfmtrc.json .oxlintrc.json
+    command: pnpm exec oxfmt packages e2e/policy package.json pnpm-workspace.yaml tsconfig.json .oxfmtrc.json .oxlintrc.json
     deps: [install]
     options:
       cache: false
   check-format:
     inputs: ["@group(sources)"]
-    command: pnpm exec oxfmt --check packages package.json pnpm-workspace.yaml tsconfig.json .oxfmtrc.json .oxlintrc.json
+    command: pnpm exec oxfmt --check packages e2e/policy package.json pnpm-workspace.yaml tsconfig.json .oxfmtrc.json .oxlintrc.json
     deps: [install]
   lint:
     inputs: ["@group(sources)"]
-    command: pnpm exec oxlint packages
+    command: pnpm exec oxlint packages e2e/policy
     deps: [install]
   build:
     inputs: ["@group(sources)"]
@@ -28,16 +28,21 @@ tasks:
     inputs: ["@group(sources)"]
     command: pnpm -r run typecheck
     deps: [build]
+  typecheck-e2e-policy:
+    inputs: ["@group(sources)"]
+    command: pnpm exec tsc -p e2e/policy/tsconfig.json
+    deps: [install, rust:generate-bindings]
   test:
     inputs: ["@group(sources)"]
     command: pnpm --filter @kotoconn/bindings exec tsc -p tests/tsconfig.json
     deps: [install, rust:generate-bindings]
   check:
     inputs: ["@group(sources)"]
-    deps: [check-format, lint, typecheck, test]
+    deps: [check-format, lint, typecheck, typecheck-e2e-policy, test]
 fileGroups:
   sources:
     - /packages/**/*
+    - /e2e/policy/**/*
     - "!/packages/**/dist/**"
     - "!/packages/**/node_modules/**"
     - "!/packages/bindings/src/generated.d.ts"

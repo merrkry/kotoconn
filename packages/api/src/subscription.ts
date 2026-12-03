@@ -1,0 +1,161 @@
+import { log } from "@kotoconn/bindings";
+import type { Daemon, Outbound, OutboundConfig } from "@kotoconn/bindings";
+import { durationMilliseconds, sleep } from "./duration.js";
+
+export interface SubscriptionOptions {
+  /**
+   * Loads the subscribed outbounds. Each key identifies one outbound and must change
+   * whenever its configuration changes.
+   */
+  load: () => Promise<ReadonlyMap<string, OutboundConfig>>;
+  /** Time between loads. Updates end on disposal or daemon shutdown. */
+  interval: Temporal.DurationLike;
+  /** Receives the open outbounds after each change, for example `group.update`. */
+  update: (outbounds: readonly Outbound[]) => void;
+  /** Deadline for outbounds that left the subscription to finish their sessions. */
+  drain?: Temporal.DurationLike;
+}
+
+export interface Subscription extends Disposable {
+  readonly outbounds: readonly Outbound[];
+  /** Load and apply the subscription now. */
+  refresh(): Promise<void>;
+  /** Stop periodic updates. Outbounds stay open; drain them through `outbounds` if needed. */
+  close(): void;
+}
+
+/**
+ * Keeps a set of outbounds in sync with a subscription. Outbounds for new keys are created
+ * and passed to `update` before the outbounds of removed keys drain, so routing moves
+ * away from them first. The first load must succeed; later failures, including a
+ * load without any usable outbound, are logged and keep the current outbounds.
+ */
+export async function subscription(
+  daemon: Daemon,
+  options: SubscriptionOptions,
+): Promise<Subscription> {
+  const intervalMs = durationMilliseconds(options.interval);
+  if (options.drain !== undefined) durationMilliseconds(options.drain);
+  let outbounds = new Map<string, Outbound>();
+  let initialized = false;
+  const stopped = new AbortController();
+  const signal = AbortSignal.any([daemon.signal, stopped.signal]);
+  // Refreshes run one at a time, so each compares against the outbounds the last one left.
+  let previous = Promise.resolve();
+
+  const refresh = () => {
+    const applied = previous.then(apply);
+    previous = applied.catch(() => {});
+    return applied;
+  };
+
+  const closeOutbound = (outbound: Outbound) => {
+    try {
+      outbound.close();
+    } catch (error) {
+      log("warn", `subscription outbound cleanup failed: ${String(error)}`);
+    }
+  };
+
+  const abortIfStopped = () => {
+    if (!signal.aborted) return false;
+    if (!initialized) {
+      throw signal.reason ?? new Error("subscription aborted");
+    }
+    return true;
+  };
+
+  const apply = async () => {
+    if (abortIfStopped()) return;
+    const loaded = await options.load();
+    if (abortIfStopped()) return;
+
+    const created = new Set<Outbound>();
+    const closeCreated = () => {
+      for (const outbound of created) {
+        created.delete(outbound);
+        closeOutbound(outbound);
+      }
+    };
+    signal.addEventListener("abort", closeCreated, { once: true });
+    let resolved: ([string, Outbound] | undefined)[];
+    try {
+      resolved = await Promise.all(
+        [...loaded].map(async ([key, config]): Promise<[string, Outbound] | undefined> => {
+          const existing = outbounds.get(key);
+          if (existing) return [key, existing];
+          if (signal.aborted) return undefined;
+          try {
+            const outbound = await daemon.outbound(config);
+            if (signal.aborted) {
+              closeOutbound(outbound);
+              return undefined;
+            }
+            created.add(outbound);
+            return [key, outbound];
+          } catch (error) {
+            log("warn", `subscription outbound ${key} failed: ${String(error)}`);
+            return undefined;
+          }
+        }),
+      );
+    } finally {
+      signal.removeEventListener("abort", closeCreated);
+    }
+    if (signal.aborted) {
+      closeCreated();
+      abortIfStopped();
+      return;
+    }
+
+    const next = new Map<string, Outbound>();
+    for (const entry of resolved) {
+      if (entry) next.set(entry[0], entry[1]);
+    }
+
+    // Routing needs an outbound, so an update without any keeps the current ones.
+    if (next.size === 0) throw new Error("subscription has no usable outbounds");
+
+    const removed = [...outbounds].filter(([key]) => !next.has(key));
+    try {
+      options.update([...next.values()]);
+    } catch (error) {
+      // Routing kept the current outbounds, so the new ones were never used.
+      for (const outbound of created) {
+        outbound.close();
+      }
+      throw error;
+    }
+    outbounds = next;
+    initialized = true;
+    const drainOptions = options.drain ? { timeout: options.drain } : undefined;
+    for (const [key, outbound] of removed) {
+      try {
+        outbound.drain(drainOptions);
+      } catch (error) {
+        log("warn", `subscription outbound ${key} could not drain: ${String(error)}`);
+      }
+    }
+  };
+
+  await refresh();
+  (async () => {
+    while (!signal.aborted) {
+      await sleep(intervalMs, signal);
+      await refresh().catch((error) => log("warn", `subscription update failed: ${String(error)}`));
+    }
+  })().catch(() => {
+    // Closing the subscription or stopping the daemon aborts the delay, which ends updates.
+  });
+
+  const close = () => stopped.abort();
+
+  return {
+    get outbounds() {
+      return [...outbounds.values()];
+    },
+    refresh,
+    close,
+    [Symbol.dispose]: close,
+  };
+}

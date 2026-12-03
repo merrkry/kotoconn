@@ -1,10 +1,10 @@
 //! TypeScript module transpilation. Type checking belongs to `tsc`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use oxc::{
     allocator::Allocator,
-    codegen::Codegen,
+    codegen::{Codegen, CodegenOptions},
     parser::Parser,
     semantic::SemanticBuilder,
     span::SourceType,
@@ -54,5 +54,21 @@ pub fn transpile(filename: &str, source: &str) -> Result<String, Error> {
         return Err(fail(transformed.diagnostics));
     }
 
-    Ok(Codegen::new().build(&program).code)
+    let built = Codegen::new()
+        .with_options(CodegenOptions {
+            source_map_path: Some(PathBuf::from(filename)),
+            ..CodegenOptions::default()
+        })
+        .with_source_text(source)
+        .build(&program);
+    let mut code = built.code;
+    if let Some(map) = built.map {
+        if !code.ends_with('\n') {
+            code.push('\n');
+        }
+        code.push_str("//# sourceMappingURL=");
+        code.push_str(&map.to_data_url());
+        code.push('\n');
+    }
+    Ok(code)
 }
