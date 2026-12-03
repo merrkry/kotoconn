@@ -47,8 +47,10 @@ impl Limits {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        // SAFETY: Only accounting operations run under this lock. Poisoning
-        // makes the shared ownership totals unreliable and must stop processing.
+        #[expect(
+            clippy::expect_used,
+            reason = "only accounting runs under this lock; poisoning invalidates shared totals"
+        )]
         self.0.state.lock().expect("reassembly accounting poisoned")
     }
 

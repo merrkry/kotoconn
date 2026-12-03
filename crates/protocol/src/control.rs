@@ -125,8 +125,11 @@ impl Scope {
     }
 
     fn own_tracker(&self) -> &TaskTracker {
-        // SAFETY: new creates a tracker; child appends one and tracked_by only prepends.
         debug_assert!(self.ancestry_start < self.trackers.len());
+        #[expect(
+            clippy::expect_used,
+            reason = "new creates a tracker; child appends one and tracked_by only prepends"
+        )]
         self.trackers.last().expect("scope tracker")
     }
 

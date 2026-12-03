@@ -159,7 +159,10 @@ impl ClientRole {
             .last_sid
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("AnyTLS stream IDs exhausted"))?;
-        // SAFETY: checked_add above succeeded from a value of at least zero.
+        #[expect(
+            clippy::expect_used,
+            reason = "checked_add above succeeded from a value of at least zero"
+        )]
         let sid = Sid::new(state.last_sid).expect("nonzero stream ID");
         frames.push(Frame::Syn(sid));
         frames.push(Frame::Push(sid, open.address));

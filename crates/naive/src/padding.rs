@@ -1,6 +1,6 @@
 use bytes::{Buf, Bytes, BytesMut};
 use kotoconn_protocol::{ChunkBuffer, ChunkReader, Stream};
-use rand::Rng;
+use rand::RngExt;
 use std::{
     io,
     pin::Pin,

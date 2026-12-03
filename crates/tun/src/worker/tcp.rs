@@ -181,7 +181,10 @@ impl Worker {
             );
         }
 
-        // SAFETY: The flow was admitted above and only this worker mutates the map.
+        #[expect(
+            clippy::expect_used,
+            reason = "flow was admitted above and only this worker mutates self.tcp"
+        )]
         self.tcp
             .get_mut(&flow)
             .expect("admitted TCP flow missing")

@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 #[path = "support/policy.rs"]
 mod policy;
 
@@ -733,9 +735,49 @@ async fn configured_resolver_only_receives_outbound_server_names() -> Result<()>
     Ok(())
 }
 
+async fn socks5_request(
+    stream: &mut TcpStream,
+    command: u8,
+    destination: &Endpoint,
+) -> Result<Endpoint> {
+    stream.write_all(&[0x05, 0x01, 0x00]).await?;
+    let mut method = [0u8; 2];
+    stream.read_exact(&mut method).await?;
+    anyhow::ensure!(
+        method == [0x05, 0x00],
+        "unexpected SOCKS5 method {method:?}"
+    );
+
+    let mut request = vec![0x05, command, 0x00];
+    request.extend_from_slice(&kotoconn_protocol::socks5_addr::encode_vec(destination)?);
+    stream.write_all(&request).await?;
+
+    let mut head = [0u8; 3];
+    stream.read_exact(&mut head).await?;
+    anyhow::ensure!(
+        head[0] == 0x05 && head[1] == 0x00,
+        "SOCKS5 reply failed: {head:?}"
+    );
+    kotoconn_protocol::socks5_addr::read(stream).await
+}
+
+fn socks5_udp_encode(destination: &Endpoint, frag: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    let mut out = vec![0x00, 0x00, frag];
+    out.extend_from_slice(&kotoconn_protocol::socks5_addr::encode_vec(destination)?);
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+fn socks5_udp_decode(datagram: &[u8]) -> Result<&[u8]> {
+    anyhow::ensure!(
+        datagram.len() >= 4 && datagram[0] == 0 && datagram[1] == 0 && datagram[2] == 0
+    );
+    let (_, consumed) = kotoconn_protocol::socks5_addr::decode(&datagram[3..])?;
+    Ok(&datagram[3 + consumed..])
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn routing_metadata_identifies_inbound_and_tcp_udp_sources() -> Result<()> {
-    use fast_socks5::{Socks5Command, client::Socks5Stream, util::target_addr::TargetAddr};
     use tokio::net::TcpSocket;
 
     tokio::time::timeout(LIMIT, async {
@@ -775,27 +817,22 @@ async fn routing_metadata_identifies_inbound_and_tcp_udp_sources() -> Result<()>
         let scope = Scope::new();
         let (tcp_echo, udp_echo) = echoes(&scope).await?;
 
-        let stream = tcp.connect(endpoint).await?;
-        let mut stream = Socks5Stream::use_stream(stream, None, Default::default()).await?;
-        stream.request(Socks5Command::TCPConnect, TargetAddr::Ip(socket_addr(&tcp_echo)?)).await?;
+        let mut stream = tcp.connect(endpoint).await?;
+        socks5_request(&mut stream, 0x01, &tcp_echo).await?;
         let mut greeting = [0; 5];
         stream.read_exact(&mut greeting).await?;
         assert_eq!(&greeting, b"hello");
         drop(stream);
 
-        let control = TcpStream::connect(endpoint).await?;
-        let mut control = Socks5Stream::use_stream(control, None, Default::default()).await?;
-        let relay = control.request(Socks5Command::UDPAssociate, TargetAddr::Ip("0.0.0.0:0".parse()?)).await?;
-        let TargetAddr::Ip(relay) = relay else {
-            anyhow::bail!("expected IP relay");
-        };
+        let mut control = TcpStream::connect(endpoint).await?;
+        let relay = socks5_request(&mut control, 0x03, &target("0.0.0.0:0".parse()?)).await?;
+        let relay = socket_addr(&relay)?;
         udp.connect(relay).await?;
-        let mut wire = fast_socks5::new_udp_header(socket_addr(&udp_echo)?)?;
-        wire.extend(b"metadata");
+        let wire = socks5_udp_encode(&udp_echo, 0, b"metadata")?;
         udp.send(&wire).await?;
         let mut buffer = vec![0; 65536];
         let n = udp.recv(&mut buffer).await?;
-        let (_, _, payload) = fast_socks5::parse_udp_request(&buffer[..n]).await?;
+        let payload = socks5_udp_decode(&buffer[..n])?;
         assert_eq!(payload, b"metadata");
 
         drop(control);
@@ -809,36 +846,23 @@ async fn routing_metadata_identifies_inbound_and_tcp_udp_sources() -> Result<()>
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn socks_udp_discards_fragments_and_control_close_finishes_sessions() -> Result<()> {
-    use fast_socks5::{Socks5Command, client::Socks5Stream, util::target_addr::TargetAddr};
     tokio::time::timeout(LIMIT, async {
         let daemon = daemon().await?;
         let scope = Scope::new();
         let (_, echo) = echoes(&scope).await?;
-        let tcp = TcpStream::connect(socket_addr(&address(&daemon, "socks5"))?).await?;
-        let mut control = Socks5Stream::use_stream(tcp, None, Default::default()).await?;
-        let relay = control
-            .request(
-                Socks5Command::UDPAssociate,
-                TargetAddr::Ip("0.0.0.0:0".parse()?),
-            )
-            .await?;
-        let TargetAddr::Ip(relay) = relay else {
-            anyhow::bail!("expected IP relay");
-        };
+        let mut control = TcpStream::connect(socket_addr(&address(&daemon, "socks5"))?).await?;
+        let relay = socks5_request(&mut control, 0x03, &target("0.0.0.0:0".parse()?)).await?;
+        let relay = socket_addr(&relay)?;
         let socket = UdpSocket::bind("127.0.0.1:0").await?;
         socket.connect(relay).await?;
 
-        let mut wire = fast_socks5::new_udp_header(socket_addr(&echo)?)?;
-        wire.extend(b"discard");
-        wire[2] = 1;
-        socket.send(&wire).await?;
-        wire[2] = 0;
-        wire.truncate(wire.len() - b"discard".len());
-        wire.extend(b"valid");
-        socket.send(&wire).await?;
+        let fragmented = socks5_udp_encode(&echo, 1, b"discard")?;
+        socket.send(&fragmented).await?;
+        let valid = socks5_udp_encode(&echo, 0, b"valid")?;
+        socket.send(&valid).await?;
         let mut buffer = vec![0; 65536];
         let n = socket.recv(&mut buffer).await?;
-        let (_, _, payload) = fast_socks5::parse_udp_request(&buffer[..n]).await?;
+        let payload = socks5_udp_decode(&buffer[..n])?;
         assert_eq!(payload, b"valid");
 
         let session = daemon

@@ -15,3 +15,6 @@ tracing.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 tokio-util.workspace = true
+
+[lints]
+workspace = true

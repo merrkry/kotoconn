@@ -128,7 +128,10 @@ impl Pool {
     }
 
     pub fn acquire(&self, length: usize) -> Lease {
-        // SAFETY: All callers request at most a maximum IP frame plus headers (131072 bytes).
+        #[expect(
+            clippy::expect_used,
+            reason = "all callers request at most a maximum IP frame plus headers (131072 bytes)"
+        )]
         let (index, capacity) = class_for(length).expect("pooled lease length <= 131072");
         let class = &self.0[index];
         let mut bytes = match class.pop() {

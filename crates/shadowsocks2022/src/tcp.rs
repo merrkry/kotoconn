@@ -4,7 +4,7 @@ use super::{Crypto, METHOD, address, buffered::Buffered};
 use anyhow::Result;
 use bytes::{BufMut, BytesMut};
 use kotoconn_protocol::{BoxStream, Endpoint};
-use rand::RngCore;
+use rand::Rng;
 use shadowsocks::{
     context::SharedContext,
     relay::tcprelay::crypto_io::{CryptoRead, CryptoStream, CryptoWrite, StreamType},

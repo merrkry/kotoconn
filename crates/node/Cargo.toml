@@ -7,3 +7,6 @@ links = "node"
 
 [dependencies]
 thiserror.workspace = true
+
+[lints]
+workspace = true

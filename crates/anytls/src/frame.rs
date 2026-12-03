@@ -81,7 +81,10 @@ impl Frame {
 /// Every caller bounds its payload: data chunks by the stream chunk size,
 /// padding schemes at parse time, and control messages by construction.
 pub(crate) fn header(command: Command, sid: u32, length: usize) -> [u8; HEADER] {
-    // SAFETY: See the payload bounds above; a larger payload is a caller bug.
+    #[expect(
+        clippy::expect_used,
+        reason = "callers bound payload lengths to at most u16::MAX bytes"
+    )]
     let length = u16::try_from(length).expect("AnyTLS frame payload exceeds 65535 bytes");
     let mut header = [0; HEADER];
     header[0] = command as u8;

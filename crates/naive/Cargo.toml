@@ -17,7 +17,7 @@ rand.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"] }
 tokio-rustls.workspace = true
-tokio-util = { workspace = true, features = ["codec", "io", "io-util", "rt"] }
+tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -27,3 +27,6 @@ libc.workspace = true
 [dev-dependencies]
 rcgen.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

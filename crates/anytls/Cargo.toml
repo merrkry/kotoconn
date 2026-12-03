@@ -10,7 +10,7 @@ interop-tests = []
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
-futures-util = { workspace = true, features = ["sink"] }
+futures-util.workspace = true
 kotoconn-config.workspace = true
 kotoconn-protocol.workspace = true
 md-5.workspace = true
@@ -21,10 +21,16 @@ sha2.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time", "rt"] }
 tokio-rustls.workspace = true
-tokio-util = { workspace = true, features = ["io", "rt"] }
+tokio-util = { workspace = true, features = ["io"] }
 tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
 rcgen.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util", "process"] }
+
+[package.metadata.cargo-machete]
+ignored = ["tempfile"]
+
+[lints]
+workspace = true

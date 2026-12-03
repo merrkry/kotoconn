@@ -268,9 +268,11 @@ impl Routes {
     }
 
     fn lock(&self, shard: usize) -> MutexGuard<'_, Shard> {
-        // SAFETY: The stable endpoint hash supplies an in-range shard. Only
-        // routing and accounting run under the lock; no user code can poison it.
         debug_assert!(shard < self.shards.len());
+        #[expect(
+            clippy::expect_used,
+            reason = "only internal routing/accounting runs under this shard lock; poisoning is fatal"
+        )]
         self.shards[shard]
             .lock()
             .expect("fragment routing poisoned")
@@ -334,7 +336,10 @@ impl Routes {
             // with an admitted TCP/UDP entry: drop the active entry and its lease
             // immediately, convert its reserved slot into a compact rejection,
             // and notify the owner if partial state already exists.
-            // SAFETY: The missing-key branch above returns early when `!admit_new`.
+            #[expect(
+                clippy::expect_used,
+                reason = "missing-key branch above returns early when !admit_new"
+            )]
             let entry = state.remove_entry(&key).expect("fragment route entry");
             let newly_rejected = entry.binding.reject();
             if state.record_rejected(key, entry.binding.expires, now) {
@@ -352,7 +357,10 @@ impl Routes {
                 });
         }
 
-        // SAFETY: This call found or inserted the key while holding the shard lock.
+        #[expect(
+            clippy::expect_used,
+            reason = "key was found or inserted above under the same shard lock"
+        )]
         if state
             .entries
             .get(&key)
@@ -360,7 +368,10 @@ impl Routes {
             .binding
             .is_rejected()
         {
-            // SAFETY: Checked present immediately above under the same shard lock.
+            #[expect(
+                clippy::expect_used,
+                reason = "entry presence was checked immediately above under the same lock"
+            )]
             let entry = state.remove_entry(&key).expect("fragment route entry");
             if state.record_rejected(key, entry.binding.expires, now) {
                 self.changed.notify_one();
@@ -369,7 +380,10 @@ impl Routes {
             return None;
         }
 
-        // SAFETY: The entry remains present under the same shard lock.
+        #[expect(
+            clippy::expect_used,
+            reason = "entry remains present under the same shard lock"
+        )]
         let entry = state.entries.get_mut(&key).expect("fragment route entry");
         if entry.owner.is_none() {
             entry.owner = first_owner;
@@ -383,20 +397,15 @@ impl Routes {
             });
         }
 
-        if entry.pending.is_none() {
-            entry.pending = Some(Pending {
+        let pending = match entry.pending.as_mut() {
+            Some(pending) => pending,
+            None => entry.pending.insert(Pending {
                 frames: Vec::new(),
                 retained: 0,
                 lease: self.limits.reserve(0, now)?,
-            });
-        }
-        // SAFETY: The pending batch was installed above under the same lock.
-        if !entry
-            .pending
-            .as_mut()
-            .expect("pending fragments")
-            .push(frame, now)
-        {
+            }),
+        };
+        if !pending.push(frame, now) {
             state.remove_entry(&key);
         }
         None

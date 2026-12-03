@@ -24,3 +24,6 @@ socket2 = { workspace = true, features = ["all"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

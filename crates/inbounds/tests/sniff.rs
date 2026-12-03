@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 use kotoconn_config::{SniffConfig, SniffProtocol, SniffResult};
 use kotoconn_inbounds::sniff;
 use kotoconn_protocol::{Packet, Scope, queue, target};

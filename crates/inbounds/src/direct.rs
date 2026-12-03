@@ -14,9 +14,14 @@ impl p::Server for Server {
     ) -> BoxFuture<'_, Result<BoundServer>> {
         Box::pin(async move {
             let (local_addr, listener, socket) = bind_tcp_udp(address, true, true).await?;
-            // SAFETY: bind_tcp_udp was called with both tcp=true and udp=true.
-            let listener = listener.expect("bound TCP listener");
-            let socket = socket.expect("bound UDP socket");
+            #[expect(
+                clippy::expect_used,
+                reason = "bind_tcp_udp was called with tcp=true and udp=true"
+            )]
+            let (listener, socket) = (
+                listener.expect("bound TCP listener"),
+                socket.expect("bound UDP socket"),
+            );
             let target = self.0.clone();
 
             Ok(BoundServer {
@@ -171,8 +176,11 @@ async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Res
                     peers.insert(peer, SessionEntry { tx, scope, activity, generation });
                 }
 
-                // SAFETY: this loop is the sole map owner and found or inserted this peer.
                 debug_assert!(peers.contains_key(&peer));
+                #[expect(
+                    clippy::expect_used,
+                    reason = "this loop is the sole map owner and found or inserted this peer above"
+                )]
                 let association = peers.get(&peer).expect("admitted direct UDP session");
                 let _ = association.tx.try_send(Packet {
                     target: target.clone(),

@@ -126,16 +126,33 @@ async fn run(Cli { command, .. }: Cli, signals: signals::Blocked) -> Result<()> 
 #[cfg(unix)]
 mod signals {
     use anyhow::{Context, Result};
-    use nix::sys::signal::{SigSet, Signal};
-    use std::future::Future;
+    use std::{future::Future, io, mem::MaybeUninit};
 
-    pub struct Blocked(SigSet);
+    pub struct Blocked(libc::sigset_t);
+
+    fn check(rc: libc::c_int) -> io::Result<()> {
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 
     pub fn block() -> Result<Blocked> {
-        let mut set = SigSet::empty();
-        set.add(Signal::SIGINT);
-        set.add(Signal::SIGTERM);
-        set.thread_block().context("block shutdown signals")?;
+        let mut set = MaybeUninit::<libc::sigset_t>::uninit();
+        // SAFETY: `sigemptyset` initializes `set` before `assume_init`, and `sigaddset`
+        // + `pthread_sigmask` operate on the initialized signal set with valid signal numbers.
+        let set = unsafe {
+            check(libc::sigemptyset(set.as_mut_ptr())).context("initialize signal set")?;
+            let mut set = set.assume_init();
+            check(libc::sigaddset(&mut set, libc::SIGINT)).context("add SIGINT to signal set")?;
+            check(libc::sigaddset(&mut set, libc::SIGTERM)).context("add SIGTERM to signal set")?;
+            let rc = libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            if rc != 0 {
+                return Err(io::Error::from_raw_os_error(rc)).context("block shutdown signals");
+            }
+            set
+        };
         Ok(Blocked(set))
     }
 
@@ -148,11 +165,14 @@ mod signals {
                 .name("kotoconn-signals".into())
                 .spawn(move || {
                     let mut received = Some(received);
-                    while let Ok(sig) = self.0.wait() {
+                    let mut sig = 0;
+                    // SAFETY: `self.0` is an initialized signal set containing SIGINT/SIGTERM,
+                    // and `sig` is a valid writable `c_int` out-parameter.
+                    while unsafe { libc::sigwait(&self.0, &mut sig) } == 0 {
                         if let Some(tx) = received.take() {
                             let _ = tx.send(());
                         } else {
-                            std::process::exit(128 + sig as i32);
+                            std::process::exit(128 + sig);
                         }
                     }
                 })

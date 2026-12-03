@@ -335,7 +335,11 @@ macro_rules! js_object {
 
     (@from $name:path, { $($field:ident),* }) => {
         impl<'env> $crate::convert::FromJs<'env> for $name {
-            #[allow(unused_variables)]
+            #[allow(
+                clippy::allow_attributes,
+                unused_variables,
+                reason = "macro expands for empty structs that do not read env or value"
+            )]
             fn from_js(
                 env: &'env napi::Env,
                 value: napi::bindgen_prelude::Unknown<'env>,
@@ -362,7 +366,11 @@ macro_rules! js_object {
                 env: &'env napi::Env,
             ) -> $crate::convert::Result<napi::bindgen_prelude::Unknown<'env>> {
                 let Self { $($field),* } = self;
-                #[allow(unused_mut)]
+                #[allow(
+                    clippy::allow_attributes,
+                    unused_mut,
+                    reason = "macro expands for empty structs that do not mutate object"
+                )]
                 let mut object = napi::bindgen_prelude::Object::new(env)?;
                 $({
                     static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();

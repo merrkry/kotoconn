@@ -106,7 +106,10 @@ impl RxStorage {
         if self.length == 0 {
             return None;
         }
-        // SAFETY: enqueue_unallocated only publishes ranges proven contiguous by TCP's assembler.
+        #[expect(
+            clippy::expect_used,
+            reason = "enqueue_unallocated only publishes ranges proven contiguous by TCP's assembler"
+        )]
         let (start, block) = self
             .blocks
             .pop_first()
@@ -131,7 +134,10 @@ impl RxStorage {
         if let Some((&key, old)) = self.blocks.range(..start).next_back()
             && key + old.len() > start
         {
-            // SAFETY: The preceding lookup found this key; no other writer owns the map.
+            #[expect(
+                clippy::expect_used,
+                reason = "preceding lookup found this key and this worker exclusively owns the map"
+            )]
             let old = self
                 .blocks
                 .remove(&key)
@@ -145,7 +151,10 @@ impl RxStorage {
                 .insert(key, RxBlock::Frozen(old.slice(..start - key)));
         }
         while let Some((&key, _)) = self.blocks.range(start..end).next() {
-            // SAFETY: The lookup above found the key and this worker owns the map.
+            #[expect(
+                clippy::expect_used,
+                reason = "lookup above found this key and this worker exclusively owns the map"
+            )]
             let old = self
                 .blocks
                 .remove(&key)
@@ -178,9 +187,15 @@ impl RxStorage {
                 .get(&end)
                 .is_some_and(|next| prev_len + next.len() <= COALESCE_MAX)
             {
-                // SAFETY: `get(&end)` confirmed the adjacent block is present.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "get(&end) confirmed the adjacent block is present"
+                )]
                 let next = self.blocks.remove(&end).expect("adjacent RX block");
-                // SAFETY: `prev_key` was just updated and not removed.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "prev_key was just updated and not removed"
+                )]
                 self.blocks
                     .get_mut(&prev_key)
                     .expect("preceding RX block")
@@ -192,7 +207,10 @@ impl RxStorage {
         if self.blocks.get(&end).is_some_and(|next| {
             data.len() + next.len() <= COALESCE_MAX && (small_input || next.is_small())
         }) {
-            // SAFETY: `get(&end)` confirmed the adjacent block is present.
+            #[expect(
+                clippy::expect_used,
+                reason = "get(&end) confirmed the adjacent block is present"
+            )]
             let next = self.blocks.remove(&end).expect("adjacent RX block");
             let total = data.len() + next.len();
             let cap = total.max(256).next_power_of_two().min(COALESCE_MAX);
@@ -212,7 +230,10 @@ impl RxStorage {
             return &[];
         }
         let pos = self.head + offset;
-        // SAFETY: Offsets below length belong to the contiguous published prefix.
+        #[expect(
+            clippy::expect_used,
+            reason = "offsets below length belong to the contiguous published prefix"
+        )]
         let (&start, block) = self
             .blocks
             .range(..=pos)
@@ -259,7 +280,10 @@ impl RxStorage {
             if start >= end {
                 break;
             }
-            // SAFETY: first_key_value found this entry; this worker exclusively owns it.
+            #[expect(
+                clippy::expect_used,
+                reason = "first_key_value found this entry and this worker exclusively owns it"
+            )]
             let bytes = self
                 .blocks
                 .remove(&start)
@@ -415,8 +439,10 @@ impl TxStorage {
         debug_assert!(count <= self.length);
         let mut remaining = count;
         while remaining > 0 {
-            // SAFETY: `count <= self.length` and `self.length` equals the sum
-            // of block lengths in `self.blocks`.
+            #[expect(
+                clippy::expect_used,
+                reason = "count <= self.length and self.length equals the sum of block lengths"
+            )]
             let (front, _) = self.blocks.front_mut().expect("TX block missing");
             if front.len() <= remaining {
                 remaining -= front.len();

@@ -176,7 +176,7 @@ pub struct Sender<T>(Arc<Shared<T>>);
 
 pub struct Receiver<T> {
     shared: Arc<Shared<T>>,
-    #[allow(
+    #[expect(
         clippy::box_collection,
         reason = "Keep unbuffered per-session receivers small"
     )]

@@ -381,7 +381,10 @@ impl Connection {
                 direct.poll(&mut self.socket, &self.shared)
             };
             if !matches!(result, Ok(false)) {
-                // SAFETY: The state remains installed throughout its synchronous poll.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "direct state remains installed throughout its synchronous poll"
+                )]
                 let direct = self.direct.take().expect("active direct transfer");
                 if result.is_err() {
                     self.socket.abort();

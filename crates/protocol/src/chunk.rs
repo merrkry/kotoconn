@@ -268,8 +268,10 @@ impl Stream for tokio::net::TcpStream {
                     return Ok(buffer.pool.copy(&lease.as_ref()[..n]));
                 }
 
-                // SAFETY: The scratch lease stayed installed during try_read,
-                // which initialized n bytes. No borrow crosses a suspension.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "scratch lease stayed installed during try_read with no suspension"
+                )]
                 Ok(scratch.take().expect("socket read scratch").freeze(n))
             });
             match result {
@@ -536,8 +538,13 @@ pub async fn relay(a: &mut BoxStream, mut b: BoxStream) -> io::Result<(u64, u64)
             debug_assert!(prefix.is_empty());
             return completion.await;
         }
-        // SAFETY: The takeover contract leaves a declined peer in its slot.
-        b = peer.expect("declined stream takeover");
+        #[expect(
+            clippy::expect_used,
+            reason = "takeover contract leaves a declined peer in its slot"
+        )]
+        {
+            b = peer.expect("declined stream takeover");
+        }
     }
     copy_bidirectional(a, &mut b).await
 }

@@ -74,7 +74,11 @@ macro_rules! api_normalize {
         pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
             let functions: Vec<String> = vec![$({
                 let args: Vec<String> = vec![$({
-                    #[allow(clippy::extra_unused_lifetimes)]
+                    #[allow(
+                        clippy::allow_attributes,
+                        clippy::extra_unused_lifetimes,
+                        reason = "type in macro expansion may or may not reference 'env"
+                    )]
                     fn _param<'env>(name: &str, cfg: &ts_rs::Config) -> String {
                         <$ty as $crate::convert::Param>::ts_param(name, cfg)
                     }
@@ -85,7 +89,11 @@ macro_rules! api_normalize {
                     $crate::convert::camel_case(stringify!($name)),
                     args.join(", "),
                     {
-                        #[allow(clippy::extra_unused_lifetimes)]
+                        #[allow(
+                        clippy::allow_attributes,
+                        clippy::extra_unused_lifetimes,
+                        reason = "type in macro expansion may or may not reference 'env"
+                    )]
                         fn _ret<'env>(cfg: &ts_rs::Config) -> String {
                             <$ret as ts_rs::TS>::name(cfg)
                         }
@@ -108,7 +116,11 @@ macro_rules! api_normalize {
         pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
             let methods: Vec<String> = vec![$({
                 let args: Vec<String> = vec![$({
-                    #[allow(clippy::extra_unused_lifetimes)]
+                    #[allow(
+                        clippy::allow_attributes,
+                        clippy::extra_unused_lifetimes,
+                        reason = "type in macro expansion may or may not reference 'env"
+                    )]
                     fn _param<'env>(name: &str, cfg: &ts_rs::Config) -> String {
                         <$ty as $crate::convert::Param>::ts_param(name, cfg)
                     }
@@ -119,7 +131,11 @@ macro_rules! api_normalize {
                     $crate::convert::camel_case(stringify!($name)),
                     args.join(", "),
                     {
-                        #[allow(clippy::extra_unused_lifetimes)]
+                        #[allow(
+                        clippy::allow_attributes,
+                        clippy::extra_unused_lifetimes,
+                        reason = "type in macro expansion may or may not reference 'env"
+                    )]
                         fn _ret<'env>(cfg: &ts_rs::Config) -> String {
                             <$ret as ts_rs::TS>::name(cfg)
                         }
@@ -150,12 +166,21 @@ macro_rules! api_install {
                         raw_env: napi::sys::napi_env,
                         info: napi::sys::napi_callback_info,
                     ) -> napi::sys::napi_value {
-                        #[allow(clippy::needless_lifetimes)]
+                        #[allow(
+                            clippy::allow_attributes,
+                            clippy::needless_lifetimes,
+                            reason = "dispatch signature binds 'env uniformly across expansions"
+                        )]
                         fn dispatch<'env>(
                             env: &'env napi::Env,
                             _args: &[napi::bindgen_prelude::Unknown<'env>],
                         ) -> crate::convert::Result<napi::bindgen_prelude::Unknown<'env>> {
-                            #[allow(unused_variables, clippy::needless_lifetimes)]
+                            #[allow(
+                                clippy::allow_attributes,
+                                unused_variables,
+                                clippy::needless_lifetimes,
+                                reason = "callback expansions vary in host/env/arg usage"
+                            )]
                             fn $name<'env>(
                                 $host: &Host,
                                 $env: &'env napi::Env $(, $arg: $ty)*

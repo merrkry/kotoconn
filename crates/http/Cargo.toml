@@ -10,8 +10,11 @@ bytes.workspace = true
 futures-util.workspace = true
 httparse.workspace = true
 kotoconn-protocol.workspace = true
-tokio = { workspace = true, features = ["io-util", "net", "time"] }
+tokio = { workspace = true, features = ["io-util", "net"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio = { workspace = true, features = ["macros", "rt", "test-util", "time"] }
 tokio-util.workspace = true
+
+[lints]
+workspace = true

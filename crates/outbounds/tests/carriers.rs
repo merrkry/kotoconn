@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 use anyhow::{Result, bail};
 use futures_util::future::BoxFuture;
 use kotoconn_config::*;

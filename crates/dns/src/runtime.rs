@@ -234,42 +234,43 @@ impl DnsUdpSocket for Udp {
         address: SocketAddr,
     ) -> Poll<io::Result<usize>> {
         let mut sending = self.sending.lock();
-        if sending.is_none() {
-            if self.scope.is_closed() {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
-            let length = buffer.len();
-            match self.tx.try_reserve(length) {
-                Ok(permit) => {
-                    permit.send(Packet {
-                        target: target(address),
-                        payload: self.pool.copy(buffer),
-                    });
-                    return Poll::Ready(Ok(length));
-                }
-                Err(queue::Error::Closed) => {
+        let pending = match sending.as_mut() {
+            Some(pending) => pending,
+            None => {
+                if self.scope.is_closed() {
                     return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
                 }
-                Err(queue::Error::Full) => {
-                    let sender = self.tx.clone();
-                    let scope = self.scope.clone();
-                    let packet = Packet {
-                        target: target(address),
-                        payload: self.pool.copy(buffer),
-                    };
-                    *sending = Some(Box::pin(async move {
-                        scope
-                            .run(async move {
-                                sender.send(packet).await?;
-                                Ok(length)
-                            })
-                            .await
-                    }));
+                let length = buffer.len();
+                match self.tx.try_reserve(length) {
+                    Ok(permit) => {
+                        permit.send(Packet {
+                            target: target(address),
+                            payload: self.pool.copy(buffer),
+                        });
+                        return Poll::Ready(Ok(length));
+                    }
+                    Err(queue::Error::Closed) => {
+                        return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                    }
+                    Err(queue::Error::Full) => {
+                        let sender = self.tx.clone();
+                        let scope = self.scope.clone();
+                        let packet = Packet {
+                            target: target(address),
+                            payload: self.pool.copy(buffer),
+                        };
+                        sending.insert(Box::pin(async move {
+                            scope
+                                .run(async move {
+                                    sender.send(packet).await?;
+                                    Ok(length)
+                                })
+                                .await
+                        }))
+                    }
                 }
             }
-        }
-        // SAFETY: the branch above installs the pending send before it is polled.
-        let pending = sending.as_mut().expect("UDP send initialized");
+        };
         let result = ready!(pending.as_mut().poll(cx));
         *sending = None;
         Poll::Ready(result.map_err(io::Error::other))

@@ -156,7 +156,10 @@ impl BlockedQueue {
     /// the smallest blocked flow so smaller reservations bypass a stalled head.
     pub fn pop_ready(&mut self, output: &queue::Sender<Transmit>) -> Option<FlowId> {
         let (&head_seq, &(head_id, head_bytes)) = self.by_seq.first_key_value()?;
-        // SAFETY: `by_seq` and `by_size` always contain the exact same entries.
+        #[expect(
+            clippy::expect_used,
+            reason = "by_seq and by_size always contain the exact same entries"
+        )]
         let (&(min_bytes, min_seq), &min_id) = self
             .by_size
             .first_key_value()
@@ -198,17 +201,21 @@ struct Worker {
 
 impl Worker {
     fn next_generation(&mut self) -> u64 {
-        // SAFETY: IDs must never repeat while old completions may still be
-        // queued. Exhaustion must fail even in release.
         debug_assert_ne!(
             self.generation,
             u64::MAX,
             "TUN connection generation exhausted"
         );
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .expect("TUN connection generation exhausted");
+        #[expect(
+            clippy::expect_used,
+            reason = "generation IDs must never wrap while old completions may still be queued"
+        )]
+        {
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .expect("TUN connection generation exhausted");
+        }
         self.generation
     }
 
@@ -287,18 +294,16 @@ impl Worker {
     ) -> Result<()> {
         self.stats.received_packets += 1;
         self.stats.received_bytes += frame.bytes.len() as u64;
-        if frame.ip.is_none() {
-            let Some(parsed) = packet::parse(&frame.bytes) else {
-                return Ok(());
-            };
-            frame.ip = Some(parsed.meta(&frame.bytes));
-        }
-        // SAFETY: `frame.ip` was either already present or installed above.
-        let parsed = frame
-            .ip
-            .as_ref()
-            .expect("parsed IP meta")
-            .bind(&frame.bytes);
+        let meta = match frame.ip.as_ref() {
+            Some(meta) => meta,
+            None => {
+                let Some(parsed) = packet::parse(&frame.bytes) else {
+                    return Ok(());
+                };
+                frame.ip.insert(parsed.meta(&frame.bytes))
+            }
+        };
+        let parsed = meta.bind(&frame.bytes);
         let Some(key) = parsed.route() else {
             return Ok(());
         };
@@ -580,7 +585,10 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                     if at > now {
                         break;
                     }
-                    // SAFETY: `first_key_value` just confirmed the timer map is non-empty.
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "first_key_value just confirmed the timer map is non-empty"
+                    )]
                     let ((_, generation), flow) = worker
                         .timers
                         .pop_first()

@@ -21,9 +21,11 @@ rand.workspace = true
 rustls.workspace = true
 subtle.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
-tracing.workspace = true
+tokio-util.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
+
+[lints]
+workspace = true

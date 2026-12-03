@@ -74,11 +74,11 @@ impl Batch {
             };
             count
         ];
-        // SAFETY: Every field of `libc::mmsghdr` and `libc::msghdr` (including
-        // private padding fields on musl) is a C integer or pointer for which
-        // all-zero bytes are a valid representation.
         let messages = (0..count)
             .map(|_| {
+                // SAFETY: Every field of `libc::mmsghdr` and `libc::msghdr` (including
+                // private padding fields on musl) is a C integer or pointer for which
+                // all-zero bytes are a valid representation.
                 let mut message: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
                 message.msg_hdr.msg_iovlen = 1;
                 message

@@ -225,7 +225,10 @@ impl Daemon {
                     tokens.stopping.cancel();
                     tokens.force.cancel();
                 }
-                // SAFETY: `launch` set the script before spawning this task.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "launch set the script before spawning this task"
+                )]
                 let script = serving.script.get().expect("the script is set");
                 script.stop();
                 // The environment drops all JS state before completion is reported.
@@ -363,7 +366,10 @@ impl Runner {
             .wait_for(|result| result.is_some())
             .await
             .map_err(|_| Error::Runtime("policy task exited without a result".into()))?;
-        // SAFETY: wait_for returns the value its predicate accepted, so it is Some.
+        #[expect(
+            clippy::expect_used,
+            reason = "wait_for returned a value accepted by is_some"
+        )]
         result.as_ref().expect("completion was checked").clone()
     }
 }
@@ -434,7 +440,10 @@ async fn serve(
     } = tokens;
     // Resources that serve policy calls drain once no call can start or remains.
     let _drained = drained.clone().drop_guard();
-    // SAFETY: `launch` set the script before spawning `serve`.
+    #[expect(
+        clippy::expect_used,
+        reason = "launch set the script before spawning serve"
+    )]
     let script = policy.script.get().expect("the script is set");
 
     // Policy startup settles when `daemon.ready()` / `daemon.serve()` runs, or when

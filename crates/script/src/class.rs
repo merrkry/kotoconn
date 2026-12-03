@@ -528,14 +528,22 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
 /// getter/method list.
 macro_rules! class_members {
     (@props $inner:ty; $($items:tt)*) => {{
-        #[allow(unused_mut)]
+        #[allow(
+            clippy::allow_attributes,
+            unused_mut,
+            reason = "macro expands for classes with zero members"
+        )]
         let mut props = Vec::new();
         $crate::class::class_members!(@push_props $inner, props; $($items)*);
         props
     }};
 
     (@ts $cfg:ident; $($items:tt)*) => {{
-        #[allow(unused_mut)]
+        #[allow(
+            clippy::allow_attributes,
+            unused_mut,
+            reason = "macro expands for classes with zero members"
+        )]
         let mut members: Vec<String> = Vec::new();
         $crate::class::class_members!(@push_ts $cfg, members; $($items)*);
         members
@@ -581,7 +589,12 @@ macro_rules! class_members {
                 env: &'env napi::Env,
                 _args: &[napi::bindgen_prelude::Unknown<'env>],
             ) -> $crate::convert::Result<napi::bindgen_prelude::Unknown<'env>> {
-                #[allow(unused_variables, clippy::needless_lifetimes)]
+                #[allow(
+                    clippy::allow_attributes,
+                    unused_variables,
+                    clippy::needless_lifetimes,
+                    reason = "macro expands for methods whose bodies vary in env/arg usage"
+                )]
                 fn run<'env>($this: &$inner, $env: &'env napi::Env $(, $arg: $ty)*) -> $crate::convert::Result<$ret> $body
                 let mut _index = 0usize;
                 $(
@@ -621,7 +634,11 @@ macro_rules! class_members {
             $crate::class::format_jsdoc(&[$($doc),*]),
             $crate::class::class_members!(@js_name $name $(as $alias)?),
             {
-                #[allow(clippy::extra_unused_lifetimes)]
+                #[allow(
+                clippy::allow_attributes,
+                clippy::extra_unused_lifetimes,
+                reason = "type in macro expansion may or may not reference 'env"
+            )]
                 fn _ret<'env>(cfg: &ts_rs::Config) -> String {
                     <$ret as ts_rs::TS>::name(cfg)
                 }
@@ -637,7 +654,11 @@ macro_rules! class_members {
         $($rest:tt)*
     ) => {{
         let args: Vec<String> = vec![$({
-            #[allow(clippy::extra_unused_lifetimes)]
+            #[allow(
+                clippy::allow_attributes,
+                clippy::extra_unused_lifetimes,
+                reason = "type in macro expansion may or may not reference 'env"
+            )]
             fn _param<'env>(name: &str, cfg: &ts_rs::Config) -> String {
                 <$ty as $crate::convert::Param>::ts_param(name, cfg)
             }
@@ -649,7 +670,11 @@ macro_rules! class_members {
             $crate::class::class_members!(@js_name $name $(as $alias)?),
             args.join(", "),
             {
-                #[allow(clippy::extra_unused_lifetimes)]
+                #[allow(
+                clippy::allow_attributes,
+                clippy::extra_unused_lifetimes,
+                reason = "type in macro expansion may or may not reference 'env"
+            )]
                 fn _ret<'env>(cfg: &ts_rs::Config) -> String {
                     <$ret as ts_rs::TS>::name(cfg)
                 }
@@ -679,7 +704,11 @@ macro_rules! native_class {
                 $crate::class::class_members!(@props $inner; $($items)*)
             }
 
-            #[allow(unused_variables)]
+            #[allow(
+                clippy::allow_attributes,
+                unused_variables,
+                reason = "macro expands for classes whose declaration ignores cfg"
+            )]
             fn ts_declaration(cfg: &ts_rs::Config) -> String {
                 let mut members = $crate::class::class_members!(@ts cfg; $($items)*);
                 members.push("readonly __brand: unique symbol;".into());
