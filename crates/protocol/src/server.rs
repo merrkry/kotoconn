@@ -26,6 +26,7 @@ pub struct ServerContext {
     pub scope: Scope,
     pub stopping: CancellationToken,
     pub udp_idle_timeout: Duration,
+    pub handshake_timeout: Duration,
 }
 
 pub struct BoundServer {
@@ -49,21 +50,31 @@ pub const OUTBOUND_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Retry after other accept errors, such as descriptor exhaustion, without spinning.
 const ACCEPT_RETRY: Duration = Duration::from_secs(1);
 
+/// Bound an inbound handshake by both `timeout` and `stopping`.
+/// Returns `Ok(None)` when draining stops admission before the handshake finishes.
+pub async fn accept_handshake_with<T>(
+    stopping: &CancellationToken,
+    timeout: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<Option<T>> {
+    tokio::select! {
+        biased;
+        _ = stopping.cancelled() => Ok(None),
+        result = tokio::time::timeout(timeout, work) => {
+            result
+                .context("inbound handshake timed out")?
+                .map(Some)
+        }
+    }
+}
+
 /// Bound an inbound handshake by both [`HANDSHAKE_TIMEOUT`] and `stopping`.
 /// Returns `Ok(None)` when draining stops admission before the handshake finishes.
 pub async fn accept_handshake<T>(
     stopping: &CancellationToken,
     work: impl Future<Output = Result<T>>,
 ) -> Result<Option<T>> {
-    tokio::select! {
-        biased;
-        _ = stopping.cancelled() => Ok(None),
-        result = tokio::time::timeout(HANDSHAKE_TIMEOUT, work) => {
-            result
-                .context("inbound handshake timed out")?
-                .map(Some)
-        }
-    }
+    accept_handshake_with(stopping, HANDSHAKE_TIMEOUT, work).await
 }
 
 /// Bound an outbound handshake by [`OUTBOUND_HANDSHAKE_TIMEOUT`].
@@ -78,7 +89,11 @@ pub async fn with_handshake_timeout<T>(work: impl Future<Output = Result<T>>) ->
 pub fn is_transient_udp_recv_error(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
-        std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionRefused
+            | std::io::ErrorKind::HostUnreachable
+            | std::io::ErrorKind::NetworkUnreachable
+            | std::io::ErrorKind::Interrupted
     )
 }
 

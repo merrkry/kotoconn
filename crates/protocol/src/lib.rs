@@ -28,7 +28,7 @@ pub use kotoconn_config::{Endpoint, TransportProtocol};
 pub use packet_io::{BoxPacketIo, NativeDatagram, PacketIo, packet_io_task};
 pub use server::{
     BoundServer, HANDSHAKE_TIMEOUT, InboundHandler, OUTBOUND_HANDSHAKE_TIMEOUT, Server,
-    ServerContext, accept, accept_handshake, accept_loop, bind_tcp_udp,
+    ServerContext, accept, accept_handshake, accept_handshake_with, accept_loop, bind_tcp_udp,
     is_transient_udp_recv_error, with_handshake_timeout,
 };
 pub use session::UdpSession;

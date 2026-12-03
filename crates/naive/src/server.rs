@@ -9,7 +9,8 @@ use h2::{RecvStream, SendStream};
 use http::{Method, Response, StatusCode};
 use kotoconn_config::NaiveInboundConfig;
 use kotoconn_protocol::{
-    self as p, BoundServer, BoxStream, ChunkReader, ServerContext, accept_handshake, authority, tls,
+    self as p, BoundServer, BoxStream, ChunkReader, ServerContext, accept_handshake_with,
+    authority, tls,
 };
 use std::{
     io,
@@ -32,6 +33,7 @@ async fn handshake(
     tls: TlsAcceptor,
     io: BoxStream,
     stopping: &CancellationToken,
+    timeout: std::time::Duration,
 ) -> Result<Option<Connection>> {
     let handshake = async {
         let tls = tls.accept(io).await?;
@@ -53,7 +55,7 @@ async fn handshake(
 
     // Bound TLS and HTTP/2 peer I/O, and release unadmitted connections as soon
     // as the listener stops instead of retaining them through the drain period.
-    accept_handshake(stopping, handshake).await
+    accept_handshake_with(stopping, timeout, handshake).await
 }
 
 pub struct Server {
@@ -94,6 +96,7 @@ impl p::Server for Server {
                 run: Box::pin(async move {
                     let handler = context.handler.clone();
                     let stopping = context.stopping.clone();
+                    let handshake_timeout = context.handshake_timeout;
                     p::accept_loop(listener, context, move |io, peer, _, scope| {
                         let tls = tls.clone();
                         let authorization = authorization.clone();
@@ -102,7 +105,9 @@ impl p::Server for Server {
 
                         async move {
                             let _close = scope.clone().close_on_drop();
-                            let Some(mut connection) = handshake(tls, io, &stopping).await? else {
+                            let Some(mut connection) =
+                                handshake(tls, io, &stopping, handshake_timeout).await?
+                            else {
                                 return Ok(());
                             };
 
@@ -358,7 +363,7 @@ mod tests {
             password: "secret".into(),
             tls: kotoconn_config::TlsServerConfig {
                 certificate: certificate.cert.pem(),
-                private_key: certificate.signing_key.serialize_pem(),
+                private_key: certificate.signing_key.serialize_pem().into(),
             },
         })
         .unwrap();
@@ -373,7 +378,12 @@ mod tests {
         for complete_tls in [false, true] {
             let (io, peer) = tokio::io::duplex(65536);
             let stopping = CancellationToken::new();
-            let opening = handshake(server.clone(), Box::pin(io), &stopping);
+            let opening = handshake(
+                server.clone(),
+                Box::pin(io),
+                &stopping,
+                p::HANDSHAKE_TIMEOUT,
+            );
             tokio::pin!(opening);
 
             let _peer = if complete_tls {

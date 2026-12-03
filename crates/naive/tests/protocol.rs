@@ -123,7 +123,7 @@ impl Fixture {
             password: "secret".into(),
             tls: TlsServerConfig {
                 certificate: cert.cert.pem(),
-                private_key: cert.signing_key.serialize_pem(),
+                private_key: cert.signing_key.serialize_pem().into(),
             },
         })?;
         let bound = server
@@ -134,6 +134,7 @@ impl Fixture {
                     scope: scope.clone(),
                     stopping: stopping.clone(),
                     udp_idle_timeout: Duration::from_secs(30),
+                    handshake_timeout: kotoconn_protocol::HANDSHAKE_TIMEOUT,
                 },
             )
             .await?;

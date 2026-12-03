@@ -59,7 +59,8 @@ pub(super) fn association(
                     sniff: None,
                 };
 
-                parts
+                let has_outer_session = parts.session_activity.is_some();
+                let result = parts
                     .scope
                     .run(session(
                         handler,
@@ -70,7 +71,10 @@ pub(super) fn association(
                         parts.worker,
                         parts.session_activity,
                     ))
-                    .await
+                    .await;
+                // When the caller owns an outer `UdpSession`, propagate the error so it
+                // logs it once; otherwise `session()` already logged via its own `UdpSession`.
+                if has_outer_session { result } else { Ok(()) }
             }
             .instrument(span),
         )
@@ -166,7 +170,7 @@ async fn route_packets(
                     scope.spawn(
                         async move {
                             let _completion = completion;
-                            let result = session(
+                            let _ = session(
                                 instance,
                                 flow,
                                 rx,
@@ -178,7 +182,7 @@ async fn route_packets(
                             .await;
                             tracing::debug!("session finished");
 
-                            result
+                            Ok(())
                         }
                         .instrument(span),
                     )?;
@@ -320,8 +324,24 @@ async fn session(
                 let forward = async {
                     let mut batch = Vec::with_capacity(32);
                     while incoming.recv_many(&mut batch, 32).await != 0 {
+                        let mut forwarded = false;
                         for packet in batch.drain(..) {
-                            outgoing.tx.send(packet).await?;
+                            match outgoing.tx.try_reserve(packet.payload.len()) {
+                                Ok(permit) => {
+                                    permit.send(packet);
+                                    forwarded = true;
+                                }
+                                Err(p::queue::Error::Full) => {
+                                    if forwarded {
+                                        activity.record();
+                                    }
+                                    outgoing.tx.send(packet).await?;
+                                    forwarded = true;
+                                }
+                                Err(error) => return Err(error.into()),
+                            }
+                        }
+                        if forwarded {
                             activity.record();
                         }
                     }

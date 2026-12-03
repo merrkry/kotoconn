@@ -73,22 +73,54 @@ impl Scope {
         }
     }
 
-    /// Include this connection's work in the caller's completion notification.
-    /// This does not change carrier cancellation ancestry or create a new owner.
-    pub fn tracked_by(mut self, caller: &Scope) -> Self {
-        let mut trackers = self.trackers.as_ref().clone();
-
+    /// Create a child scope included in `caller`'s completion notification in one allocation.
+    pub fn child_tracked_by(&self, caller: &Scope) -> Self {
+        let mut extra = Vec::new();
         for tracker in caller.trackers.iter() {
-            if !trackers
+            if !self
+                .trackers
                 .iter()
                 .any(|existing| TaskTracker::ptr_eq(existing, tracker))
             {
-                trackers.insert(0, tracker.clone());
-                self.ancestry_start += 1;
+                extra.push(tracker.clone());
             }
         }
+        let added = extra.len();
+        let mut trackers = Vec::with_capacity(added + self.trackers.len() + 1);
+        trackers.extend(extra);
+        trackers.extend(self.trackers.iter().cloned());
+        let own = TaskTracker::new();
+        own.close();
+        trackers.push(own);
 
-        self.trackers = Arc::new(trackers);
+        Self {
+            token: self.token.child_token(),
+            trackers: Arc::new(trackers),
+            ancestry_start: self.ancestry_start + added,
+        }
+    }
+
+    /// Include this connection's work in the caller's completion notification.
+    /// This does not change carrier cancellation ancestry or create a new owner.
+    pub fn tracked_by(mut self, caller: &Scope) -> Self {
+        let mut extra = Vec::new();
+        for tracker in caller.trackers.iter() {
+            if !self
+                .trackers
+                .iter()
+                .any(|existing| TaskTracker::ptr_eq(existing, tracker))
+            {
+                extra.push(tracker.clone());
+            }
+        }
+        if !extra.is_empty() {
+            let added = extra.len();
+            let mut trackers = Vec::with_capacity(added + self.trackers.len());
+            trackers.extend(extra);
+            trackers.extend(self.trackers.iter().cloned());
+            self.ancestry_start += added;
+            self.trackers = Arc::new(trackers);
+        }
         self
     }
 

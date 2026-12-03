@@ -33,6 +33,8 @@ pub enum Error {
     Config(String),
     #[error("policy service is closed")]
     Closed,
+    #[error("shutdown deadline exceeded")]
+    TimedOut,
     #[error("policy: {0}")]
     Script(String),
     #[error("policy runtime: {0}")]
@@ -138,7 +140,8 @@ impl Daemon {
     /// packages and Node.js built-in modules. Must run inside a Tokio multi-thread
     /// runtime.
     pub async fn start(path: impl AsRef<Path>, shutdown_timeout: Duration) -> Result<Self, Error> {
-        let daemon = Self::launch(path, shutdown_timeout)?;
+        // Keep `path` (e.g. a temporary file guard) alive until startup finishes loading it.
+        let daemon = Self::launch(path.as_ref(), shutdown_timeout)?;
         daemon.wait_ready().await?;
         Ok(daemon)
     }
@@ -263,10 +266,10 @@ impl Daemon {
                 }
                 Err(error)
             }
-            None => {
-                self.wait().await?;
-                Err(Error::Closed)
-            }
+            None => match self.wait().await? {
+                Shutdown::Drained => Err(Error::Closed),
+                Shutdown::TimedOut => Err(Error::TimedOut),
+            },
         }
     }
 
@@ -509,12 +512,17 @@ async fn serve(
             Err(error) => error.into(),
         }),
     };
-    if let Err(error) = &result {
+    let readiness_error = match &result {
+        Err(error) => Some(error.clone()),
+        Ok(Shutdown::TimedOut) => Some(Error::TimedOut),
+        Ok(Shutdown::Drained) => None,
+    };
+    if let Some(error) = readiness_error {
         ready.send_if_modified(|slot| {
             if slot.is_some() {
                 return false;
             }
-            *slot = Some(Err(error.clone()));
+            *slot = Some(Err(error));
             true
         });
     }

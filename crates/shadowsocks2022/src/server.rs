@@ -42,6 +42,7 @@ impl p::Server for Server {
                     let tcp = async move {
                         let handler = tcp_context.handler.clone();
                         let stopping = tcp_context.stopping.clone();
+                        let handshake_timeout = tcp_context.handshake_timeout;
                         accept_loop(listener, tcp_context, move |stream, peer, _, scope| {
                             let crypto = tcp_crypto.clone();
                             let handler = handler.clone();
@@ -53,10 +54,11 @@ impl p::Server for Server {
                                     METHOD,
                                     crypto.config.key(),
                                 );
-                                let Some(destination) = accept_handshake(&stopping, async {
-                                    stream.handshake().await.map_err(anyhow::Error::from)
-                                })
-                                .await?
+                                let Some(destination) =
+                                    accept_handshake_with(&stopping, handshake_timeout, async {
+                                        stream.handshake().await.map_err(anyhow::Error::from)
+                                    })
+                                    .await?
                                 else {
                                     return Ok(());
                                 };
@@ -469,6 +471,7 @@ mod tests {
                 scope: scope.clone(),
                 stopping: stopping.clone(),
                 udp_idle_timeout: Duration::from_secs(30),
+                handshake_timeout: HANDSHAKE_TIMEOUT,
             },
         )
         .await

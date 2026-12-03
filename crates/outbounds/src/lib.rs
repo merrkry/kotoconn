@@ -168,7 +168,7 @@ impl Connector for Outbound {
         Box::pin(async move {
             self.capabilities()
                 .require_for(TransportProtocol::Tcp, &target)?;
-            let scope = self.tcp.child().tracked_by(&caller);
+            let scope = self.tcp.child_tracked_by(&caller);
             match &self.target {
                 Target::Direct(carrier) => {
                     let stream = scope.run(carrier.tcp_scoped(target, scope.clone())).await?;
@@ -196,7 +196,7 @@ impl Connector for Outbound {
         Box::pin(async move {
             self.capabilities()
                 .require_for(TransportProtocol::Udp, &target)?;
-            let scope = self.udp.child().tracked_by(&caller);
+            let scope = self.udp.child_tracked_by(&caller);
             let transport = match &self.target {
                 Target::Direct(carrier) => {
                     scope.run(carrier.udp_scoped(target, scope.clone())).await?
@@ -216,7 +216,7 @@ impl Connector for Outbound {
         Box::pin(async move {
             self.capabilities()
                 .require_for(TransportProtocol::Udp, &target)?;
-            let scope = self.udp.child().tracked_by(&caller);
+            let scope = self.udp.child_tracked_by(&caller);
             let transport = match &self.target {
                 Target::Direct(carrier) => {
                     scope

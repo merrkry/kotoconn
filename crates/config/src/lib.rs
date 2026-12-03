@@ -34,16 +34,71 @@ pub use sniff::{SniffConfig, SniffProtocol, SniffResult};
 pub use std::net::IpAddr;
 pub use tls::{TlsClientConfig, TlsServerConfig};
 
-pub(crate) struct Redacted;
+/// A string whose `Debug` output is always `<redacted>`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SecretString(String);
 
-impl std::fmt::Debug for Redacted {
+impl SecretString {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for SecretString {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("<redacted>")
     }
 }
 
-pub(crate) fn redacted_option(value: &Option<String>) -> Option<Redacted> {
-    value.as_ref().map(|_| Redacted)
+impl std::ops::Deref for SecretString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for SecretString {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for SecretString {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl From<SecretString> for String {
+    fn from(value: SecretString) -> Self {
+        value.0
+    }
+}
+
+impl ts_rs::TS for SecretString {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+
+    fn name(_: &ts_rs::Config) -> String {
+        "string".into()
+    }
+
+    fn inline(cfg: &ts_rs::Config) -> String {
+        Self::name(cfg)
+    }
 }
 
 #[cfg(test)]

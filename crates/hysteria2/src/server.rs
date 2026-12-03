@@ -28,8 +28,8 @@ impl Server {
     pub fn new(options: &Hysteria2InboundConfig) -> Result<Self> {
         Ok(Self {
             tls: tls::server(options)?,
-            password: options.password.clone(),
-            obfs: options.obfs_password.clone(),
+            password: options.password.as_str().to_owned(),
+            obfs: options.obfs_password.as_deref().map(str::to_owned),
         })
     }
 }
@@ -190,7 +190,10 @@ async fn serve(
 
                 scope.spawn(async move {
                     let _close = connection_scope.clone().close_on_drop();
-                    let Some(target) = p::accept_handshake(&stopping, async {
+                    let Some(target) = p::accept_handshake_with(
+                        &stopping,
+                        context.handshake_timeout,
+                        async {
                         let target = wire::read_request(&mut stream).await?;
                         wire::response(&mut stream).await?;
                         Ok(target)

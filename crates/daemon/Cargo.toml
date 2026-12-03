@@ -13,6 +13,7 @@ kotoconn-inbounds.workspace = true
 kotoconn-outbounds.workspace = true
 kotoconn-protocol.workspace = true
 kotoconn-script.workspace = true
+parking_lot.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }

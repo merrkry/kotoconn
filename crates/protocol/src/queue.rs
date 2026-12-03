@@ -220,6 +220,9 @@ impl<T> Clone for Sender<T> {
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
         if self.0.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            // Pair with Receiver::poll_recv's register + SeqCst fence so the final
+            // sender drop cannot race with a parking receiver and lose the wakeup.
+            fence(Ordering::SeqCst);
             self.0.readable.wake();
         }
     }
@@ -358,6 +361,9 @@ impl<T> Receiver<T> {
         }
 
         self.shared.readable.register(cx.waker());
+        // Pair with Permit::send's and Sender::drop's SeqCst fence so neither
+        // an item push nor the last sender drop can miss this registered waker.
+        fence(Ordering::SeqCst);
         if let Some((item, cost)) = self.shared.items.pop() {
             self.complete(cost);
             budget.made_progress();

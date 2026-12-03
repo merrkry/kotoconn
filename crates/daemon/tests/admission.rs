@@ -52,6 +52,7 @@ async fn inbound_admission_allows_inspection_and_preserves_domain_target() -> Re
                 scope: scope.clone(),
                 stopping,
                 udp_idle_timeout: Duration::from_secs(30),
+                handshake_timeout: HANDSHAKE_TIMEOUT,
             },
         )
         .await?;
