@@ -1,9 +1,11 @@
-use crate::{Activity, BoxPacketIo, Endpoint, Scope, queue};
+use crate::{Activity, BoxPacketIo, CloseScope, Endpoint, Scope, queue};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use std::{io, pin::Pin, sync::Arc};
 
-pub use crate::chunk::{ChunkBuffer, PeerStoppedReading, Stream, copy_bidirectional, prefix};
+pub use crate::chunk::{
+    ChunkBuffer, ChunkReader, PeerStoppedReading, Stream, copy_bidirectional, prefix, ready,
+};
 pub use crate::scoped::stream_task;
 
 pub type BoxStream = Pin<Box<dyn Stream>>;
@@ -27,15 +29,18 @@ pub struct Datagram {
     /// Routing and forwarding share this record instead of creating another timer.
     pub session_activity: Option<Activity>,
     pub worker: Option<Arc<dyn DatagramWorker>>,
-    close_on_drop: bool,
+    close: CloseScope,
 }
 
-impl Drop for Datagram {
-    fn drop(&mut self) {
-        if self.close_on_drop {
-            self.scope.close();
-        }
-    }
+/// Owned fields of a [`Datagram`] extracted without allocating a replacement queue.
+pub struct DatagramParts {
+    pub tx: queue::Sender<Packet>,
+    pub rx: queue::Receiver<Packet>,
+    pub scope: Scope,
+    pub single_target: Option<Endpoint>,
+    pub session_activity: Option<Activity>,
+    pub worker: Option<Arc<dyn DatagramWorker>>,
+    pub close: CloseScope,
 }
 
 /// A flow owner receives the selected transport only after policy routing.
@@ -48,17 +53,43 @@ pub trait DatagramWorker: Send + Sync {
     ) -> BoxFuture<'static, io::Result<()>>;
 }
 
-impl Datagram {
-    /// The driver relinquishes its close guard only after transferring ownership.
-    pub fn disarm(&mut self) {
-        self.close_on_drop = false;
-    }
+// Keep an explicit Drop impl so Rust 2021+ disjoint closure/async-block capture
+// always moves the entire `Datagram` (including `close`) rather than dropping
+// `close` early when a block only references `tx` and `rx`.
+impl Drop for Datagram {
+    fn drop(&mut self) {}
+}
 
-    pub fn take_receiver(&mut self) -> queue::Receiver<Packet> {
-        let (sender, receiver) =
-            queue::channel(queue::INITIAL_BYTES, |packet: &Packet| packet.payload.len());
-        drop(sender);
-        std::mem::replace(&mut self.rx, receiver)
+impl Datagram {
+    /// Disassemble this datagram without allocating a throwaway queue.
+    /// Dropping `parts.close` closes `parts.scope` unless disarmed.
+    pub fn into_parts(self) -> DatagramParts {
+        // Compile-time check that every `Datagram` field is transferred below.
+        let _ = |d: &Datagram| {
+            let Datagram {
+                tx: _,
+                rx: _,
+                scope: _,
+                single_target: _,
+                session_activity: _,
+                worker: _,
+                close: _,
+            } = d;
+        };
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `ManuallyDrop` prevents `Datagram::drop` and its field drops
+        // from running. Every field is read once and no operation can panic.
+        unsafe {
+            DatagramParts {
+                tx: std::ptr::read(&this.tx),
+                rx: std::ptr::read(&this.rx),
+                scope: std::ptr::read(&this.scope),
+                single_target: std::ptr::read(&this.single_target),
+                session_activity: std::ptr::read(&this.session_activity),
+                worker: std::ptr::read(&this.worker),
+                close: std::ptr::read(&this.close),
+            }
+        }
     }
 }
 
@@ -70,20 +101,49 @@ pub fn packet_pair(scope: Scope) -> (Datagram, Datagram) {
         Datagram {
             tx: a_tx,
             rx: a_rx,
+            close: scope.clone().close_on_drop(),
             scope: scope.clone(),
             single_target: None,
             session_activity: None,
             worker: None,
-            close_on_drop: true,
         },
         Datagram {
             tx: b_tx,
             rx: b_rx,
+            close: scope.clone().close_on_drop(),
             scope,
             single_target: None,
             session_activity: None,
             worker: None,
-            close_on_drop: true,
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn datagram_async_move_retains_close_guard_and_into_parts_transfers_it() {
+        let scope = Scope::new();
+        let (mut user, _driver) = packet_pair(scope.clone());
+        let future = async move {
+            let _ = &mut user.rx;
+        };
+        // Disjoint capture must still move the whole Datagram so `scope` stays open.
+        assert!(!scope.is_closed());
+        future.await;
+        assert!(scope.is_closed());
+
+        let scope = Scope::new();
+        let (user, driver) = packet_pair(scope.clone());
+        let parts = driver.into_parts();
+        parts.close.disarm();
+        assert!(!scope.is_closed());
+        drop(parts.rx);
+        drop(parts.tx);
+        assert!(!scope.is_closed());
+        drop(user);
+        assert!(scope.is_closed());
+    }
 }

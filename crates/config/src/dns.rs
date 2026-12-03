@@ -2,7 +2,46 @@ use std::{net::SocketAddr, num::NonZeroU64, time::Duration};
 
 use crate::{DnsPolicy, InboundId, OutboundId, TransportProtocol};
 
-pub use hickory_proto::op::{DnsRequest, DnsResponse};
+pub use hickory_proto::op::DnsRequest;
+use hickory_proto::{
+    ProtoError,
+    op::{Message, MessageType},
+};
+
+/// Parsed DNS response message without retaining a duplicate serialized wire buffer.
+#[derive(Debug, Clone)]
+pub struct DnsResponse(Message);
+
+impl DnsResponse {
+    pub fn from_message(message: Message) -> Result<Self, ProtoError> {
+        if message.metadata.message_type != MessageType::Response {
+            return Err(ProtoError::NotAResponse);
+        }
+        Ok(Self(message))
+    }
+
+    pub fn from_buffer(buffer: impl AsRef<[u8]>) -> Result<Self, ProtoError> {
+        Self::from_message(Message::from_vec(buffer.as_ref())?)
+    }
+
+    pub fn into_message(self) -> Message {
+        self.0
+    }
+}
+
+impl std::ops::Deref for DnsResponse {
+    type Target = Message;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for DnsResponse {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, ts_rs::TS)]

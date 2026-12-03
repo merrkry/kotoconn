@@ -45,16 +45,21 @@ impl PacketIo for Scoped {
         cx: &mut Context<'_>,
         out: &mut Vec<Packet>,
     ) -> Poll<io::Result<usize>> {
-        self.shared.reader.register(cx.waker());
-        self.shared
-            .with(|io| io.poll_recv(cx, out))
-            .unwrap_or(Poll::Ready(Ok(0)))
+        self.shared.poll_with(
+            &self.shared.reader,
+            cx,
+            |io, cx| io.poll_recv(cx, out),
+            || Ok(0),
+        )
     }
+
     fn poll_send(&mut self, cx: &mut Context<'_>, packets: &[Packet]) -> Poll<io::Result<usize>> {
-        self.shared.writer.register(cx.waker());
-        self.shared
-            .with(|io| io.poll_send(cx, packets))
-            .unwrap_or(Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())))
+        self.shared.poll_with(
+            &self.shared.writer,
+            cx,
+            |io, cx| io.poll_send(cx, packets),
+            || Err(io::ErrorKind::BrokenPipe.into()),
+        )
     }
 }
 

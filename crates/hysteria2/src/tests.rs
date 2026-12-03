@@ -275,13 +275,15 @@ impl Connector for LoopbackCarrier {
         Box::pin(async move {
             dials.fetch_add(1, Ordering::SeqCst);
             let socket = Arc::new(tokio::net::UdpSocket::bind("127.0.0.1:0").await?);
-            let (datagram, mut driver) = p::packet_pair(scope.clone());
-            let mut outbound = driver.take_receiver();
-            let inbound = driver.tx.clone();
+            let (datagram, driver) = p::packet_pair(scope.clone());
+            let parts = driver.into_parts();
+            let mut outbound = parts.rx;
+            let inbound = parts.tx;
+            let close = parts.close;
             let send_socket = socket.clone();
             let recv_socket = socket;
             scope.spawn(async move {
-                let _driver = driver;
+                let _close = close;
                 let mut buf = vec![0u8; 65535];
                 loop {
                     tokio::select! {

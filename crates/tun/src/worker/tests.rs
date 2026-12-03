@@ -179,7 +179,10 @@ async fn partial_udp_reply_batch_refreshes_idle_before_capacity_wait() {
     };
     assert_eq!(source.port(), 443);
     assert_eq!(payload, vec![Bytes::from_static(b"x")]);
-    assert!(matches!(transmitted.try_recv(), Err(queue::Error::Closed)));
+    assert!(matches!(
+        transmitted.try_recv(),
+        Err(queue::TryRecvError::Closed)
+    ));
 }
 
 #[tokio::test(start_paused = true)]

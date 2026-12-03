@@ -3,16 +3,17 @@ use anyhow::{Context, Result, ensure};
 use futures_util::StreamExt;
 use hickory_net::{
     NetError,
-    proto::op::{DnsRequest, DnsResponse, MessageType, OpCode},
+    proto::op::{DnsRequest, Message, MessageType, OpCode},
     proto::rr::RecordType,
     tcp::TcpClientStream,
     udp::UdpClientStream,
     xfer::{DnsExchange, DnsHandle},
 };
-use kotoconn_config::{DnsServiceConfig, TransportProtocol};
+use kotoconn_config::{DnsResponse, DnsServiceConfig, TransportProtocol};
 use kotoconn_protocol::{CloseScope, Connector, Scope, target};
+use parking_lot::Mutex;
 use std::sync::Arc;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Clone)]
@@ -39,6 +40,26 @@ enum Slot {
     Ready(Connection),
 }
 
+struct DialGuard {
+    slot: Arc<Mutex<Slot>>,
+    generation: u64,
+    armed: bool,
+}
+
+impl Drop for DialGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut cached = self.slot.lock();
+            if matches!(
+                &*cached,
+                Slot::Connecting { generation, .. } if *generation == self.generation
+            ) {
+                *cached = Slot::Empty;
+            }
+        }
+    }
+}
+
 pub struct Service {
     config: DnsServiceConfig,
     runtime: Runtime,
@@ -58,6 +79,9 @@ impl Service {
         scope: Scope,
     ) -> Result<Self> {
         ensure!(!config.timeout.is_zero(), "DNS timeout must be positive");
+        tokio::time::Instant::now()
+            .checked_add(config.timeout)
+            .context("DNS timeout is out of range")?;
         ensure!(
             config.upstream.server().port() != 0,
             "DNS upstream port must be positive"
@@ -118,28 +142,26 @@ impl Service {
         let deadline = tokio::time::Instant::now()
             .checked_add(self.config.timeout)
             .context("DNS timeout is out of range")?;
-        let mut response = self
+        let mut message = self
             .exchange(request.clone(), self.config.upstream.protocol(), deadline)
             .await?;
-        if response.metadata.truncation && self.tcp_fallback {
-            response = self
+        if message.metadata.truncation && self.tcp_fallback {
+            message = self
                 .exchange(request.clone(), TransportProtocol::Tcp, deadline)
                 .await?;
         }
         ensure!(
-            response.metadata.message_type == MessageType::Response
-                && response.queries == request.queries,
+            message.metadata.message_type == MessageType::Response
+                && message.queries == request.queries,
             "DNS upstream response does not match the question"
         );
-        response.metadata.id = request.metadata.id;
-        response.queries = request.queries.clone();
-        // Rebuild the encoded buffer after restoring the caller's ID and question.
-        let response = DnsResponse::from_message(response.into_message())?;
+        message.metadata.id = request.metadata.id;
+        message.queries = request.queries.clone();
 
         if let (Some(cache), Some(key)) = (&self.cache, key) {
-            cache.insert(key, &response);
+            cache.insert(key, &message);
         }
-        Ok(response)
+        Ok(DnsResponse::from_message(message)?)
     }
 
     async fn exchange(
@@ -147,7 +169,7 @@ impl Service {
         request: DnsRequest,
         protocol: TransportProtocol,
         deadline: tokio::time::Instant,
-    ) -> Result<DnsResponse> {
+    ) -> Result<Message> {
         if protocol == TransportProtocol::Udp {
             let conn_scope = self.runtime.scope.child();
             let _close_scope = conn_scope.clone().close_on_drop();
@@ -160,7 +182,9 @@ impl Service {
                 .with_timeout(Some(self.config.timeout))
                 .exchange();
             return match tokio::time::timeout_at(deadline, exchange.send(request).next()).await {
-                Ok(Some(result)) => result.map_err(anyhow::Error::from),
+                Ok(Some(result)) => result
+                    .map(|response| response.into_message())
+                    .map_err(anyhow::Error::from),
                 Ok(None) => Err(anyhow::Error::from(NetError::from(std::io::Error::new(
                     std::io::ErrorKind::UnexpectedEof,
                     "DNS upstream closed without a response",
@@ -190,7 +214,7 @@ impl Service {
                 let broken = error.is_connection_closed() || connection.finished.is_cancelled();
                 // Evict the pooled TCP connection on any error (including timeout) so
                 // a half-open or stalled TCP stream cannot poison subsequent queries.
-                let mut cached = self.tcp_connection.lock().await;
+                let mut cached = self.tcp_connection.lock();
                 if matches!(
                     &*cached,
                     Slot::Ready(current) if current.generation == connection.generation
@@ -204,13 +228,15 @@ impl Service {
                     continue;
                 }
             }
-            return result.map_err(anyhow::Error::from);
+            return result
+                .map(|response| response.into_message())
+                .map_err(anyhow::Error::from);
         }
     }
 
     async fn acquire_tcp(&self, deadline: tokio::time::Instant) -> Result<(Connection, bool)> {
-        let mut waiter = {
-            let mut cached = self.tcp_connection.lock().await;
+        let (dial_generation, mut waiter) = {
+            let mut cached = self.tcp_connection.lock();
             if matches!(
                 &*cached,
                 Slot::Ready(connection) if connection.finished.is_cancelled()
@@ -219,7 +245,7 @@ impl Service {
             }
             match &*cached {
                 Slot::Ready(existing) => return Ok((existing.clone(), true)),
-                Slot::Connecting { result, .. } => result.clone(),
+                Slot::Connecting { generation, result } => (*generation, result.clone()),
                 Slot::Empty => {
                     let generation = self
                         .generation
@@ -235,6 +261,14 @@ impl Service {
                     let carrier = self.runtime.carrier.clone();
                     let parent_scope = self.runtime.scope.clone();
                     let spawn_result = self.runtime.scope.spawn(async move {
+                        // Drop `guard` before `tx` so any waiter observing a closed
+                        // channel already sees the slot reset to `Empty`.
+                        let tx = tx;
+                        let mut guard = DialGuard {
+                            slot: slot.clone(),
+                            generation,
+                            armed: true,
+                        };
                         let conn_scope = parent_scope.child();
                         let close_scope = Arc::new(conn_scope.clone().close_on_drop());
                         let runtime = Runtime {
@@ -261,23 +295,25 @@ impl Service {
                                     finished: runtime.finished,
                                     _scope: close_scope,
                                 };
-                                let mut cached = slot.lock().await;
+                                let mut cached = slot.lock();
                                 if matches!(
                                     &*cached,
                                     Slot::Connecting { generation: g, .. } if *g == generation
                                 ) {
                                     *cached = Slot::Ready(connection.clone());
                                 }
+                                guard.armed = false;
                                 DialState::Ready(connection)
                             }
                             Err(error) => {
-                                let mut cached = slot.lock().await;
+                                let mut cached = slot.lock();
                                 if matches!(
                                     &*cached,
                                     Slot::Connecting { generation: g, .. } if *g == generation
                                 ) {
                                     *cached = Slot::Empty;
                                 }
+                                guard.armed = false;
                                 DialState::Failed(error.to_string())
                             }
                         };
@@ -288,7 +324,7 @@ impl Service {
                         *cached = Slot::Empty;
                         return Err(error);
                     }
-                    rx
+                    (generation, rx)
                 }
             }
         };
@@ -302,6 +338,13 @@ impl Service {
                     }
                 }
                 if waiter.changed().await.is_err() {
+                    let mut cached = self.tcp_connection.lock();
+                    if matches!(
+                        &*cached,
+                        Slot::Connecting { generation, .. } if *generation == dial_generation
+                    ) {
+                        *cached = Slot::Empty;
+                    }
                     anyhow::bail!("DNS upstream dial canceled");
                 }
             }
@@ -437,6 +480,150 @@ mod tests {
             assert_eq!(response.answers.len(), 1);
         }
         assert_eq!(dials.load(Ordering::Acquire), 1);
+        scope.close();
+        scope.wait().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn panicking_tcp_dial_resets_connecting_slot_for_next_query() -> Result<()> {
+        struct PanicThenSucceedConnector {
+            scope: Scope,
+            attempts: Arc<AtomicUsize>,
+        }
+        impl Connector for PanicThenSucceedConnector {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::TCP
+            }
+            fn scope(&self) -> &Scope {
+                &self.scope
+            }
+            fn tcp_scoped(&self, _: Endpoint, _: Scope) -> BoxFuture<'_, Result<BoxStream>> {
+                let attempt = self.attempts.fetch_add(1, Ordering::AcqRel);
+                let scope = self.scope.clone();
+                Box::pin(async move {
+                    if attempt == 0 {
+                        panic!("simulated dial task panic");
+                    }
+                    let (client, mut server) = tokio::io::duplex(4096);
+                    scope.spawn(async move {
+                        while let Ok(len) = server.read_u16().await {
+                            let mut buf = vec![0; usize::from(len)];
+                            server.read_exact(&mut buf).await?;
+                            let req = Message::from_vec(&buf)?;
+                            let mut resp = Message::response(req.metadata.id, OpCode::Query);
+                            resp.queries = req.queries;
+                            resp.answers.push(Record::from_rdata(
+                                Name::from_ascii("example.").unwrap(),
+                                60,
+                                RData::A(A([192, 0, 2, 2].into())),
+                            ));
+                            let encoded = resp.to_vec()?;
+                            server.write_u16(u16::try_from(encoded.len())?).await?;
+                            server.write_all(&encoded).await?;
+                            server.flush().await?;
+                        }
+                        Ok(())
+                    })?;
+                    Ok(Box::pin(client) as BoxStream)
+                })
+            }
+            fn udp_scoped(&self, _: Endpoint, _: Scope) -> BoxFuture<'_, Result<Datagram>> {
+                Box::pin(async { anyhow::bail!("UDP disabled") })
+            }
+        }
+
+        let scope = Scope::new();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let service = Service::new(
+            DnsServiceConfig {
+                label: None,
+                upstream: DnsUpstreamConfig::Tcp {
+                    server: "127.0.0.1:53".parse()?,
+                },
+                outbound: kotoconn_config::OutboundId(std::num::NonZeroU64::MIN),
+                timeout: Duration::from_secs(5),
+                cache_capacity: 0,
+            },
+            Arc::new(PanicThenSucceedConnector {
+                scope: scope.clone(),
+                attempts: attempts.clone(),
+            }),
+            scope.clone(),
+        )?;
+
+        let mut query = Message::query();
+        query.queries.push(Query::query(
+            Name::from_ascii("example.").unwrap(),
+            RecordType::A,
+        ));
+        assert!(
+            service
+                .query(DnsRequest::from(query.clone()))
+                .await
+                .is_err()
+        );
+
+        let response = service.query(DnsRequest::from(query)).await?;
+        assert_eq!(response.answers.len(), 1);
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        scope.close();
+        scope.wait().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tcp_connect_awaits_stream_establishment_and_surfaces_dial_error() -> Result<()> {
+        struct DeferredFailConnector {
+            scope: Scope,
+        }
+        impl Connector for DeferredFailConnector {
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::TCP
+            }
+            fn scope(&self) -> &Scope {
+                &self.scope
+            }
+            fn tcp_scoped(&self, _: Endpoint, caller: Scope) -> BoxFuture<'_, Result<BoxStream>> {
+                let conn_scope = self.scope.child().tracked_by(&caller);
+                Box::pin(async move {
+                    kotoconn_protocol::stream_task(conn_scope, async {
+                        Err(anyhow::Error::new(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionRefused,
+                            "upstream refused",
+                        )))
+                    })
+                })
+            }
+            fn udp_scoped(&self, _: Endpoint, _: Scope) -> BoxFuture<'_, Result<Datagram>> {
+                Box::pin(async { anyhow::bail!("UDP disabled") })
+            }
+        }
+
+        let scope = Scope::new();
+        let service = Service::new(
+            DnsServiceConfig {
+                label: None,
+                upstream: DnsUpstreamConfig::Tcp {
+                    server: "127.0.0.1:53".parse()?,
+                },
+                outbound: kotoconn_config::OutboundId(std::num::NonZeroU64::MIN),
+                timeout: Duration::from_secs(5),
+                cache_capacity: 0,
+            },
+            Arc::new(DeferredFailConnector {
+                scope: scope.clone(),
+            }),
+            scope.clone(),
+        )?;
+
+        let mut query = Message::query();
+        query.queries.push(Query::query(
+            Name::from_ascii("example.").unwrap(),
+            RecordType::A,
+        ));
+        let err = service.query(DnsRequest::from(query)).await.unwrap_err();
+        assert!(err.to_string().contains("upstream refused"), "{err}");
         scope.close();
         scope.wait().await;
         Ok(())

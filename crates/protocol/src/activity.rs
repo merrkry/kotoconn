@@ -34,8 +34,16 @@ impl Activity {
 
     pub async fn until_idle(&self, idle: Duration) {
         loop {
-            let deadline =
-                self.0.epoch + Duration::from_nanos(self.0.last.load(Ordering::Relaxed)) + idle;
+            let last = Duration::from_nanos(self.0.last.load(Ordering::Relaxed));
+            let Some(deadline) = self
+                .0
+                .epoch
+                .checked_add(last)
+                .and_then(|at| at.checked_add(idle))
+            else {
+                std::future::pending::<()>().await;
+                return;
+            };
             if Instant::now() >= deadline {
                 return;
             }
@@ -58,5 +66,13 @@ mod tests {
         assert_eq!(b.0.epoch.elapsed(), Duration::from_secs(10));
         a.until_idle(Duration::from_secs(10)).await;
         assert_eq!(a.0.epoch.elapsed(), Duration::from_secs(19));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn until_idle_with_max_duration_does_not_panic() {
+        let activity = Activity::default();
+        let waiting = activity.until_idle(Duration::MAX);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     }
 }

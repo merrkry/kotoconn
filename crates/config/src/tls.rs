@@ -1,3 +1,6 @@
+use crate::Redacted;
+use std::fmt;
+
 /// PEM contents, not file paths. TLS verifies both the certificate and server name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, ts_rs::TS)]
 #[ts(rename_all = "camelCase", optional_fields)]
@@ -8,11 +11,20 @@ pub struct TlsClientConfig {
     pub certificate: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
+#[derive(Clone, PartialEq, Eq, ts_rs::TS)]
 #[ts(rename_all = "camelCase")]
 pub struct TlsServerConfig {
     /// PEM certificate chain, leaf first.
     pub certificate: String,
     /// PEM private key matching the leaf certificate.
     pub private_key: String,
+}
+
+impl fmt::Debug for TlsServerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TlsServerConfig")
+            .field("certificate", &self.certificate)
+            .field("private_key", &Redacted)
+            .finish()
+    }
 }

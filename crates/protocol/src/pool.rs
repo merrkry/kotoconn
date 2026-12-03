@@ -4,8 +4,27 @@ use crossbeam_queue::ArrayQueue;
 use std::sync::Arc;
 
 const MIN_CLASS: u32 = 8;
-const CLASSES: usize = 10;
+const SIZE_CLASSES: [usize; 11] = [
+    256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 65600, 131072,
+];
+const CLASSES: usize = SIZE_CLASSES.len();
+const MAX_POOLED: usize = SIZE_CLASSES[CLASSES - 1];
 const CACHED_PER_CLASS: usize = 32;
+
+fn class_for(length: usize) -> Option<(usize, usize)> {
+    if length <= 65536 {
+        let capacity = length.max(256).next_power_of_two();
+        let index = (capacity.trailing_zeros() - MIN_CLASS) as usize;
+        debug_assert_eq!(SIZE_CLASSES[index], capacity);
+        Some((index, capacity))
+    } else if length <= 65600 {
+        Some((9, 65600))
+    } else if length <= MAX_POOLED {
+        Some((10, MAX_POOLED))
+    } else {
+        None
+    }
+}
 
 /// Free blocks are a bounded cache, never an admission limit for live data.
 #[derive(Clone)]
@@ -21,13 +40,14 @@ impl Default for Pool {
 
 pub struct Lease {
     bytes: Vec<u8>,
+    len: usize,
     pool: Pool,
     class: usize,
 }
 
 impl AsRef<[u8]> for Lease {
     fn as_ref(&self) -> &[u8] {
-        &self.bytes
+        &self.bytes[..self.len]
     }
 }
 
@@ -41,21 +61,23 @@ impl Drop for Lease {
 
 impl AsMut<[u8]> for Lease {
     fn as_mut(&mut self) -> &mut [u8] {
-        &mut self.bytes
+        &mut self.bytes[..self.len]
     }
 }
 
 impl Lease {
     /// Publish initialized bytes. Unpublished capacity remains private to the owner.
-    pub fn freeze(self, length: usize) -> Bytes {
+    pub fn freeze(mut self, length: usize) -> Bytes {
         // SAFETY: ReadBuf and encoders report only initialized bytes in this lease.
-        assert!(length <= self.bytes.len());
-        Bytes::from_owner(self).slice(..length)
+        assert!(length <= self.len);
+        self.len = length;
+        Bytes::from_owner(self)
     }
+
     /// Avoid pinning a large receive allocation for a short message. This is
     /// the single compaction copy at a native read boundary, before publication.
     pub fn publish(self, length: usize) -> Bytes {
-        if length < self.bytes.len() / 4 {
+        if length < self.len / 4 {
             self.pool.copy(&self.bytes[..length])
         } else {
             self.freeze(length)
@@ -69,8 +91,28 @@ impl Pool {
         POOL.with(Clone::clone)
     }
 
-    pub fn copy(&self, bytes: &[u8]) -> Bytes {
-        self.fill(bytes.len(), |out| out.copy_from_slice(bytes))
+    pub fn copy(&self, src: &[u8]) -> Bytes {
+        let Some((index, capacity)) = class_for(src.len()) else {
+            return Bytes::copy_from_slice(src);
+        };
+        let mut bytes = match self.0[index].pop() {
+            Some(bytes) => bytes,
+            None => Vec::with_capacity(capacity),
+        };
+        if bytes.len() >= src.len() {
+            bytes[..src.len()].copy_from_slice(src);
+        } else {
+            let initialized = bytes.len();
+            bytes[..initialized].copy_from_slice(&src[..initialized]);
+            bytes.extend_from_slice(&src[initialized..]);
+        }
+        Lease {
+            bytes,
+            len: src.len(),
+            pool: self.clone(),
+            class: index,
+        }
+        .freeze(src.len())
     }
 
     pub fn fill(&self, length: usize, fill: impl FnOnce(&mut [u8])) -> Bytes {
@@ -78,18 +120,19 @@ impl Pool {
     }
 
     pub fn acquire(&self, length: usize) -> Lease {
-        // SAFETY: All callers request at most a maximum IP frame plus headers.
-        assert!(length <= 131072);
-        let capacity = length.max(256).next_power_of_two();
-        let index = (capacity.trailing_zeros() - MIN_CLASS) as usize;
+        // SAFETY: All callers request at most a maximum IP frame plus headers (131072 bytes).
+        let (index, capacity) = class_for(length).expect("pooled lease length <= 131072");
         let class = &self.0[index];
         let mut bytes = match class.pop() {
             Some(bytes) => bytes,
             None => Vec::with_capacity(capacity),
         };
-        bytes.resize(length, 0);
+        if bytes.len() < length {
+            bytes.resize(length, 0);
+        }
         Lease {
             bytes,
+            len: length,
             pool: self.clone(),
             class: index,
         }
@@ -128,5 +171,33 @@ mod tests {
         drop(reused);
         pool.trim();
         assert!(pool.0.iter().all(ArrayQueue::is_empty));
+    }
+
+    #[test]
+    fn pool_tight_virtio_class_oversized_copy_and_high_water_reuse() {
+        let pool = Pool::default();
+        let virtio = pool.acquire(65585);
+        assert_eq!(virtio.as_ref().len(), 65585);
+        assert_eq!(virtio.bytes.capacity(), 65600);
+        drop(virtio);
+
+        let oversized = vec![0x5Au8; MAX_POOLED + 17];
+        let copied = pool.copy(&oversized);
+        assert_eq!(copied.as_ref(), oversized.as_slice());
+
+        let mut lease = pool.acquire(512);
+        let ptr = lease.as_ref().as_ptr();
+        lease.as_mut().fill(0xAB);
+        drop(lease);
+
+        let smaller = pool.acquire(300);
+        assert_eq!(smaller.as_ref().len(), 300);
+        assert_eq!(smaller.as_ref().as_ptr(), ptr);
+        drop(smaller);
+
+        // Growing back within the same class reuses initialized capacity without re-zeroing it.
+        let regrown = pool.acquire(512);
+        assert_eq!(regrown.as_ref().as_ptr(), ptr);
+        assert!(regrown.as_ref()[300..512].iter().all(|&byte| byte == 0xAB));
     }
 }

@@ -1,5 +1,6 @@
 //! Protocol-independent I/O, capability and lifetime contracts.
 mod activity;
+pub mod authority;
 mod chunk;
 mod control;
 mod io;
@@ -20,13 +21,15 @@ pub use chunk::relay;
 pub use control::{CloseScope, Scope, WorkGuard};
 use futures_util::future::BoxFuture;
 pub use io::{
-    BoxStream, ChunkBuffer, Datagram, DatagramWorker, Packet, PeerStoppedReading, Stream,
-    copy_bidirectional, packet_pair, prefix, stream_task,
+    BoxStream, ChunkBuffer, ChunkReader, Datagram, DatagramParts, DatagramWorker, Packet,
+    PeerStoppedReading, Stream, copy_bidirectional, packet_pair, prefix, ready, stream_task,
 };
 pub use kotoconn_config::{Endpoint, TransportProtocol};
 pub use packet_io::{BoxPacketIo, NativeDatagram, PacketIo, packet_io_task};
 pub use server::{
-    BoundServer, InboundHandler, Server, ServerContext, accept, accept_loop, bind_tcp_udp,
+    BoundServer, HANDSHAKE_TIMEOUT, InboundHandler, OUTBOUND_HANDSHAKE_TIMEOUT, Server,
+    ServerContext, accept, accept_handshake, accept_loop, bind_tcp_udp,
+    is_transient_udp_recv_error, with_handshake_timeout,
 };
 pub use session::UdpSession;
 use std::{net::SocketAddr, sync::Arc};

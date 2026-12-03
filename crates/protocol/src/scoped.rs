@@ -7,8 +7,8 @@ use std::{
     pin::Pin,
     ptr,
     sync::{
-        Arc,
-        atomic::{AtomicPtr, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicPtr, Ordering, fence},
     },
     task::{Context, Poll},
 };
@@ -19,18 +19,115 @@ struct Value<T> {
     _work: WorkGuard,
 }
 
+struct ConnectError {
+    kind: io::ErrorKind,
+    message: String,
+}
+
+impl ConnectError {
+    fn from_anyhow(error: &anyhow::Error) -> Self {
+        let kind = error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<io::Error>())
+            .map_or(io::ErrorKind::Other, io::Error::kind);
+        Self {
+            kind,
+            message: format!("{error:#}"),
+        }
+    }
+
+    fn to_io(&self) -> io::Error {
+        io::Error::new(self.kind, self.message.clone())
+    }
+}
+
 pub(crate) struct Shared<T: Send> {
     value: AtomicPtr<Value<T>>,
+    error: OnceLock<ConnectError>,
     pub(crate) reader: AtomicWaker,
     pub(crate) writer: AtomicWaker,
 }
 
 impl<T: Send> Shared<T> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            value: AtomicPtr::new(ptr::null_mut()),
+            error: OnceLock::new(),
+            reader: AtomicWaker::new(),
+            writer: AtomicWaker::new(),
+        })
+    }
+
     pub(crate) fn with<R>(&self, operation: impl FnOnce(&mut T) -> R) -> Option<R> {
-        let mut value = self.take()?;
+        let value = self.take()?;
+        Some(self.run_with(value, operation))
+    }
+
+    fn run_with<R>(&self, mut value: Box<Value<T>>, operation: impl FnOnce(&mut T) -> R) -> R {
+        struct UnwindClose<'a, T: Send> {
+            shared: &'a Shared<T>,
+            armed: bool,
+        }
+        impl<T: Send> Drop for UnwindClose<'_, T> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.shared.close();
+                }
+            }
+        }
+        let mut guard = UnwindClose {
+            shared: self,
+            armed: true,
+        };
         let result = operation(&mut value.io);
+        guard.armed = false;
         self.put(value);
-        Some(result)
+        result
+    }
+
+    pub(crate) fn poll_with<R>(
+        &self,
+        waker: &AtomicWaker,
+        cx: &mut Context<'_>,
+        operation: impl FnOnce(&mut T, &mut Context<'_>) -> Poll<io::Result<R>>,
+        on_closed: impl FnOnce() -> io::Result<R>,
+    ) -> Poll<io::Result<R>> {
+        let value = match self.take() {
+            Some(value) => value,
+            None => {
+                if self.is_closed() {
+                    return Poll::Ready(self.closed_result(on_closed));
+                }
+                waker.register(cx.waker());
+                fence(Ordering::SeqCst);
+                match self.take() {
+                    Some(value) => value,
+                    None => {
+                        return if self.is_closed() {
+                            Poll::Ready(self.closed_result(on_closed))
+                        } else {
+                            Poll::Pending
+                        };
+                    }
+                }
+            }
+        };
+        let result = self.run_with(value, |io| operation(io, cx));
+        if result.is_pending() {
+            waker.register(cx.waker());
+            fence(Ordering::SeqCst);
+            if self.is_closed() {
+                return Poll::Ready(self.closed_result(on_closed));
+            }
+        }
+        result
+    }
+
+    fn closed_result<R>(&self, on_closed: impl FnOnce() -> io::Result<R>) -> io::Result<R> {
+        match self.error.get() {
+            Some(error) => Err(error.to_io()),
+            None => on_closed(),
+        }
     }
 
     fn closed_pointer() -> *mut Value<T> {
@@ -76,8 +173,14 @@ impl<T: Send> Shared<T> {
         }
     }
 
+    fn fail(&self, error: &anyhow::Error) {
+        let _ = self.error.set(ConnectError::from_anyhow(error));
+        self.close();
+    }
+
     pub(crate) fn close(&self) {
         let pointer = self.value.swap(Self::closed_pointer(), Ordering::AcqRel);
+        fence(Ordering::SeqCst);
         if !pointer.is_null() && pointer != Self::closed_pointer() {
             // SAFETY: swap takes ownership of the published Box exactly once.
             // A concurrent poll either took it earlier or observes the sentinel.
@@ -108,21 +211,24 @@ pub fn stream_task(
     scope: Scope,
     connect: impl Future<Output = anyhow::Result<BoxStream>> + Send + 'static,
 ) -> anyhow::Result<BoxStream> {
-    let shared = Arc::new(Shared {
-        value: AtomicPtr::new(ptr::null_mut()),
-        reader: AtomicWaker::new(),
-        writer: AtomicWaker::new(),
-    });
+    let shared = Shared::new();
     let owner = Owner(shared.clone());
     let tracking = scope.clone();
     scope.spawn(async move {
         let owner = owner;
-        let stream = connect.await?;
+        let stream = match connect.await {
+            Ok(stream) => stream,
+            Err(error) => {
+                owner.0.fail(&error);
+                return Err(error);
+            }
+        };
         let work = tracking.track()?;
         owner.0.put(Box::new(Value {
             io: stream,
             _work: work,
         }));
+        fence(Ordering::SeqCst);
         owner.0.reader.wake();
         owner.0.writer.wake();
         std::future::pending::<()>().await;
@@ -133,11 +239,7 @@ pub fn stream_task(
 
 /// Revocation stays active even when an established owner is never polled again.
 pub(crate) fn installed<T: Send + 'static>(scope: &Scope, io: T) -> anyhow::Result<Arc<Shared<T>>> {
-    let shared = Arc::new(Shared {
-        value: AtomicPtr::new(ptr::null_mut()),
-        reader: AtomicWaker::new(),
-        writer: AtomicWaker::new(),
-    });
+    let shared = Shared::new();
     shared.put(Box::new(Value {
         io,
         _work: scope.track()?,
@@ -156,20 +258,6 @@ struct Scoped {
     scope: Scope,
 }
 
-impl Scoped {
-    fn with<T>(&mut self, operation: impl FnOnce(Pin<&mut dyn Stream>) -> T) -> Option<T> {
-        self.shared.with(|io| operation(io.as_mut()))
-    }
-
-    fn unavailable<T>(&self) -> Poll<io::Result<T>> {
-        if self.shared.is_closed() {
-            Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
-        } else {
-            Poll::Pending
-        }
-    }
-}
-
 impl Drop for Scoped {
     fn drop(&mut self) {
         self.shared.close();
@@ -179,41 +267,44 @@ impl Drop for Scoped {
 
 impl AsyncRead for Scoped {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.shared.reader.register(cx.waker());
-        self.with(|stream| stream.poll_read(cx, out))
-            .unwrap_or_else(|| {
-                if self.shared.is_closed() {
-                    Poll::Ready(Ok(()))
-                } else {
-                    Poll::Pending
-                }
-            })
+        self.shared.poll_with(
+            &self.shared.reader,
+            cx,
+            |stream, cx| stream.as_mut().poll_read(cx, out),
+            || Ok(()),
+        )
     }
 }
 
 impl AsyncWrite for Scoped {
     fn poll_write(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.shared.writer.register(cx.waker());
-        self.with(|stream| stream.poll_write(cx, bytes))
-            .unwrap_or_else(|| self.unavailable())
+        self.shared.poll_with(
+            &self.shared.writer,
+            cx,
+            |stream, cx| stream.as_mut().poll_write(cx, bytes),
+            || Err(io::ErrorKind::BrokenPipe.into()),
+        )
     }
 
     fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        self.shared.writer.register(cx.waker());
-        self.with(|stream| stream.poll_write_vectored(cx, bytes))
-            .unwrap_or_else(|| self.unavailable())
+        self.shared.poll_with(
+            &self.shared.writer,
+            cx,
+            |stream, cx| stream.as_mut().poll_write_vectored(cx, bytes),
+            || Err(io::ErrorKind::BrokenPipe.into()),
+        )
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -222,15 +313,22 @@ impl AsyncWrite for Scoped {
             .unwrap_or(false)
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.shared.writer.register(cx.waker());
-        self.with(|stream| stream.poll_flush(cx))
-            .unwrap_or_else(|| self.unavailable())
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shared.poll_with(
+            &self.shared.writer,
+            cx,
+            |stream, cx| stream.as_mut().poll_flush(cx),
+            || Err(io::ErrorKind::BrokenPipe.into()),
+        )
     }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.shared.writer.register(cx.waker());
-        self.with(|stream| stream.poll_shutdown(cx))
-            .unwrap_or_else(|| self.unavailable())
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shared.poll_with(
+            &self.shared.writer,
+            cx,
+            |stream, cx| stream.as_mut().poll_shutdown(cx),
+            || Err(io::ErrorKind::BrokenPipe.into()),
+        )
     }
 }
 
@@ -238,37 +336,54 @@ impl Stream for Scoped {
     fn scope(&self) -> Option<&Scope> {
         Some(&self.scope)
     }
-    fn poll_direct(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        self.shared.reader.register(cx.waker());
-        self.with(|stream| stream.poll_direct(cx))
-            .unwrap_or_else(|| self.unavailable())
+
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shared.poll_with(
+            &self.shared.reader,
+            cx,
+            |stream, cx| stream.as_mut().poll_ready(cx),
+            || Err(io::ErrorKind::BrokenPipe.into()),
+        )
     }
+
+    fn poll_direct(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
+        self.shared.poll_with(
+            &self.shared.reader,
+            cx,
+            |stream, cx| stream.as_mut().poll_direct(cx),
+            || Err(io::ErrorKind::BrokenPipe.into()),
+        )
+    }
+
     fn poll_read_chunk(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buffer: &mut ChunkBuffer,
     ) -> Poll<io::Result<Bytes>> {
-        self.shared.reader.register(cx.waker());
-        self.with(|stream| stream.poll_read_chunk(cx, buffer))
-            .unwrap_or_else(|| {
-                if self.shared.is_closed() {
-                    Poll::Ready(Ok(Bytes::new()))
-                } else {
-                    Poll::Pending
-                }
-            })
+        self.shared.poll_with(
+            &self.shared.reader,
+            cx,
+            |stream, cx| stream.as_mut().poll_read_chunk(cx, buffer),
+            || Ok(Bytes::new()),
+        )
     }
+
     fn poll_write_chunk(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         bytes: &mut Bytes,
     ) -> Poll<io::Result<usize>> {
-        self.shared.writer.register(cx.waker());
-        self.with(|stream| stream.poll_write_chunk(cx, bytes))
-            .unwrap_or_else(|| self.unavailable())
+        self.shared.poll_with(
+            &self.shared.writer,
+            cx,
+            |stream, cx| stream.as_mut().poll_write_chunk(cx, bytes),
+            || Err(io::ErrorKind::BrokenPipe.into()),
+        )
     }
-    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
-        self.with(|stream| stream.consume_chunk(bytes));
+
+    fn consume_chunk(self: Pin<&mut Self>, bytes: usize) {
+        self.shared
+            .with(|stream| stream.as_mut().consume_chunk(bytes));
     }
 }
 
@@ -321,5 +436,119 @@ mod tests {
         assert!(dropped.load(Ordering::Acquire));
         assert!(shared.is_closed());
         assert!(shared.with(|_| ()).is_none());
+    }
+
+    #[tokio::test]
+    async fn connect_error_propagates_across_all_stream_operations() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let scope = Scope::new();
+        let mut stream = stream_task(scope, async {
+            Err(
+                anyhow::Error::new(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"))
+                    .context("upstream dial failed"),
+            )
+        })
+        .unwrap();
+
+        let err = crate::ready(&mut stream).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(err.to_string().contains("upstream dial failed"), "{err}");
+
+        let err = stream.read(&mut [0; 4]).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        let mut buf = ChunkBuffer::default();
+        let err = std::future::poll_fn(|cx| stream.as_mut().poll_read_chunk(cx, &mut buf))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        let err = stream.write(b"hi").await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        let mut chunk = Bytes::from_static(b"hi");
+        let err = std::future::poll_fn(|cx| stream.as_mut().poll_write_chunk(cx, &mut chunk))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        let err = stream.flush().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        let err = stream.shutdown().await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+
+        let err = std::future::poll_fn(|cx| stream.as_mut().poll_direct(cx))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionRefused);
+    }
+
+    #[tokio::test]
+    async fn panic_in_with_closes_shared_instead_of_stranding_slot() {
+        let scope = Scope::new();
+        let shared = installed(&scope, 42u32).unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            shared.with(|_| panic!("boom"));
+        }));
+        assert!(panic.is_err());
+        assert!(shared.is_closed());
+        assert!(shared.with(|_| ()).is_none());
+    }
+
+    #[tokio::test]
+    async fn lazy_waker_skips_registration_on_ready_and_wakes_on_install_and_close() {
+        use std::sync::atomic::AtomicUsize;
+        use std::task::{Wake, Waker};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct CountingWake(AtomicUsize);
+        impl Wake for CountingWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let scope = Scope::new();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut stream = stream_task(scope.clone(), async move {
+            let io: BoxStream = rx.await.unwrap();
+            Ok(io)
+        })
+        .unwrap();
+
+        let counter = Arc::new(CountingWake(AtomicUsize::new(0)));
+        let waker = Waker::from(counter.clone());
+        let mut cx = Context::from_waker(&waker);
+        assert!(stream.as_mut().poll_ready(&mut cx).is_pending());
+
+        let (client, mut peer) = tokio::io::duplex(64);
+        peer.write_all(b"ok").await.unwrap();
+        assert!(tx.send(Box::pin(client) as BoxStream).is_ok());
+        crate::ready(&mut stream).await.unwrap();
+
+        // A ready read must not register or invoke our waker on the hot path.
+        let mut out = [0u8; 2];
+        let mut buf = ReadBuf::new(&mut out);
+        let ready_counter = Arc::new(CountingWake(AtomicUsize::new(0)));
+        let ready_waker = Waker::from(ready_counter.clone());
+        let mut ready_cx = Context::from_waker(&ready_waker);
+        assert!(matches!(
+            stream.as_mut().poll_read(&mut ready_cx, &mut buf),
+            Poll::Ready(Ok(()))
+        ));
+        assert_eq!(buf.filled(), b"ok");
+        drop(ready_waker);
+        assert_eq!(Arc::strong_count(&ready_counter), 1);
+
+        // A pending read must register and wake when the scope closes.
+        let pending_read = tokio::spawn(async move { stream.read(&mut [0u8; 4]).await });
+        tokio::task::yield_now().await;
+        scope.close();
+        assert_eq!(pending_read.await.unwrap().unwrap(), 0);
     }
 }
