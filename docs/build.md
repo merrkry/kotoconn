@@ -12,7 +12,7 @@ mise exec -- moon run workspace:check
 
 Use `mise exec -- moon tasks` to find tasks. Pass runner arguments after
 `--`. For individual Cargo commands, use
-`mise exec -- uv run --locked python tools/rust.py <command>` to get the
+`mise exec -- uv run --no-project python tools/rust.py <command>` to get the
 workspace's target and native dependencies.
 
 Linux builds fetch a prebuilt Cronet library for NaiveProxy, and the
