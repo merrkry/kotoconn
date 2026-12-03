@@ -87,11 +87,16 @@ impl Shared {
             .map_err(|_| io::Error::other("Cronet stream state poisoned"))
     }
 
+    fn lock_unpoisoned(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn terminal(&self, error: Option<String>) {
-        let Ok(mut state) = self.state.lock() else {
-            self.finished.notify_all();
-            return;
-        };
+        // Terminal completion must always set `terminal = true` and wake
+        // `Session::drop` so native buffers are never freed while Cronet runs.
+        let mut state = self.lock_unpoisoned();
         state.terminal = true;
         if state.error.is_none() {
             state.error = error;
@@ -194,13 +199,11 @@ struct Session<'a> {
 
 impl Session<'_> {
     async fn finish(&self) {
-        if self.shared.state.lock().is_ok_and(|state| !state.terminal) {
+        if !self.shared.lock_unpoisoned().terminal {
             self.stream.cancel();
         }
         poll_fn(|cx| {
-            let Ok(mut state) = self.shared.state.lock() else {
-                return Poll::Ready(());
-            };
+            let mut state = self.shared.lock_unpoisoned();
             if state.terminal {
                 Poll::Ready(())
             } else {
@@ -214,28 +217,19 @@ impl Session<'_> {
 
 impl Drop for Session<'_> {
     fn drop(&mut self) {
-        if !self.started {
+        if !self.started || self.shared.lock_unpoisoned().terminal {
             return;
         }
-        let Ok(state) = self.shared.state.lock() else {
-            self.stream.cancel();
-            return;
-        };
-        if state.terminal {
-            return;
-        }
-        drop(state);
         self.stream.cancel();
         // Native callbacks run on Cronet's thread. Outbound hooks never wait for
         // Tokio, so this fallback also works after the runtime has stopped.
-        let Ok(mut state) = self.shared.state.lock() else {
-            return;
-        };
+        let mut state = self.shared.lock_unpoisoned();
         while !state.terminal {
-            match self.shared.finished.wait(state) {
-                Ok(guard) => state = guard,
-                Err(_) => return,
-            }
+            state = self
+                .shared
+                .finished
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
     }
 }
@@ -365,6 +359,8 @@ impl AsyncWrite for NativeIo<'_, '_> {
         state.shutdown = true;
         state.writing = true;
         state.writer = Some(cx.waker().clone());
+        // SAFETY: `state` is held and `writing` was false (`poll_flush` checked it
+        // above), so Cronet is not accessing `write_buf`.
         let buf_ptr = unsafe { (*self.session.shared.write_buf.get()).as_ptr() };
         drop(state);
         // SAFETY: The empty slice points into `Shared`'s stable `write_buf`
