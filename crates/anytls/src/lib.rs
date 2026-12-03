@@ -14,8 +14,7 @@ pub use server::Server;
 
 use std::time::Duration;
 
-// These deadlines bound network handshakes and stalled remote writes.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+// Stalled remote writes time out independently of handshake deadlines.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[cfg(test)]

@@ -99,6 +99,10 @@ pub(super) struct State {
     pub close_sender: mpsc::UnboundedSender<Closed>,
     pub control: mpsc::Sender<Write>,
     pub writes: mpsc::Sender<Write>,
+    /// Session-level control frames waiting for space in `control`. While
+    /// nonempty, `Session::run` pauses reading peer frames so control floods
+    /// under TLS backpressure cannot deadlock the run loop.
+    pub pending_control: VecDeque<Write>,
     /// Ordered FIN and flush barriers waiting for space in `writes`, so a full
     /// stream data queue cannot block the receive loop and cause deadlock.
     pub pending_writes: VecDeque<Write>,
@@ -137,13 +141,28 @@ impl State {
         bytes.freeze()
     }
 
+    /// Queue a session-level control write without blocking the receive loop.
+    pub(super) fn queue_control_write(&mut self, item: Write) -> Result<()> {
+        if self.pending_control.is_empty() {
+            match self.control.try_send(item) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    self.pending_control.push_back(item);
+                    return Ok(());
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    bail!("AnyTLS writer closed");
+                }
+            }
+        }
+        self.pending_control.push_back(item);
+        Ok(())
+    }
+
     /// Session-level control frames use a dedicated channel so a full stream
     /// data queue cannot block acknowledgements or heartbeats.
-    pub(super) async fn send_control(&self, frames: &[Frame]) -> Result<()> {
-        self.control
-            .send(Write::Control(Self::encode_control(frames)))
-            .await
-            .map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))
+    pub(super) fn queue_control(&mut self, frames: &[Frame]) -> Result<()> {
+        self.queue_control_write(Write::Control(Self::encode_control(frames)))
     }
 
     /// Queue a write behind earlier stream data without blocking the receive loop.
@@ -303,6 +322,7 @@ impl Session {
                 close_sender,
                 control,
                 writes,
+                pending_control: VecDeque::new(),
                 pending_writes: VecDeque::new(),
             },
             role,
@@ -337,7 +357,11 @@ impl Session {
         };
         let mut ending = false;
         loop {
-            if ending && self.state.entries.is_empty() && self.state.pending_writes.is_empty() {
+            if ending
+                && self.state.entries.is_empty()
+                && self.state.pending_writes.is_empty()
+                && self.state.pending_control.is_empty()
+            {
                 return Ok(());
             }
 
@@ -348,12 +372,22 @@ impl Session {
 
             tokio::select! {
                 _ = stopping.cancelled(), if !ending => ending = true,
+                permit = self.state.control.clone().reserve_owned(), if !self.state.pending_control.is_empty() => {
+                    let permit = permit.map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))?;
+                    // SAFETY: Guard ensures `pending_control` is nonempty.
+                    permit.send(self.state.pending_control.pop_front().expect("pending session control"));
+                }
                 permit = self.state.writes.clone().reserve_owned(), if !self.state.pending_writes.is_empty() => {
                     let permit = permit.map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))?;
                     // SAFETY: Guard ensures `pending_writes` is nonempty.
                     permit.send(self.state.pending_writes.pop_front().expect("pending session write"));
+                    if self.state.pending_writes.is_empty()
+                        && let Role::Client(client) = &mut self.role
+                    {
+                        client.publish_pending(&mut self.state);
+                    }
                 }
-                frame = frames.next(), if self.state.blocked.is_none() => {
+                frame = frames.next(), if self.state.blocked.is_none() && self.state.pending_control.is_empty() => {
                     let frame = frame?.ok_or_else(|| anyhow::anyhow!("AnyTLS peer disconnected"))?;
                     self.received(frame).await?;
                 }
@@ -367,8 +401,8 @@ impl Session {
                     }
                     bail!(error);
                 }
-                open = next_open(&mut self.role), if !ending && self.state.pending_writes.is_empty() => match open {
-                    Some((client, open)) => client.open(&mut self.state, open).await?,
+                open = next_open(&mut self.role), if !ending && self.state.pending_writes.is_empty() && !matches!(&self.role, Role::Client(c) if c.has_pending_open()) => match open {
+                    Some((client, open)) => client.open(&mut self.state, open)?,
                     None => ending = true,
                 },
                 Some(closed) = self.state.closed.recv() => {
@@ -408,7 +442,7 @@ impl Session {
                 bail!("AnyTLS alert: {}", String::from_utf8_lossy(&message));
             }
             Frame::HeartRequest => {
-                self.state.send_control(&[Frame::HeartResponse]).await?;
+                self.state.queue_control(&[Frame::HeartResponse])?;
             }
             Frame::Waste | Frame::HeartResponse | Frame::Unknown(_) => {}
             frame => match &mut self.role {

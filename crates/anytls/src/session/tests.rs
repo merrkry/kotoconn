@@ -221,6 +221,7 @@ fn unstarted() -> (Session, mpsc::Receiver<Write>) {
             close_sender,
             control,
             writes,
+            pending_control: VecDeque::new(),
             pending_writes: VecDeque::new(),
         },
         role: Role::Server(ServerRole::with_settings_settled(
@@ -415,6 +416,7 @@ async fn control_and_close_do_not_block_when_stream_write_queue_is_full() {
             close_sender,
             control,
             writes,
+            pending_control: VecDeque::new(),
             pending_writes: VecDeque::new(),
         },
         role: Role::Server(ServerRole::with_settings_settled(
@@ -499,4 +501,44 @@ async fn continuous_control_traffic_does_not_starve_stream_data_or_fin() -> Resu
     flood.await?;
     writer.await??;
     Ok(())
+}
+
+#[tokio::test]
+async fn control_flood_under_backpressure_does_not_deadlock_session_run() -> Result<()> {
+    tokio::time::timeout(LIMIT, async {
+        let stopping = CancellationToken::new();
+        let (mut stream, mut peer) = server_stream(stopping).await?;
+
+        // Stop reading from `peer.frames` to fill the 64-byte duplex pipe and `control` channel,
+        // then send far more than `CONTROL_QUEUE` heartbeats.
+        let mut flood = BytesMut::new();
+        for _ in 0..(CONTROL_QUEUE * 4) {
+            Frame::HeartRequest.encode(&mut flood);
+        }
+        let sending = tokio::spawn(async move {
+            peer.writer.write_all(&flood).await?;
+            Ok::<_, std::io::Error>(peer.writer)
+        });
+
+        // Local stream close must still be processed by `Session::run` while control is backpressured!
+        let mut shutdown = Box::pin(stream.shutdown());
+        let mut drained_responses = 0usize;
+        let mut saw_fin = false;
+        while drained_responses < CONTROL_QUEUE * 4 || !saw_fin {
+            tokio::select! {
+                res = &mut shutdown, if !saw_fin => {
+                    res?;
+                }
+                frame = peer.frames.next() => match frame? {
+                    Some(Frame::HeartResponse) => drained_responses += 1,
+                    Some(Frame::Fin(_)) => saw_fin = true,
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+        }
+        let _writer = sending.await??;
+        let _ = shutdown.await;
+        Ok(())
+    })
+    .await?
 }
