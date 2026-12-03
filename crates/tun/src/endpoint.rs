@@ -45,9 +45,10 @@ impl ReceiveBuffer {
     }
 
     pub(crate) fn publish_range(&mut self, range: std::ops::Range<usize>) -> (Bytes, usize) {
-        // SAFETY: Receive paths install a lease with get_or_insert_with,
-        // receive into it, and publish only after that receive completed. The
-        // receive initialized this prefix.
+        #[expect(
+            clippy::expect_used,
+            reason = "receive paths install lease before publishing a completed receive"
+        )]
         let lease = self.lease.take().expect("receive lease");
         debug_assert!(range.start <= range.end && range.end <= lease.as_ref().len());
 
@@ -472,7 +473,10 @@ async fn transmit<W: PacketSend>(
                                     {
                                         break;
                                     }
-                                    // SAFETY: peek found a payload in this local iterator.
+                                    #[expect(
+                                        clippy::expect_used,
+                                        reason = "peek found a payload in this local iterator"
+                                    )]
                                     parts.push(pending.next().expect("peeked UDP payload"));
                                     total += next_len;
                                     // Linux UDP_SEGMENT allows at most one shorter trailing datagram.
@@ -483,6 +487,10 @@ async fn transmit<W: PacketSend>(
                             }
                             // SAFETY: The first size was validated and aggregation stops
                             // before exceeding the address-family UDP payload limit.
+                            #[expect(
+                                clippy::expect_used,
+                                reason = "batch loop stops before exceeding the address-family UDP payload limit"
+                            )]
                             let header = encoder
                                 .header(source, destination, size, total)
                                 .expect("validated UDP aggregate");

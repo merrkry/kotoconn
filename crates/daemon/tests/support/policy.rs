@@ -1,5 +1,10 @@
 // Policy sources for daemon tests.
-#![allow(dead_code)]
+#![allow(
+    clippy::allow_attributes,
+    dead_code,
+    reason = "shared test support module"
+)]
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
 
 use std::path::{Path, PathBuf};
 

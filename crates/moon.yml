@@ -10,6 +10,8 @@ fileGroups:
     - /mise.toml
     - /Cargo.toml
     - /Cargo.lock
+    - /clippy.toml
+    - /deny.toml
     - /tools/rust.py
     - /tools/cronet.py
     - /tools/fetch.py
@@ -58,9 +60,18 @@ tasks:
     command: uv run --no-project python tools/rust.py test --workspace --locked
     options:
       mutex: cargo
+  check-deps:
+    inputs:
+      - /mise.toml
+      - /Cargo.toml
+      - /Cargo.lock
+      - /deny.toml
+      - /crates/**/Cargo.toml
+      - /crates/**/*.rs
+    command: sh -c 'cargo deny check bans licenses sources && cargo machete --with-metadata crates'
   check:
     inputs: ["@group(rust_toolchain)", "@group(sources)"]
-    deps: [check-format, lint, test]
+    deps: [check-format, check-deps, lint, test]
   build:
     inputs: ["@group(rust_toolchain)", "@group(sources)"]
     command: uv run --no-project python tools/rust.py zigbuild --workspace --locked

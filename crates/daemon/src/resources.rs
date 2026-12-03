@@ -629,7 +629,10 @@ impl Manager {
                     // so its `deadline` sender cannot be dropped.
                     unreachable!("the lifetime owns the deadline")
                 });
-            // SAFETY: wait_for returned a value that its predicate accepted.
+            #[expect(
+                clippy::expect_used,
+                reason = "wait_for returned a value accepted by Option::is_some"
+            )]
             tokio::time::sleep_until(deadline.expect("deadline is set")).await;
         };
         tokio::select! {
@@ -799,7 +802,10 @@ impl kotoconn_script::Resources for Manager {
         &self,
         config: ResourceConfig,
     ) -> kotoconn_script::NativeFuture<std::result::Result<ResourceId, String>> {
-        // SAFETY: the policy runtime holds this manager through an Arc.
+        #[expect(
+            clippy::expect_used,
+            reason = "policy runtime holds this manager through an Arc"
+        )]
         let this = self.this.upgrade().expect("manager is shared");
         Box::pin(
             async move {
@@ -845,7 +851,10 @@ impl kotoconn_script::Resources for Manager {
         outbound: OutboundId,
         probe: Probe,
     ) -> kotoconn_script::NativeFuture<std::result::Result<ProbeResult, String>> {
-        // SAFETY: the policy runtime holds this manager through an Arc.
+        #[expect(
+            clippy::expect_used,
+            reason = "policy runtime holds this manager through an Arc"
+        )]
         let this = self.this.upgrade().expect("manager is shared");
         Box::pin(async move {
             this.probe(outbound, probe)
@@ -859,7 +868,10 @@ impl kotoconn_script::Resources for Manager {
         service: DnsServiceId,
         request: DnsRequest,
     ) -> kotoconn_script::NativeFuture<std::result::Result<DnsResponse, String>> {
-        // SAFETY: the policy runtime holds this manager through an Arc.
+        #[expect(
+            clippy::expect_used,
+            reason = "policy runtime holds this manager through an Arc"
+        )]
         let this = self.this.upgrade().expect("manager is shared");
         Box::pin(async move {
             this.dns_query(service, request)

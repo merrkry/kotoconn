@@ -3,7 +3,7 @@ use crate::frame::{self, Command};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use md5::{Digest, Md5};
-use rand::Rng;
+use rand::RngExt;
 use std::{
     collections::HashMap,
     fmt::Write as _,
@@ -26,7 +26,10 @@ const MAX_SEGMENTS_PER_PACKET: usize = 32;
 const MAX_PACKET_PADDING_BYTES: usize = 65_535;
 
 static DEFAULT_SCHEME: LazyLock<PaddingScheme> = LazyLock::new(|| {
-    // SAFETY: The reference default scheme is a valid constant.
+    #[expect(
+        clippy::expect_used,
+        reason = "DEFAULT is a valid compile-time padding scheme constant"
+    )]
     PaddingScheme::parse(DEFAULT.as_bytes()).expect("default padding scheme")
 });
 
@@ -102,7 +105,7 @@ impl PaddingScheme {
 
         let mut md5 = String::with_capacity(32);
         for byte in Md5::digest(raw) {
-            // SAFETY: Formatting into a String cannot fail.
+            #[expect(clippy::expect_used, reason = "formatting into a String is infallible")]
             write!(md5, "{byte:02x}").expect("hex digest");
         }
         Ok(Self(Arc::new(Inner {

@@ -183,7 +183,10 @@ pub(crate) struct DnsRecord {
 declared!(DnsRecord, cfg => {
     let names = NAME_TYPES
         .map(|record_type| {
-            // SAFETY: every name-valued type is a named hickory record type.
+            #[expect(
+                clippy::expect_used,
+                reason = "every name-valued type in NAME_TYPES is a named hickory record type"
+            )]
             let name = RecordType(record_type).known_name().expect("named record type");
             format!("\"{name}\"")
         })

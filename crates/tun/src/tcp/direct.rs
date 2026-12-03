@@ -249,8 +249,10 @@ impl State {
 
             let mut remaining = count;
             while remaining > 0 {
-                // SAFETY: AsyncWrite accepted a prefix of the offered vectors.
-                // The queue retains that prefix until this accounting completes.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "AsyncWrite accepted a prefix of the offered vectors still held in upload"
+                )]
                 let front = self.upload.front_mut().expect("accepted upload block");
                 let consumed = remaining.min(front.len());
                 front.advance(consumed);

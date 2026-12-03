@@ -1,3 +1,5 @@
+#![expect(clippy::unwrap_used, reason = "integration test helpers")]
+
 use kotoconn_config::{DirectOutboundConfig, OutboundProtocol, TransportProtocol};
 use kotoconn_outbounds::{Outbound, System, SystemResolver};
 use kotoconn_protocol::*;

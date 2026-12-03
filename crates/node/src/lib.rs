@@ -36,7 +36,6 @@ mod ffi {
         pub fn kotoconn_node_stop_new() -> *mut Stop;
         pub fn kotoconn_node_stop_free(stop: *mut Stop);
         pub fn kotoconn_node_stop_request(stop: *mut Stop);
-        #[allow(clippy::too_many_arguments)]
         pub fn kotoconn_node_run(
             argv: *const *const c_char,
             argc: usize,
@@ -64,7 +63,10 @@ impl Stop {
     pub fn new() -> Self {
         // SAFETY: allocation has no preconditions.
         let stop = unsafe { ffi::kotoconn_node_stop_new() };
-        // SAFETY: `new` aborts the process instead of returning null when allocation fails.
+        #[expect(
+            clippy::expect_used,
+            reason = "kotoconn_node_stop_new allocates with operator new and aborts on OOM"
+        )]
         Self(NonNull::new(stop).expect("the shim allocates with operator new"))
     }
 

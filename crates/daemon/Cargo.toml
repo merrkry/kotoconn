@@ -21,7 +21,6 @@ tracing.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true
-fast-socks5.workspace = true
 hickory-proto.workspace = true
 rcgen.workspace = true
 serde_json.workspace = true
@@ -29,3 +28,6 @@ shadowsocks.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }
 tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+
+[lints]
+workspace = true

@@ -187,8 +187,12 @@ async fn write_batch<W: AsyncWrite + Unpin>(
     for write in batch.iter() {
         match write {
             Write::Push { data, .. } => {
-                // SAFETY: The loop above stored one header per Push, in order, and batch.len() <= MAX_WRITE_BATCH.
-                slices[slice_count] = IoSlice::new(header_iter.next().expect("PSH header"));
+                #[expect(
+                    clippy::expect_used,
+                    reason = "the loop above stored one header per Push in order"
+                )]
+                let header = header_iter.next().expect("PSH header");
+                slices[slice_count] = IoSlice::new(header);
                 slices[slice_count + 1] = IoSlice::new(data);
                 slice_count += 2;
             }

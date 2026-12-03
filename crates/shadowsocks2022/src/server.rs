@@ -29,9 +29,14 @@ impl p::Server for Server {
     ) -> BoxFuture<'_, Result<BoundServer>> {
         Box::pin(async move {
             let (local_addr, listener, socket) = bind_tcp_udp(address, true, true).await?;
-            // SAFETY: bind_tcp_udp was called with both tcp=true and udp=true.
-            let listener = listener.expect("bound TCP listener");
-            let socket = socket.expect("bound UDP socket");
+            #[expect(
+                clippy::expect_used,
+                reason = "bind_tcp_udp was called with tcp=true and udp=true"
+            )]
+            let (listener, socket) = (
+                listener.expect("bound TCP listener"),
+                socket.expect("bound UDP socket"),
+            );
             let crypto = self.crypto.clone();
             Ok(BoundServer {
                 local_addr,
@@ -400,7 +405,10 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                     continue;
                 }
 
-                // SAFETY: `contains_key(&id)` was verified above.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "contains_key(&id) was verified above"
+                )]
                 let association = associations.get_mut(&id).expect("existing association");
                 let needs_session = association
                     .session
@@ -432,7 +440,10 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                 }
 
                 let mut destination = Some(destination);
-                // SAFETY: `association.session` was ensured `Some` above.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "association.session was ensured Some above and destination is consumed once"
+                )]
                 let first = match association
                     .session
                     .as_ref()
@@ -441,7 +452,6 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                     .try_reserve(n)
                 {
                     Ok(permit) => {
-                        // SAFETY: `destination` was initialized `Some` above and is consumed once.
                         permit.send(Packet {
                             target: from_address(destination.take().expect("destination")),
                             payload: pool.copy(&buffer[..n]),
@@ -467,7 +477,10 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                         };
                         let ok = match session.tx.try_reserve(n) {
                             Ok(permit) => {
-                                // SAFETY: `first` returned `Err`, so `destination` is still `Some`.
+                                #[expect(
+                                    clippy::expect_used,
+                                    reason = "first returned Err so destination is still Some"
+                                )]
                                 permit.send(Packet {
                                     target: from_address(destination.take().expect("destination")),
                                     payload: pool.copy(&buffer[..n]),

@@ -44,7 +44,6 @@ impl Callback {
     type = "(input: Input) => Output | Promise<Output>",
     bound = "Input: TS, Output: TS"
 )]
-#[allow(dead_code)]
 pub(crate) struct Handler<Input, Output>(PhantomData<fn(Input) -> Output>);
 
 /// Binds a policy handler type to its JS argument and return types so runtime

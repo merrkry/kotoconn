@@ -158,9 +158,11 @@ impl Worker {
             );
         }
 
-        // SAFETY: The flow was found or inserted above. Only
-        // dispatch mutates this map; tasks only send completions.
         debug_assert!(self.udp.contains_key(&flow));
+        #[expect(
+            clippy::expect_used,
+            reason = "flow was found or inserted above and only dispatch mutates self.udp"
+        )]
         let entry = self.udp.get_mut(&flow).expect("admitted UDP flow");
         let segment = frame
             .and_then(|frame| frame.udp_segment_size)
@@ -184,8 +186,10 @@ impl Worker {
                 }
                 continue;
             }
-            // SAFETY: Only this worker installs direct I/O and removes
-            // its old queue. The direct branch above handles that state.
+            #[expect(
+                clippy::expect_used,
+                reason = "direct branch above handles direct I/O; queued flows always retain packets"
+            )]
             let packets = entry.packets.as_ref().expect("queued UDP transport");
             let Ok(permit) = packets.try_reserve(payload.len()) else {
                 self.stats.capacity_drops += 1;
@@ -226,7 +230,10 @@ pub(super) async fn udp_replies(
                     break;
                 }
                 bytes += next.payload.len() + 48;
-                // SAFETY: peek found this packet in the local receive batch.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "peek found this packet in the local receive batch"
+                )]
                 payload.push(pending.next().expect("peeked UDP reply").payload);
             }
             // Only this association waits for output capacity; shared ingress

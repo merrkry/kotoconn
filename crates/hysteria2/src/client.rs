@@ -147,7 +147,9 @@ impl Client {
                 loop {
                     let requests = {
                         let mut slot = self.requests.lock();
-                        if slot.as_ref().is_none_or(|sender| sender.is_closed()) {
+                        if let Some(sender) = slot.as_ref().filter(|sender| !sender.is_closed()) {
+                            sender.clone()
+                        } else {
                             let (sender, receive) = mpsc::channel(64);
                             let settings = self.settings.clone();
                             let scope = self.scope.clone();
@@ -156,10 +158,8 @@ impl Client {
                             self.scope.spawn(async move {
                                 manage(settings, receive, scope, draining, idle_timeout).await
                             })?;
-                            *slot = Some(sender);
+                            slot.insert(sender).clone()
                         }
-                        // SAFETY: The slot was initialized above under this same lock.
-                        slot.as_ref().expect("Hysteria manager").clone()
                     };
                     let (reply, receive) = oneshot::channel();
                     if requests.send(reply).await.is_err() {

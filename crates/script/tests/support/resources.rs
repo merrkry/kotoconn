@@ -1,5 +1,14 @@
 // A resource manager that records creations instead of starting native resources.
-#![allow(dead_code)]
+#![allow(
+    clippy::allow_attributes,
+    dead_code,
+    reason = "shared test support module"
+)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration test helpers"
+)]
 
 use kotoconn_config::*;
 use kotoconn_script::{NativeFuture, Resources, Script};

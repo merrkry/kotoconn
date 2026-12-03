@@ -344,7 +344,10 @@ pub async fn server(
                     associations.insert(id, association, now);
                 }
 
-                // SAFETY: The single owner inserted or found this ID immediately above.
+                #[expect(
+                    clippy::expect_used,
+                    reason = "this task is the sole map owner and found or inserted this ID above"
+                )]
                 let association = associations.get(&id).expect("UDP association");
                 if association.tx.try_send(packet).is_ok() {
                     associations.touch(&id, now);

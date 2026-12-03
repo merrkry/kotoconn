@@ -14,8 +14,11 @@ kotoconn-protocol.workspace = true
 moka.workspace = true
 parking_lot.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio-util.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+
+[lints]
+workspace = true

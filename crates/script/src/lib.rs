@@ -237,7 +237,10 @@ async fn settled(result: &watch::Receiver<Option<Result<(), Error>>>) -> Result<
         .wait_for(Option::is_some)
         .await
         .map_err(|_| Error("policy thread exited without a result".into()))?;
-    // SAFETY: `wait_for` returns a value that its predicate accepted.
+    #[expect(
+        clippy::expect_used,
+        reason = "wait_for returned a value accepted by Option::is_some"
+    )]
     result.clone().expect("the result was checked")
 }
 

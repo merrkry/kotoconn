@@ -1,7 +1,7 @@
 use anyhow::{Result, bail, ensure};
 use bytes::{Buf, Bytes, BytesMut};
 use kotoconn_protocol::{Endpoint, Packet, authority, pool::Pool};
-use rand::{Rng, distr::Alphanumeric};
+use rand::{RngExt, distr::Alphanumeric};
 use std::{collections::HashMap, net::SocketAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -348,7 +348,10 @@ impl Reassembly {
                 created: now,
             }
         });
-        // SAFETY: decode checked index < count, and an existing entry's count was checked above.
+        #[expect(
+            clippy::expect_used,
+            reason = "decode checked index < count and existing entry count was verified above"
+        )]
         let slot = pending
             .fragments
             .get_mut(part.index as usize)
@@ -368,11 +371,17 @@ impl Reassembly {
             return Ok(None);
         }
 
-        // SAFETY: This task inserted or found the entry above and has exclusive access.
+        #[expect(
+            clippy::expect_used,
+            reason = "this task inserted or found key above and has exclusive access"
+        )]
         let complete = self.remove(&key).expect("complete packet");
         let mut payload = BytesMut::with_capacity(complete.bytes);
         for fragment in complete.fragments {
-            // SAFETY: received counts only previously empty slots; all slots are present.
+            #[expect(
+                clippy::expect_used,
+                reason = "received counts only previously empty slots so all slots are Some"
+            )]
             payload.extend_from_slice(&fragment.expect("complete fragment"));
         }
         Ok(Some((

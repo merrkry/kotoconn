@@ -31,7 +31,10 @@ impl EngineHandle {
     }
 
     pub(crate) fn engine(&self) -> &Engine {
-        // SAFETY: `engine` is only taken in `Drop` or `drop_now` when uniquely owned.
+        #[expect(
+            clippy::expect_used,
+            reason = "engine is only taken in Drop or drop_now when uniquely owned"
+        )]
         self.engine.as_ref().expect("live Cronet engine")
     }
 

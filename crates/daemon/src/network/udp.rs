@@ -38,7 +38,7 @@ pub(super) fn association(
 
     if packets.single_target.is_some() {
         let parts = packets.into_parts();
-        // SAFETY: Checked `is_some()` immediately above.
+        #[expect(clippy::expect_used, reason = "checked is_some() immediately above")]
         let target = parts.single_target.expect("single target checked");
         let span = tracing::info_span!(
             "session",

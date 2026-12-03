@@ -85,8 +85,8 @@ pub fn decode(wire: &[u8]) -> Result<(Endpoint, usize)> {
         }
         IPV6 => {
             ensure!(wire.len() >= 19, "short SOCKS5 IPv6 address");
-            // SAFETY: wire.len() >= 19 was verified above, so wire[1..17] is 16 bytes.
-            let octets: [u8; 16] = wire[1..17].try_into().expect("16-byte IPv6 address");
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&wire[1..17]);
             let ip = Ipv6Addr::from(octets);
             let port = u16::from_be_bytes([wire[17], wire[18]]);
             Ok((
@@ -128,8 +128,8 @@ pub async fn read_with_family(io: &mut (impl AsyncRead + Unpin), family: u8) -> 
         IPV6 => {
             let mut raw = [0u8; 18];
             io.read_exact(&mut raw).await?;
-            // SAFETY: raw has fixed length 18, so raw[..16] is always 16 bytes.
-            let octets: [u8; 16] = raw[..16].try_into().expect("16-byte IPv6 address");
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&raw[..16]);
             Ok(Endpoint::Ip {
                 address: IpAddr::V6(Ipv6Addr::from(octets)),
                 port: u16::from_be_bytes([raw[16], raw[17]]),

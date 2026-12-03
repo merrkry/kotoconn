@@ -87,7 +87,10 @@ impl Blocked {
     fn cost(&self) -> u32 {
         let cost = self.data.len() + std::mem::size_of::<Received>();
         debug_assert!(cost <= RECEIVE_BYTES);
-        // SAFETY: A frame payload is at most 65535 bytes, far below u32::MAX.
+        #[expect(
+            clippy::expect_used,
+            reason = "frame payload is at most 65535 bytes, well below u32::MAX"
+        )]
         u32::try_from(cost).expect("receive cost fits u32")
     }
 }
@@ -243,8 +246,10 @@ impl State {
     }
 
     pub(super) fn deliver(&mut self, credit: OwnedSemaphorePermit) {
-        // SAFETY: Credit is acquired only while a frame is blocked, and only
-        // the run loop, which polls that acquisition, clears it.
+        #[expect(
+            clippy::expect_used,
+            reason = "credit is acquired only while blocked is Some and only this loop clears it"
+        )]
         let blocked = self.blocked.take().expect("blocked frame");
         self.queue(blocked, credit);
     }
@@ -391,13 +396,21 @@ impl Session {
                 _ = stopping.cancelled(), if !ending => ending = true,
                 permit = self.state.control.clone().reserve_owned(), if !self.state.pending_control.is_empty() => {
                     let permit = permit.map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))?;
-                    // SAFETY: Guard ensures `pending_control` is nonempty.
-                    permit.send(self.state.pending_control.pop_front().expect("pending session control"));
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "select guard ensures pending_control is nonempty"
+                    )]
+                    let item = self.state.pending_control.pop_front().expect("pending session control");
+                    permit.send(item);
                 }
                 permit = self.state.writes.clone().reserve_owned(), if !self.state.pending_writes.is_empty() => {
                     let permit = permit.map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))?;
-                    // SAFETY: Guard ensures `pending_writes` is nonempty.
-                    permit.send(self.state.pending_writes.pop_front().expect("pending session write"));
+                    #[expect(
+                        clippy::expect_used,
+                        reason = "select guard ensures pending_writes is nonempty"
+                    )]
+                    let item = self.state.pending_writes.pop_front().expect("pending session write");
+                    permit.send(item);
                     if self.state.pending_writes.is_empty()
                         && let Role::Client(client) = &mut self.role
                     {
@@ -500,7 +513,10 @@ pub(super) async fn blocked_credit(
     let Some(blocked) = blocked else {
         return std::future::pending().await;
     };
-    // SAFETY: The session never closes its own semaphore.
+    #[expect(
+        clippy::expect_used,
+        reason = "the session never closes its own receive credit semaphore"
+    )]
     semaphore
         .clone()
         .acquire_many_owned(blocked.cost())

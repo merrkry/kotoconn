@@ -18,7 +18,10 @@ pub fn transport() -> Arc<TransportConfig> {
     config.datagram_receive_buffer_size(Some(1024 * 1024));
     config.datagram_send_buffer_size(1024 * 1024);
     config.keep_alive_interval(Some(Duration::from_secs(10)));
-    // SAFETY: 30,000 milliseconds is representable by QUIC's 62-bit idle timeout.
+    #[expect(
+        clippy::expect_used,
+        reason = "30 seconds is representable by QUIC's 62-bit idle timeout"
+    )]
     config.max_idle_timeout(Some(
         Duration::from_secs(30)
             .try_into()
