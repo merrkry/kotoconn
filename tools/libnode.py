@@ -38,10 +38,10 @@ LIBNODE = {
     "aarch64": "5666d2513fe32433fbe350656956695d3f358379b37648123456c6dac276927c",
 }
 # The shim source these builds came from, and their digests by architecture.
-SHIM_BUILT_FROM = "2aaeb4360b1474e9"
+SHIM_BUILT_FROM = "c79bacff288b7582"
 SHIM_BUILDS = {
-    "x86_64": "857d0627d694386d0bcfc993dc6326f43c723a51d9f715a307725cd48e19c3fa",
-    "aarch64": "858d1faca093759d7beb691b50a0b1d75fb6754a40c05a9c404c4867061a177a",
+    "x86_64": "6c0b174f17f1b433393424755176393e42c89ba8f317c60ee1d13e0009e4c34c",
+    "aarch64": "cc5b513e301fd628f09c0dad24bb2654ac7af2f804722746865136af0c1b2765",
 }
 
 

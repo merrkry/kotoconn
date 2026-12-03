@@ -88,6 +88,7 @@ struct kotoconn_node_stop {
   std::mutex mutex;
   node::Environment* env = nullptr;
   bool requested = false;
+  bool used = false;
 };
 
 extern "C" {
@@ -125,9 +126,23 @@ EXPORT int kotoconn_node_run(const char* const* argv, size_t argc, const char* b
                       const char* binding_name, napi_addon_register_func binding,
                       int32_t napi_version, kotoconn_node_stop* stop, kotoconn_node_exit on_exit,
                       kotoconn_node_message on_error, void* data) {
+  {
+    std::lock_guard lock(stop->mutex);
+    if (stop->used) {
+      on_error("Node.js stop handle has already been used", data);
+      return -1;
+    }
+    stop->used = true;
+    if (stop->requested) {
+      return -1;
+    }
+  }
+
   std::vector<std::string> args(argv, argv + argc);
   std::vector<std::string> exec_args;
   std::vector<std::string> errors;
+  // Declared before `setup` so the process exit handler's reference outlives FreeEnvironment.
+  bool exit_called = false;
   // Without an inspector per environment, several environments can share the process.
   auto flags = static_cast<node::EnvironmentFlags::Flags>(
       node::EnvironmentFlags::kNoCreateInspector | node::EnvironmentFlags::kNoGlobalSearchPaths |
@@ -147,7 +162,6 @@ EXPORT int kotoconn_node_run(const char* const* argv, size_t argc, const char* b
     v8::HandleScope handle_scope(isolate);
     v8::Context::Scope context_scope(setup->context());
 
-    bool exit_called = false;
     node::AddLinkedBinding(env, binding_name, binding, napi_version);
     node::SetProcessExitHandler(env,
                                 [&exit_called, on_exit, data](node::Environment* env, int code) {

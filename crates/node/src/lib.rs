@@ -101,9 +101,10 @@ pub fn initialize() -> Result<(), Error> {
 }
 
 /// Runs one environment on the calling thread until its event loop ends or `stop`
-/// is requested, and returns the loop's exit code. `args` becomes `process.argv`.
-/// `bootstrap` runs as the main CommonJS script. `process.exit()` stops only this
-/// environment and reports its code to `on_exit`.
+/// is requested, and returns the loop's exit code. Each `Stop` handle can be passed
+/// to `run` at most once. `args` becomes `process.argv`. `bootstrap` runs as the
+/// main CommonJS script. `process.exit()` stops only this environment and reports
+/// its code to `on_exit`.
 pub fn run<F: FnMut(i32)>(
     args: &[String],
     bootstrap: &str,
@@ -243,5 +244,9 @@ mod tests {
             stopped.is_ok(),
             "pre-stopped run should not report error: {stopped:?}"
         );
+
+        let reused = run(&args, "", test_binding(), &stop, |_| {})
+            .expect_err("reusing a Stop handle should fail");
+        assert!(reused.to_string().contains("already been used"), "{reused}");
     }
 }
