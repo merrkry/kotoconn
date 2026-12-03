@@ -56,11 +56,26 @@ export async function subscription(
     return applied;
   };
 
-  const closeOutbound = (outbound: Outbound) => {
+  const trackRetirement = (key: string, waiting: Promise<void>) => {
+    let retirement: Promise<void> | undefined;
+    retirement = (async () => {
+      try {
+        await waiting;
+      } catch (error) {
+        log("warn", `subscription outbound ${key} wait failed: ${String(error)}`);
+      } finally {
+        if (retirement !== undefined) retiring.delete(retirement);
+      }
+    })();
+    retiring.add(retirement);
+  };
+
+  const closeOutbound = (key: string, outbound: Outbound) => {
     try {
       outbound.close();
+      trackRetirement(key, outbound.wait());
     } catch (error) {
-      log("warn", `subscription outbound cleanup failed: ${String(error)}`);
+      log("warn", `subscription outbound ${key} cleanup failed: ${String(error)}`);
     }
   };
 
@@ -77,11 +92,11 @@ export async function subscription(
     const loaded = await options.load(signal);
     if (abortIfStopped()) return;
 
-    const created = new Set<Outbound>();
+    const created = new Map<Outbound, string>();
     const closeCreated = () => {
-      for (const outbound of created) {
+      for (const [outbound, key] of created) {
         created.delete(outbound);
-        closeOutbound(outbound);
+        closeOutbound(key, outbound);
       }
     };
     signal.addEventListener("abort", closeCreated, { once: true });
@@ -95,10 +110,10 @@ export async function subscription(
           try {
             const outbound = await daemon.outbound(config);
             if (signal.aborted) {
-              closeOutbound(outbound);
+              closeOutbound(key, outbound);
               return undefined;
             }
-            created.add(outbound);
+            created.set(outbound, key);
             return [key, outbound];
           } catch (error) {
             log("warn", `subscription outbound ${key} failed: ${String(error)}`);
@@ -135,25 +150,12 @@ export async function subscription(
     initialized = true;
     const drainOptions = options.drain ? { timeout: options.drain } : undefined;
     for (const [key, outbound] of removed) {
-      let waiting: Promise<void>;
       try {
         outbound.drain(drainOptions);
-        waiting = outbound.wait();
+        trackRetirement(key, outbound.wait());
       } catch (error) {
         log("warn", `subscription outbound ${key} could not drain: ${String(error)}`);
-        continue;
       }
-      let retirement: Promise<void> | undefined;
-      retirement = (async () => {
-        try {
-          await waiting;
-        } catch (error) {
-          log("warn", `subscription outbound ${key} wait failed: ${String(error)}`);
-        } finally {
-          if (retirement !== undefined) retiring.delete(retirement);
-        }
-      })();
-      retiring.add(retirement);
     }
   };
 

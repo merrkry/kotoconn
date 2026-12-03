@@ -59,8 +59,7 @@ export async function cell<T>(build: CellBuilder<T>): Promise<Cell<T>> {
     const scope: CellScope = {
       use<R extends DisposableResource>(resource: R): R {
         if (claimed.has(resource)) return resource;
-        claimed.add(resource);
-        refs.set(resource, (refs.get(resource) ?? 0) + 1);
+        // Register disposal before mutating `refs` so a disposed stack throws cleanly without leaking a count.
         stack.defer(async () => {
           const remaining = (refs.get(resource) ?? 1) - 1;
           if (remaining <= 0) {
@@ -70,6 +69,8 @@ export async function cell<T>(build: CellBuilder<T>): Promise<Cell<T>> {
             refs.set(resource, remaining);
           }
         });
+        claimed.add(resource);
+        refs.set(resource, (refs.get(resource) ?? 0) + 1);
         return resource;
       },
       adopt<R>(value: R, onDispose: (value: R) => void | PromiseLike<void>): R {

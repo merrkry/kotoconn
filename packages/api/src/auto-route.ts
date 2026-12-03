@@ -136,14 +136,26 @@ export async function autoRoute(options: AutoRouteOptions): Promise<AutoRoute> {
   let closed: Promise<void> | undefined;
   const close = () => {
     closed ??= (async () => {
-      try {
-        if (options.drainFirst ?? true) {
+      let drainError: unknown;
+      let hasDrainError = false;
+      if (options.drainFirst ?? true) {
+        try {
           options.inbound.drain({ timeout: options.drain ?? { seconds: 5 } });
           await options.inbound.wait();
+        } catch (error) {
+          drainError = error;
+          hasDrainError = true;
         }
-      } finally {
-        await remove();
       }
+      try {
+        await remove();
+      } catch (removeError) {
+        if (hasDrainError) {
+          throw new SuppressedError(removeError, drainError, "autoRoute cleanup failed");
+        }
+        throw removeError;
+      }
+      if (hasDrainError) throw drainError;
     })();
     return closed;
   };

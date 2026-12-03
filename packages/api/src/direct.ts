@@ -58,7 +58,7 @@ export function directPassthrough(
     return (flow) => {
       if (flow.protocol === "udp") {
         // The host direct carrier needs an IP, and UDP routing cannot rewrite targets.
-        return flow.destination.ip ? routeUdp(outbound) : reject();
+        return flow.destination.domain === undefined ? routeUdp(outbound) : reject();
       }
       const domain = flow.destination.domain;
       if (domain) {

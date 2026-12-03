@@ -3,7 +3,7 @@ import type { Daemon, Endpoint, Outbound } from "@kotoconn/bindings";
 import { durationMilliseconds, sleep } from "./duration.js";
 
 /** Measures one outbound, resolving to its latency or rejecting when unhealthy. */
-export type HealthCheck = (outbound: Outbound) => Promise<Temporal.Duration>;
+export type HealthCheck = (outbound: Outbound, signal?: AbortSignal) => Promise<Temporal.Duration>;
 
 export interface HttpCheckOptions {
   /** The HTTP server, reached through the probed outbound. */
@@ -28,7 +28,10 @@ export function httpCheck(daemon: Daemon, options: HttpCheckOptions): HealthChec
     `HEAD ${options.path ?? "/generate_204"} HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`,
   );
 
-  return async (outbound) => {
+  return async (outbound, signal) => {
+    if (signal?.aborted) {
+      throw signal.reason ?? new Error("health check aborted");
+    }
     const result = await daemon.probe(outbound, {
       target: options.target,
       request,
@@ -108,7 +111,7 @@ export interface FastestOptions extends CheckedGroupOptions {
 
 /** Uses the member with the lowest checked latency; until a round finds one, the first. */
 export function fastest(options: FastestOptions): CheckedGroup {
-  const tolerance = options.tolerance ? durationMilliseconds(options.tolerance) : 0;
+  const tolerance = options.tolerance !== undefined ? durationMilliseconds(options.tolerance) : 0;
   return checked(options, (members, latencies, current) => {
     let best: { member: Outbound; latency: number } | undefined;
     for (const member of members) {
@@ -148,13 +151,27 @@ function checked(
     ? AbortSignal.any([options.signal, stopped.signal])
     : stopped.signal;
   let rounds = 0;
+  let roundController: AbortController | undefined;
+  signal.addEventListener(
+    "abort",
+    () => {
+      roundController?.abort(signal.reason);
+    },
+    { once: true },
+  );
 
   const check = async () => {
     if (signal.aborted) return;
+    roundController?.abort(new Error("health check round superseded"));
+    const controller = new AbortController();
+    roundController = controller;
+    const roundSignal = AbortSignal.any([signal, controller.signal]);
     const round = ++rounds;
     const checked = members;
     // A check that throws instead of rejecting fails only its own member.
-    const results = await Promise.allSettled(checked.map(async (member) => options.check(member)));
+    const results = await Promise.allSettled(
+      checked.map(async (member) => options.check(member, roundSignal)),
+    );
     // A later round, an update, or closing makes these measurements stale.
     if (signal.aborted || round !== rounds || checked !== members) return;
 
@@ -173,9 +190,15 @@ function checked(
   };
 
   (async () => {
-    while (!signal.aborted) {
+    // Defer the initial round by one microtask so an immediate explicit `check()`
+    // does not launch a second overlapping probe round.
+    await Promise.resolve();
+    if (!signal.aborted && rounds === 0) {
       await check();
+    }
+    while (!signal.aborted) {
       await sleep(intervalMs, signal);
+      await check();
     }
   })().catch((error) => {
     // Closing the group or aborting `signal` ends the check loop.
