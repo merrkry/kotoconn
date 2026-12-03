@@ -464,8 +464,8 @@ async fn proxy_configuration_preserves_native_targets_and_optional_fields() {
             const resolveServer = () => [];
             let previous = k.hostNetwork({mark: 0xffffffff, interface: 'eth0'});
             for (const protocol of [
-                k.hysteria2Outbound({server, password: 'secret', serverName: 'server.invalid',
-                    caCertificate: 'CA', obfsPassword: 'obfs'}),
+                k.hysteria2Outbound({server, password: 'secret',
+                    tls: {serverName: 'server.invalid', certificate: 'CA'}, obfsPassword: 'obfs'}),
                 k.shadowsocks2022Outbound({server, password: 'secret'}),
                 k.socks5Outbound({server}),
             ]) {
@@ -475,7 +475,7 @@ async fn proxy_configuration_preserves_native_targets_and_optional_fields() {
                 implementation: k.directInbound({listen: {address: k.ip('::1'), port: 10000},
                     target: k.ipEndpoint(k.ip('2001:db8::1'), 443)}),
                 route: flow => k.route(previous, flow.destination),
-                sniff: {timeout: { milliseconds: 300 }}, udpIdleTimeout: { seconds: 1 },
+                sniff: {timeout: { milliseconds: 300 }, protocols: ['tls', 'quic']}, udpIdleTimeout: { seconds: 1 },
             });
             await daemon.serve();
         }
@@ -490,8 +490,10 @@ async fn proxy_configuration_preserves_native_targets_and_optional_fields() {
         OutboundProtocol::Hysteria2(Hysteria2OutboundConfig {
             server: server.clone(),
             password: "secret".into(),
-            server_name: Some("server.invalid".into()),
-            ca_certificate: Some("CA".into()),
+            tls: Some(TlsClientConfig {
+                server_name: Some("server.invalid".into()),
+                certificate: Some("CA".into()),
+            }),
             obfs_password: Some("obfs".into()),
         }),
         OutboundProtocol::Shadowsocks2022(Shadowsocks2022OutboundConfig {
@@ -525,8 +527,11 @@ async fn proxy_configuration_preserves_native_targets_and_optional_fields() {
     };
     assert_eq!(inbound.udp_idle_timeout, Duration::from_millis(1000));
     assert_eq!(
-        inbound.sniff.as_ref().unwrap().timeout,
-        Duration::from_millis(300)
+        inbound.sniff,
+        Some(SniffConfig {
+            timeout: Duration::from_millis(300),
+            protocols: Some(vec![SniffProtocol::Tls, SniffProtocol::Quic]),
+        })
     );
     assert_eq!(
         inbound.implementation,
@@ -627,6 +632,12 @@ async fn dns_helpers_create_services_and_validate_cache_options() {
             const options = {outbound, upstream: {protocol: 'tcp', server: {address: k.ip('192.0.2.53'), port: 53}}};
             const service = await dnsService(daemon, options);
             const uncached = await dnsService(daemon, {...options, cache: false, timeout: { milliseconds: 1234 }});
+            if (!service.equals(service) || !service.equals(service.ref) || !service.ref.equals(service.ref)) {
+                throw Error('dnsService identity mismatch');
+            }
+            if (service.equals(uncached) || service.equals(uncached.ref)) {
+                throw Error('distinct dnsServices compared equal');
+            }
             for (const capacity of [0, -1, 1.5, 4294967296, NaN, Infinity]) {
                 let rejected = false;
                 try { await dnsService(daemon, {...options, cache: {capacity}}); } catch (error) {
@@ -634,6 +645,18 @@ async fn dns_helpers_create_services_and_validate_cache_options() {
                 }
                 if (!rejected) throw Error('accepted invalid capacity');
             }
+            let invalidProtocol = false;
+            try {
+                await daemon.dnsService({
+                    outbound,
+                    upstream: {protocol: 'doh', server: {address: k.ip('192.0.2.53'), port: 443}},
+                    cacheCapacity: 0,
+                    timeout: { seconds: 1 },
+                });
+            } catch (error) {
+                invalidProtocol = String(error).includes('protocol');
+            }
+            if (!invalidProtocol) throw Error('accepted unknown DNS upstream protocol');
             await daemon.dnsListener({listen: {address: k.ip('127.0.0.1'), port: 1053}, protocols: ['udp', 'tcp'], answer: service.handler});
             uncached.drain({timeout: { milliseconds: 10 }});
             service.close();
@@ -968,8 +991,11 @@ async fn temporal_durations_are_validated_and_converted() {
         panic!("expected an inbound");
     };
     assert_eq!(
-        inbound.sniff.as_ref().unwrap().timeout,
-        Duration::from_millis(300)
+        inbound.sniff,
+        Some(kotoconn_config::SniffConfig {
+            timeout: Duration::from_millis(300),
+            protocols: None,
+        })
     );
     assert_eq!(
         inbound.udp_idle_timeout,

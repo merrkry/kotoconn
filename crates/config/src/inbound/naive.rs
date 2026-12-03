@@ -1,4 +1,4 @@
-/// TLS HTTP/2 Naive listener with a PEM certificate chain and private key.
+/// TLS HTTP/2 Naive listener.
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
 #[ts(rename_all = "camelCase")]
 pub struct NaiveInboundConfig {
@@ -6,6 +6,5 @@ pub struct NaiveInboundConfig {
     pub listen: std::net::SocketAddr,
     pub username: String,
     pub password: String,
-    pub certificate: String,
-    pub private_key: String,
+    pub tls: crate::TlsServerConfig,
 }

@@ -85,8 +85,9 @@ export default async function (daemon) {
 const listenPort: number = await Promise.resolve(1080);
 """
     if naive is not None:
-        shared = {key: value for key, value in naive.items() if key != "private_key"}
-        source += f"const naive = {json.dumps(shared)};\n"
+        auth = {"username": naive["username"], "password": naive["password"]}
+        source += f"const naiveAuth = {json.dumps(auth)};\n"
+        source += f"const naiveCert = {json.dumps(naive['certificate'])};\n"
 
     previous = "k.hostNetwork({})"
     for index, hop in enumerate(chain):
@@ -101,7 +102,8 @@ const listenPort: number = await Promise.resolve(1080);
                 config += f", password: '{KEY}'"
             if kind == "naive":
                 config += (
-                    f", ...naive, serverName: 'proxy.test', quic: {str(quic).lower()}"
+                    ", ...naiveAuth, tls: {serverName: 'proxy.test', "
+                    f"certificate: naiveCert}}, quic: {str(quic).lower()}"
                 )
             config += hysteria2.policy_options(
                 kind, outbound=True, obfuscated=obfuscated
@@ -117,7 +119,10 @@ const listenPort: number = await Promise.resolve(1080);
     if inbound == "shadowsocks2022":
         extra += f", password: '{KEY}'"
     elif inbound == "naive" and naive is not None:
-        extra = f", ...naive, privateKey: {json.dumps(naive['private_key'])}"
+        extra = (
+            ", ...naiveAuth, tls: {certificate: naiveCert, "
+            f"privateKey: {json.dumps(naive['private_key'])}}}"
+        )
     source += f"""const routing = async flow => {{
     {"if (flow.destination.port === 9002) return k.reject();" if rewrite else ""}
     const target = await destination(flow.destination);

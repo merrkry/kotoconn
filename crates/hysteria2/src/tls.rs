@@ -45,7 +45,10 @@ pub fn client(options: &Hysteria2OutboundConfig) -> Result<quinn::ClientConfig> 
     validate(&options.password, options.obfs_password.as_deref())?;
 
     let tls = tls::client_config(
-        options.ca_certificate.as_deref(),
+        options
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.certificate.as_deref()),
         Some(&[&rustls::version::TLS13]),
         &[b"h3"],
     )?;
@@ -59,8 +62,8 @@ pub fn server(options: &Hysteria2InboundConfig) -> Result<quinn::ServerConfig> {
     validate(&options.password, options.obfs_password.as_deref())?;
 
     let tls = tls::server_config(
-        &options.certificate,
-        &options.private_key,
+        &options.tls.certificate,
+        &options.tls.private_key,
         Some(&[&rustls::version::TLS13]),
         &[b"h3"],
     )?;

@@ -164,10 +164,10 @@ impl Fixture {
                 port: bound.local_addr.port(),
             },
             password: "secret".into(),
-            tls: TlsClientConfig {
+            tls: Some(TlsClientConfig {
                 server_name: None,
                 certificate: Some(certificate),
-            },
+            }),
             idle_session_timeout: None,
         };
         scope.spawn(bound.run)?;
@@ -195,7 +195,7 @@ impl Fixture {
     }
 
     async fn raw(&self) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
-        let (tls, name) = tls::client(&self.options.tls, &self.options.server)?;
+        let (tls, name) = tls::client(self.options.tls.as_ref(), &self.options.server)?;
         let tcp = TcpStream::connect(("127.0.0.1", self.options.server.port())).await?;
         let mut stream = tls.connect(name, tcp).await?;
         wire::send_authentication(
@@ -303,8 +303,8 @@ async fn rejects_wrong_password_untrusted_certificate_and_wrong_name() -> Result
             let mut options = fixture.options.clone();
             match kind {
                 "password" => options.password = "wrong".into(),
-                "certificate" => options.tls.certificate = None,
-                _ => options.tls.server_name = Some("wrong.invalid".into()),
+                "certificate" => options.tls.as_mut().unwrap().certificate = None,
+                _ => options.tls.as_mut().unwrap().server_name = Some("wrong.invalid".into()),
             }
             let client = Client::new(&options, fixture.network.clone(), fixture.network.clone())?;
             let opened = p::OutboundAdapter::tcp(

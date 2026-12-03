@@ -77,8 +77,30 @@ macro_rules! policy_binding {
     };
 }
 
+/// A JS array decoded into a `Vec<T>`, declared as `readonly T[]` in TypeScript.
+pub(crate) struct ReadonlyVec<T>(pub Vec<T>);
+
+impl<T: FromJs> FromJs for ReadonlyVec<T> {
+    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        Vec::<T>::from_js(env, value).map(Self)
+    }
+}
+
+impl<T: TS> TS for ReadonlyVec<T> {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+
+    fn name(cfg: &ts_rs::Config) -> String {
+        format!("readonly {}[]", T::name(cfg))
+    }
+
+    fn inline(cfg: &ts_rs::Config) -> String {
+        Self::name(cfg)
+    }
+}
+
 policy_binding!(config::RoutePolicy, config::SessionInfo => config::RouteDecision);
-policy_binding!(config::ResolvePolicy, String => Vec<IpAddr>);
+policy_binding!(config::ResolvePolicy, String => ReadonlyVec<IpAddr>);
 policy_binding!(config::DnsPolicy, dns::Request => config::DnsHandlerResult);
 
 pub(crate) fn policy_declarations(cfg: &ts_rs::Config) -> Vec<String> {

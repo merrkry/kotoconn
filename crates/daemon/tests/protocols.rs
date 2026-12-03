@@ -29,8 +29,10 @@ fn outbound(kind: &str, server: Endpoint) -> OutboundProtocol {
         "hysteria2" => OutboundProtocol::Hysteria2(Hysteria2OutboundConfig {
             server,
             password: KEY.into(),
-            server_name: Some("localhost".into()),
-            ca_certificate: Some(hysteria_certificate().cert.pem()),
+            tls: Some(TlsClientConfig {
+                server_name: Some("localhost".into()),
+                certificate: Some(hysteria_certificate().cert.pem()),
+            }),
             obfs_password: Some("salamander-test".into()),
         }),
         "http" => OutboundProtocol::Http(HttpOutboundConfig { server }),
@@ -60,7 +62,7 @@ async fn daemon_with_idle(idle: u32) -> Result<Daemon> {
                 return flow.protocol === 'udp' ? k.routeUdp(direct) : k.route(direct, flow.destination);
             }};
             const listen = {{ address: k.ip('127.0.0.1'), port: 0 }};
-            for (const implementation of [k.httpInbound({{listen}}), k.socks5Inbound({{listen}}), k.shadowsocks2022Inbound({{listen, password: '{KEY}'}}), k.hysteria2Inbound({{listen, password: '{KEY}', certificate: {certificate:?}, privateKey: {private_key:?}, obfsPassword: 'salamander-test'}})]) {{
+            for (const implementation of [k.httpInbound({{listen}}), k.socks5Inbound({{listen}}), k.shadowsocks2022Inbound({{listen, password: '{KEY}'}}), k.hysteria2Inbound({{listen, password: '{KEY}', tls: {{certificate: {certificate:?}, privateKey: {private_key:?}}}, obfsPassword: 'salamander-test'}})]) {{
                 inbounds.push(await daemon.inbound({{ implementation, route: routing, udpIdleTimeout: {{ milliseconds: {idle} }} }}));
             }}
             await daemon.serve();
@@ -901,8 +903,8 @@ async fn hysteria_rejects_bad_credentials_certificates_and_tcp_only_carriers() -
             let mut options = options.clone();
             match failure {
                 "password" => options.password = "wrong".into(),
-                "name" => options.server_name = Some("wrong.example".into()),
-                "ca" => options.ca_certificate = None,
+                "name" => options.tls.as_mut().unwrap().server_name = Some("wrong.example".into()),
+                "ca" => options.tls.as_mut().unwrap().certificate = None,
                 _ => unreachable!(),
             }
             let client = kotoconn_outbounds::hysteria2::Client::new(

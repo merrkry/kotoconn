@@ -8,6 +8,8 @@ hysteria2Outbound({
 hysteria2Inbound({
   listen: { address: ip("127.0.0.1"), port: 443 },
   password: "password",
-  certificate: "certificate PEM",
-  privateKey: "private key PEM",
+  tls: {
+    certificate: "certificate PEM",
+    privateKey: "private key PEM",
+  },
 });

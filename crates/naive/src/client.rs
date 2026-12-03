@@ -35,17 +35,16 @@ impl Client {
             options.server.port() != 0,
             "Naive proxy requires a nonzero port"
         );
-        let host = options
-            .server_name
-            .unwrap_or_else(|| match &options.server {
-                Endpoint::Ip { address, .. } => address.to_string(),
-                Endpoint::Domain { name, .. } => name.clone(),
-            });
+        let tls = options.tls.unwrap_or_default();
+        let host = tls.server_name.unwrap_or_else(|| match &options.server {
+            Endpoint::Ip { address, .. } => address.to_string(),
+            Endpoint::Domain { name, .. } => name.clone(),
+        });
         ensure!(
             valid_hostname(&host) || host.parse::<IpAddr>().is_ok(),
             "invalid Naive TLS server name"
         );
-        if let Some(certificate) = &options.certificate {
+        if let Some(certificate) = &tls.certificate {
             ensure!(
                 !certificate.is_empty() && !certificate.contains('\0'),
                 "invalid Naive PEM certificate"
@@ -65,7 +64,7 @@ impl Client {
             host,
             url,
             authorization: authorization(&options.username, &options.password)?,
-            certificate: options.certificate,
+            certificate: tls.certificate,
             quic: options.quic.unwrap_or(false),
         })
     }

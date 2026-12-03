@@ -6,10 +6,109 @@ use crate::{
 use kotoconn_config as config;
 use ts_rs::TS;
 
+/// Adds `readonly` modifiers to every top-level property inside `{ ... }` object
+/// type literals produced by `ts-rs` so plain data and config types match native classes.
+fn readonly_object_fields(decl: &str) -> String {
+    let bytes = decl.as_bytes();
+    let mut out = String::with_capacity(decl.len() + 64);
+    let mut i = 0;
+    let mut brace_depth = 0usize;
+    let mut nested_depth = 0usize;
+    let mut expect_field = false;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let ch = decl[i..].chars().next().unwrap_or('\0');
+        let ch_len = ch.len_utf8();
+
+        if in_string {
+            out.push(ch);
+            if ch == '\\' && i + ch_len < bytes.len() {
+                let next = decl[i + ch_len..].chars().next().unwrap_or('\0');
+                out.push(next);
+                i += ch_len + next.len_utf8();
+                continue;
+            }
+            if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+
+        // Preserve block comments verbatim without disturbing `expect_field`.
+        if decl[i..].starts_with("/*") {
+            let end = decl[i + 2..]
+                .find("*/")
+                .map(|offset| i + 2 + offset + 2)
+                .unwrap_or(bytes.len());
+            out.push_str(&decl[i..end]);
+            i = end;
+            continue;
+        }
+
+        if brace_depth == 1 && nested_depth == 0 && expect_field {
+            if ch.is_whitespace() {
+                out.push(ch);
+                i += ch_len;
+                continue;
+            }
+            expect_field = false;
+            if ch != '}' && !decl[i..].starts_with("readonly ") {
+                out.push_str("readonly ");
+            }
+        }
+
+        match ch {
+            '"' => {
+                in_string = true;
+                out.push(ch);
+            }
+            '{' => {
+                brace_depth += 1;
+                if brace_depth == 1 && nested_depth == 0 {
+                    expect_field = true;
+                }
+                out.push(ch);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                if brace_depth == 0 {
+                    expect_field = false;
+                }
+                out.push(ch);
+            }
+            '<' | '(' | '[' => {
+                nested_depth += 1;
+                out.push(ch);
+            }
+            '>' | ')' | ']' => {
+                nested_depth = nested_depth.saturating_sub(1);
+                out.push(ch);
+            }
+            ',' | ';' if brace_depth == 1 && nested_depth == 0 => {
+                expect_field = true;
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+        i += ch_len;
+    }
+
+    out
+}
+
 pub(crate) fn declarations() -> String {
     let cfg = ts_rs::Config::default();
     let mut declarations = native::class_declarations(&cfg);
-    declarations.extend(data::object_declarations(&cfg));
+    declarations.extend(
+        data::object_declarations(&cfg)
+            .into_iter()
+            .map(|decl| readonly_object_fields(&decl)),
+    );
+    declarations.push(readonly_object_fields(&config::DnsUpstreamConfig::decl(
+        &cfg,
+    )));
     declarations.extend(handler::policy_declarations(&cfg));
     declarations.extend([
         RecordType::decl(&cfg),
@@ -132,6 +231,14 @@ mod tests {
                 ts_fields, js_fields,
                 "field mismatch for {name} in:\n{decl}"
             );
+            let rendered = readonly_object_fields(&decl);
+            for field in &js_fields {
+                assert!(
+                    rendered.contains(&format!("readonly {field}:"))
+                        || rendered.contains(&format!("readonly {field}?:")),
+                    "missing readonly modifier on {name}.{field} in:\n{rendered}"
+                );
+            }
             if input_only {
                 assert!(
                     !decl.contains("| null"),
@@ -139,6 +246,13 @@ mod tests {
                 );
             }
         }
+        let generated = declarations();
+        assert!(
+            !generated.contains("Array<"),
+            "generated declarations must use readonly arrays:\n{generated}"
+        );
+        assert!(generated.contains("readonly \"protocol\": \"udp\", readonly server: SocketAddr"));
+        assert!(generated.contains("readonly \"protocol\": \"tcp\", readonly server: SocketAddr"));
     }
 
     #[test]

@@ -6,11 +6,15 @@ use std::sync::Arc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 pub(crate) fn client(
-    options: &TlsClientConfig,
+    options: Option<&TlsClientConfig>,
     server: &Endpoint,
 ) -> Result<(TlsConnector, ServerName<'static>)> {
-    let name = tls::server_name(options.server_name.as_deref(), server)?;
-    let config = tls::client_config(options.certificate.as_deref(), None, &[])?;
+    let name = tls::server_name(options.and_then(|tls| tls.server_name.as_deref()), server)?;
+    let config = tls::client_config(
+        options.and_then(|tls| tls.certificate.as_deref()),
+        None,
+        &[],
+    )?;
     Ok((TlsConnector::from(Arc::new(config)), name))
 }
 

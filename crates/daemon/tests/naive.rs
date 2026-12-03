@@ -57,13 +57,13 @@ async fn shutdown_drains_active_h2_streams_then_closes_idle_pools() -> Result<()
         let certificate = serde_json::to_string(&cert.self_signed(&key)?.pem())?;
         let private_key = serde_json::to_string(&key.serialize_pem())?;
         let server = daemon(
-            format!("k.naiveInbound({{listen, username: 'user', password: 'secret', certificate: {certificate}, privateKey: {private_key}}})"),
+            format!("k.naiveInbound({{listen, username: 'user', password: 'secret', tls: {{certificate: {certificate}, privateKey: {private_key}}}}})"),
             "k.directOutbound()".into(),
         ).await?;
         let server_port = server.listen_addresses().values().next().unwrap().port();
         let client = daemon(
             "k.socks5Inbound({listen})".into(),
-            format!("k.naiveOutbound({{server: k.ipEndpoint(k.ip('127.0.0.1'), {server_port}), serverName: 'proxy.test', username: 'user', password: 'secret', certificate: {certificate}}})"),
+            format!("k.naiveOutbound({{server: k.ipEndpoint(k.ip('127.0.0.1'), {server_port}), username: 'user', password: 'secret', tls: {{serverName: 'proxy.test', certificate: {certificate}}}}})"),
         ).await?;
 
         let entry = Outbound::new(

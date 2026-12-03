@@ -68,7 +68,12 @@ pub struct Server {
 
 impl Server {
     pub fn new(options: &NaiveInboundConfig) -> Result<Self> {
-        let tls = tls::server_config(&options.certificate, &options.private_key, None, &[b"h2"])?;
+        let tls = tls::server_config(
+            &options.tls.certificate,
+            &options.tls.private_key,
+            None,
+            &[b"h2"],
+        )?;
 
         Ok(Self {
             tls: TlsAcceptor::from(Arc::new(tls)),
@@ -357,8 +362,10 @@ mod tests {
             listen: "127.0.0.1:0".parse().unwrap(),
             username: "user".into(),
             password: "secret".into(),
-            certificate: certificate.cert.pem(),
-            private_key: certificate.signing_key.serialize_pem(),
+            tls: kotoconn_config::TlsServerConfig {
+                certificate: certificate.cert.pem(),
+                private_key: certificate.signing_key.serialize_pem(),
+            },
         })
         .unwrap();
         let client = tls::client_config(Some(&certificate.cert.pem()), None, &[b"h2"]).unwrap();
