@@ -35,7 +35,7 @@ pub(super) async fn connect(
     };
 
     let mut header = BytesMut::new();
-    address(target).write_to_buf(&mut header);
+    address(target)?.write_to_buf(&mut header);
 
     let padding = rand::random_range(1..=900);
 

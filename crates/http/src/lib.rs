@@ -1,10 +1,11 @@
 //! HTTP/1 CONNECT adapter. HTTP has no datagram carrier capability.
 use anyhow::{Result, bail, ensure};
+use bytes::{Bytes, BytesMut};
 use futures_util::future::BoxFuture;
 use kotoconn_protocol::{self as p, *};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
 };
 
@@ -28,12 +29,11 @@ impl p::OutboundAdapter for Client {
             carrier.require(Capabilities::TCP)?;
             let authority = p::authority::format(&target)?;
 
-            let mut stream = BufReader::new(
-                self.carrier
-                    .tcp_scoped(self.endpoint.target(carrier).await?, scope.clone())
-                    .await?,
-            );
-            with_handshake_timeout(async {
+            let mut stream = self
+                .carrier
+                .tcp_scoped(self.endpoint.target(carrier).await?, scope.clone())
+                .await?;
+            let trailing = with_handshake_timeout(async {
                 stream
                     .write_all(
                         format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n")
@@ -42,16 +42,13 @@ impl p::OutboundAdapter for Client {
                     .await?;
                 stream.flush().await?;
 
-                let header = header(&mut stream).await?;
-                let code = response_code(&header)?;
+                let (head, trailing) = read_header(&mut stream).await?;
+                let code = response_code(&head)?;
                 ensure!((200..300).contains(&code), "CONNECT rejected: {code}");
-                Ok(())
+                Ok(trailing)
             })
             .await?;
-            Ok(p::prefix(
-                stream.buffer().to_vec().into(),
-                stream.into_inner(),
-            ))
+            Ok(p::prefix(trailing, stream))
         })
     }
 
@@ -104,9 +101,8 @@ impl p::Server for Server {
     }
 }
 
-async fn handshake(stream: BoxStream) -> Result<(Endpoint, BoxStream)> {
-    let mut stream = BufReader::new(stream);
-    let request = header(&mut stream).await?;
+async fn handshake(mut stream: BoxStream) -> Result<(Endpoint, BoxStream)> {
+    let (request, trailing) = read_header(&mut stream).await?;
 
     let destination = match destination(&request) {
         Ok(destination) => destination,
@@ -116,6 +112,7 @@ async fn handshake(stream: BoxStream) -> Result<(Endpoint, BoxStream)> {
                     b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await?;
+            stream.flush().await?;
             return Err(error);
         }
     };
@@ -126,79 +123,81 @@ async fn handshake(stream: BoxStream) -> Result<(Endpoint, BoxStream)> {
         .await?;
     stream.flush().await?;
 
-    let stream = p::prefix(stream.buffer().to_vec().into(), stream.into_inner());
-    Ok((destination, stream))
+    Ok((destination, p::prefix(trailing, stream)))
+}
+
+fn parse_with_fallback<'a, T>(
+    header: &'a [u8],
+    parse: impl for<'b> Fn(
+        &'a [u8],
+        &'b mut [httparse::Header<'a>],
+    ) -> std::result::Result<Result<T>, httparse::Error>,
+) -> Result<T> {
+    let mut small = [httparse::EMPTY_HEADER; 64];
+    match parse(header, &mut small) {
+        Ok(result) => result,
+        Err(httparse::Error::TooManyHeaders) => {
+            let mut large = [httparse::EMPTY_HEADER; 256];
+            parse(header, &mut large)?
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn response_code(header: &[u8]) -> Result<u16> {
-    fn parse_with<const N: usize>(
-        header: &[u8],
-    ) -> std::result::Result<Result<u16>, httparse::Error> {
-        let mut headers = [httparse::EMPTY_HEADER; N];
-        let mut response = httparse::Response::new(&mut headers);
-        if !response.parse(header)?.is_complete() {
-            return Ok(Err(anyhow::anyhow!("incomplete CONNECT response")));
+    parse_with_fallback(header, |header, headers| {
+        let mut response = httparse::Response::new(headers);
+        match response.parse(header)? {
+            httparse::Status::Complete(n) if n == header.len() => Ok(response
+                .code
+                .ok_or_else(|| anyhow::anyhow!("missing CONNECT response status"))),
+            _ => Ok(Err(anyhow::anyhow!(
+                "incomplete or malformed CONNECT response"
+            ))),
         }
-        Ok(response
-            .code
-            .ok_or_else(|| anyhow::anyhow!("missing CONNECT response status")))
-    }
-
-    match parse_with::<64>(header) {
-        Ok(result) => result,
-        Err(httparse::Error::TooManyHeaders) => parse_with::<256>(header)?,
-        Err(error) => Err(error.into()),
-    }
+    })
 }
 
 fn destination(header: &[u8]) -> Result<Endpoint> {
-    fn parse_with<const N: usize>(
-        header: &[u8],
-    ) -> std::result::Result<Result<Endpoint>, httparse::Error> {
-        let mut headers = [httparse::EMPTY_HEADER; N];
-        let mut request = httparse::Request::new(&mut headers);
-        if !request.parse(header)?.is_complete() {
-            return Ok(Err(anyhow::anyhow!("incomplete HTTP request")));
+    parse_with_fallback(header, |header, headers| {
+        let mut request = httparse::Request::new(headers);
+        match request.parse(header)? {
+            httparse::Status::Complete(n) if n == header.len() => {
+                if request.method != Some("CONNECT") {
+                    return Ok(Err(anyhow::anyhow!("only HTTP CONNECT is supported")));
+                }
+                Ok(request
+                    .path
+                    .ok_or_else(|| anyhow::anyhow!("missing authority"))
+                    .and_then(p::authority::parse))
+            }
+            _ => Ok(Err(anyhow::anyhow!("incomplete or malformed HTTP request"))),
         }
-        if request.method != Some("CONNECT") {
-            return Ok(Err(anyhow::anyhow!("only HTTP CONNECT is supported")));
-        }
-        Ok(request
-            .path
-            .ok_or_else(|| anyhow::anyhow!("missing authority"))
-            .and_then(p::authority::parse))
-    }
-
-    match parse_with::<64>(header) {
-        Ok(result) => result,
-        Err(httparse::Error::TooManyHeaders) => parse_with::<256>(header)?,
-        Err(error) => Err(error.into()),
-    }
+    })
 }
 
-async fn header(stream: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
+async fn read_header(stream: &mut (impl AsyncRead + Unpin)) -> Result<(Bytes, Bytes)> {
     const MAX_HEADER: usize = 16 * 1024;
-    let mut result = Vec::new();
-    while result.len() < MAX_HEADER {
-        let available = stream.fill_buf().await?;
-        if available.is_empty() {
+    let mut buf = BytesMut::with_capacity(4096);
+    while buf.len() < MAX_HEADER {
+        let prev_len = buf.len();
+        if buf.capacity() == prev_len {
+            buf.reserve((MAX_HEADER - prev_len).min(4096));
+        }
+        let n = stream.read_buf(&mut buf).await?;
+        if n == 0 {
             bail!("unexpected EOF while reading HTTP header");
         }
-        let prev_len = result.len();
-        let take = available.len().min(MAX_HEADER - prev_len);
-        result.extend_from_slice(&available[..take]);
         let search_start = prev_len.saturating_sub(3);
-        if let Some(pos) = result[search_start..]
+        if let Some(pos) = buf[search_start..]
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
         {
             let end = search_start + pos + 4;
-            let consumed = end - prev_len;
-            result.truncate(end);
-            stream.consume(consumed);
-            return Ok(result);
+            ensure!(end <= MAX_HEADER, "HTTP header exceeds 16 KiB");
+            let head = buf.split_to(end).freeze();
+            return Ok((head, buf.freeze()));
         }
-        stream.consume(take);
     }
     bail!("HTTP header exceeds 16 KiB")
 }
@@ -232,7 +231,7 @@ mod tests {
 
     #[tokio::test]
     async fn header_scans_across_chunks_and_preserves_trailing_body() {
-        let (mut writer, reader) = tokio::io::duplex(7);
+        let (mut writer, mut reader) = tokio::io::duplex(7);
         let send = tokio::spawn(async move {
             writer
                 .write_all(
@@ -241,18 +240,127 @@ mod tests {
                 .await
                 .unwrap();
         });
-        let mut reader = BufReader::with_capacity(5, reader);
-        let head = header(&mut reader).await.unwrap();
+        let (head, trailing) = read_header(&mut reader).await.unwrap();
         assert_eq!(
-            head,
+            &head[..],
             b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
         );
-        let mut rest = Vec::new();
-        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest)
-            .await
-            .unwrap();
+        let mut rest = trailing.to_vec();
+        reader.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, b"trailing");
         send.await.unwrap();
+    }
+
+    #[test]
+    fn rejects_bare_lf_smuggled_headers() {
+        let smuggled_req = b"CONNECT a.example:443 HTTP/1.1\n\nGET /evil HTTP/1.1\r\n\r\n";
+        assert!(destination(smuggled_req).is_err());
+        let smuggled_resp = b"HTTP/1.1 200 OK\n\nSMUGGLED\r\n\r\n";
+        assert!(response_code(smuggled_resp).is_err());
+    }
+
+    #[tokio::test]
+    async fn client_and_server_round_trip_with_pipelined_payload() {
+        struct EchoTcp;
+        impl InboundHandler for EchoTcp {
+            fn tcp(
+                &self,
+                _: SocketAddr,
+                destination: Endpoint,
+                mut stream: BoxStream,
+                _: Scope,
+            ) -> BoxFuture<'_, Result<()>> {
+                Box::pin(async move {
+                    assert_eq!(
+                        destination,
+                        Endpoint::Domain {
+                            name: "example.com".into(),
+                            port: 443,
+                        }
+                    );
+                    let mut buf = [0u8; 64];
+                    let n = stream.read(&mut buf).await?;
+                    stream.write_all(&buf[..n]).await?;
+                    stream.shutdown().await?;
+                    Ok(())
+                })
+            }
+            fn udp(&self, _: SocketAddr, _: Datagram) -> BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+        struct DirectCarrier {
+            scope: Scope,
+        }
+        impl Connector for DirectCarrier {
+            fn scope(&self) -> &Scope {
+                &self.scope
+            }
+            fn capabilities(&self) -> Capabilities {
+                Capabilities::TCP
+            }
+            fn tcp_scoped(&self, target: Endpoint, _: Scope) -> BoxFuture<'_, Result<BoxStream>> {
+                Box::pin(async move {
+                    let addr = socket_addr(&target)?;
+                    Ok(Box::pin(TcpStream::connect(addr).await?) as BoxStream)
+                })
+            }
+            fn udp_scoped(&self, _: Endpoint, _: Scope) -> BoxFuture<'_, Result<Datagram>> {
+                Box::pin(async { bail!("no udp") })
+            }
+        }
+        struct UnusedResolver;
+        impl Resolver for UnusedResolver {
+            fn resolve(&self, _: String) -> BoxFuture<'_, Result<Vec<std::net::IpAddr>>> {
+                Box::pin(async { Ok(vec![]) })
+            }
+        }
+
+        let scope = Scope::new();
+        let stopping = CancellationToken::new();
+        let bound = p::Server::bind(
+            &Server,
+            "127.0.0.1:0".parse().unwrap(),
+            ServerContext {
+                handler: Arc::new(EchoTcp),
+                scope: scope.clone(),
+                stopping: stopping.clone(),
+                udp_idle_timeout: Duration::from_secs(30),
+                handshake_timeout: HANDSHAKE_TIMEOUT,
+            },
+        )
+        .await
+        .unwrap();
+        let addr = bound.local_addr;
+        let run = tokio::spawn(bound.run);
+
+        let client = Client {
+            endpoint: ServerEndpoint {
+                address: target(addr),
+                resolver: Arc::new(UnusedResolver),
+            },
+            carrier: Arc::new(DirectCarrier {
+                scope: scope.clone(),
+            }),
+        };
+        let mut tunnel = p::OutboundAdapter::tcp(
+            &client,
+            Endpoint::Domain {
+                name: "example.com".into(),
+                port: 443,
+            },
+            scope.child(),
+        )
+        .await
+        .unwrap();
+        tunnel.write_all(b"hello http connect").await.unwrap();
+        let mut out = Vec::new();
+        tunnel.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"hello http connect");
+
+        stopping.cancel();
+        run.await.unwrap().unwrap();
+        scope.wait().await;
     }
 
     #[tokio::test]

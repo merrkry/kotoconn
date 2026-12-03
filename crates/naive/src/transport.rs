@@ -9,7 +9,7 @@ use kotoconn_protocol::{
 use std::{
     io,
     net::{TcpListener, TcpStream, UdpSocket},
-    os::fd::IntoRawFd,
+    os::fd::{AsRawFd, IntoRawFd},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -41,10 +41,29 @@ fn accept_loopback_peer(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                if Instant::now() >= deadline {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
                     bail!("timed out accepting Cronet loopback bridge");
                 }
-                std::thread::yield_now();
+                let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut pfd = libc::pollfd {
+                    fd: listener.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: `pfd` is a valid single-element stack struct and `listener`
+                // stays open throughout this synchronous `poll` call.
+                let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                if ready < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(err.into());
+                }
+                if ready == 0 {
+                    bail!("timed out accepting Cronet loopback bridge");
+                }
             }
             Err(error) => return Err(error.into()),
         }

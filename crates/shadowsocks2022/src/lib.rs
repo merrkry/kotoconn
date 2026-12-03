@@ -3,8 +3,9 @@ mod buffered;
 mod client;
 mod server;
 mod tcp;
+mod window;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 pub use client::Client;
 use kotoconn_protocol::{Endpoint, target};
 pub use server::Server;
@@ -37,10 +38,18 @@ impl Crypto {
     }
 }
 
-fn address(value: Endpoint) -> Address {
+fn address(value: Endpoint) -> Result<Address> {
     match value {
-        Endpoint::Ip { address, port } => Address::SocketAddress(SocketAddr::new(address, port)),
-        Endpoint::Domain { name, port } => Address::DomainNameAddress(name, port),
+        Endpoint::Ip { address, port } => {
+            Ok(Address::SocketAddress(SocketAddr::new(address, port)))
+        }
+        Endpoint::Domain { name, port } => {
+            ensure!(
+                !name.is_empty() && name.len() <= usize::from(u8::MAX),
+                "invalid Shadowsocks domain length"
+            );
+            Ok(Address::DomainNameAddress(name, port))
+        }
     }
 }
 

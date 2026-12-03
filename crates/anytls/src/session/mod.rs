@@ -16,14 +16,16 @@ use anyhow::{Result, bail};
 use bytes::{Bytes, BytesMut};
 use client::ClientRole;
 use kotoconn_protocol::{Scope, WorkGuard};
-use server::ServerRole;
+use server::{ServerDeadline, ServerRole};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
+    time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -291,11 +293,17 @@ impl Session {
         padding: PaddingScheme,
         incoming: Incoming,
         stopping: CancellationToken,
+        handshake_timeout: Duration,
     ) -> Result<CancellationToken>
     where
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let role = Role::Server(ServerRole::new(padding, incoming, stopping));
+        let role = Role::Server(ServerRole::new(
+            padding,
+            incoming,
+            stopping,
+            handshake_timeout,
+        ));
         Self::start(io, scope, role, None)
     }
 
@@ -356,6 +364,9 @@ impl Session {
             Role::Client(_) => CancellationToken::new(),
         };
         let mut ending = false;
+        let timer = tokio::time::sleep_until(Instant::now());
+        tokio::pin!(timer);
+        let mut armed_deadline: Option<Instant> = None;
         loop {
             if ending
                 && self.state.entries.is_empty()
@@ -365,10 +376,16 @@ impl Session {
                 return Ok(());
             }
 
-            let unacknowledged = match &self.role {
-                Role::Client(client) => client.unacknowledged(),
-                Role::Server(_) => None,
+            let deadline = match &self.role {
+                Role::Client(client) => client.unacknowledged().map(|(_, at)| at),
+                Role::Server(server) => server.deadline(&self.state).map(|d| d.at()),
             };
+            if deadline != armed_deadline {
+                armed_deadline = deadline;
+                if let Some(at) = deadline {
+                    timer.as_mut().reset(at);
+                }
+            }
 
             tokio::select! {
                 _ = stopping.cancelled(), if !ending => ending = true,
@@ -394,12 +411,28 @@ impl Session {
                 credit = blocked_credit(&self.state.receive_credit, &self.state.blocked) => {
                     self.state.deliver(credit);
                 }
-                sid = client::acknowledgement_deadline(unacknowledged) => {
-                    let error = "AnyTLS server did not acknowledge the stream";
-                    if let Some(entry) = self.state.entries.get(&sid) {
-                        entry.status.close(Some(error.into()));
+                () = &mut timer, if armed_deadline.is_some() => {
+                    armed_deadline = None;
+                    match &self.role {
+                        Role::Client(client) => {
+                            if let Some((sid, _)) = client.unacknowledged() {
+                                let error = "AnyTLS server did not acknowledge the stream";
+                                if let Some(entry) = self.state.entries.get(&sid) {
+                                    entry.status.close(Some(error.into()));
+                                }
+                                bail!(error);
+                            }
+                        }
+                        Role::Server(server) => match server.deadline(&self.state) {
+                            Some(ServerDeadline::Settings(_)) => {
+                                bail!("AnyTLS client did not send settings in time");
+                            }
+                            Some(ServerDeadline::Idle(_)) => {
+                                return Ok(());
+                            }
+                            None => {}
+                        },
                     }
-                    bail!(error);
                 }
                 open = next_open(&mut self.role), if !ending && self.state.pending_writes.is_empty() && !matches!(&self.role, Role::Client(c) if c.has_pending_open()) => match open {
                     Some((client, open)) => client.open(&mut self.state, open)?,
@@ -418,10 +451,11 @@ impl Session {
         error: Option<String>,
         flushed: Option<oneshot::Sender<()>>,
     ) -> Result<()> {
-        if self.state.close(sid, error, flushed)?
-            && let Role::Client(client) = &self.role
-        {
-            client.notify_idle(&self.state);
+        if self.state.close(sid, error, flushed)? {
+            match &mut self.role {
+                Role::Client(client) => client.notify_idle(&self.state),
+                Role::Server(server) => server.touch_idle(&self.state),
+            }
         }
         Ok(())
     }
@@ -432,16 +466,20 @@ impl Session {
             Frame::Fin(sid) => {
                 // FIN closes both directions. Retain already queued bytes for
                 // the reader, suppress writes, and never echo the peer's FIN.
-                if self.state.entries.remove(&sid).is_some()
-                    && let Role::Client(client) = &self.role
-                {
-                    client.notify_idle(&self.state);
+                if self.state.entries.remove(&sid).is_some() {
+                    match &mut self.role {
+                        Role::Client(client) => client.notify_idle(&self.state),
+                        Role::Server(server) => server.touch_idle(&self.state),
+                    }
                 }
             }
             Frame::Alert(message) => {
                 bail!("AnyTLS alert: {}", String::from_utf8_lossy(&message));
             }
             Frame::HeartRequest => {
+                if let Role::Server(server) = &mut self.role {
+                    server.touch_idle(&self.state);
+                }
                 self.state.queue_control(&[Frame::HeartResponse])?;
             }
             Frame::Waste | Frame::HeartResponse | Frame::Unknown(_) => {}

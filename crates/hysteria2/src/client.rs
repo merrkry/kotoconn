@@ -11,13 +11,8 @@ use kotoconn_protocol::{
     self as p, BoxStream, Capabilities, CloseScope, Connector, Datagram, Endpoint, Scope,
     ServerEndpoint,
 };
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{Arc, Mutex},
-    task::Poll,
-    time::Duration,
-};
+use parking_lot::Mutex;
+use std::{future::Future, pin::Pin, sync::Arc, task::Poll, time::Duration};
 use tokio::{
     sync::{mpsc, oneshot},
     time::Instant,
@@ -74,7 +69,7 @@ struct Session {
 
 async fn retire_session(session: Arc<Session>) {
     if session.connection.close_reason().is_none() {
-        let sent = session.carrier_socket.sent();
+        let sent = session.carrier_socket.begin_retire();
         let before_tx = session.carrier_socket.sent_count();
         let before_close = session.connection.stats().frame_tx.connection_close;
         session.connection.close(0u32.into(), b"");
@@ -98,6 +93,13 @@ async fn retire_session(session: Arc<Session>) {
     session.carrier_socket.close_tx();
     let _ = tokio::time::timeout(Duration::from_millis(100), session.carrier_scope.wait()).await;
     drop(session);
+}
+
+fn close_requests(requests: &mut mpsc::Receiver<Request>) {
+    requests.close();
+    while let Ok(reply) = requests.try_recv() {
+        drop(reply);
+    }
 }
 
 impl Client {
@@ -144,10 +146,7 @@ impl Client {
             .run(async {
                 loop {
                     let requests = {
-                        let mut slot = self
-                            .requests
-                            .lock()
-                            .map_err(|_| anyhow::anyhow!("Hysteria client poisoned"))?;
+                        let mut slot = self.requests.lock();
                         if slot.as_ref().is_none_or(|sender| sender.is_closed()) {
                             let (sender, receive) = mpsc::channel(64);
                             let settings = self.settings.clone();
@@ -203,13 +202,13 @@ impl p::OutboundAdapter for Client {
             scope
                 .run(async {
                     let session = &lease.session;
-                    let mut stream = tokio::time::timeout(tls::IO_TIMEOUT, async {
+                    let mut stream = p::with_handshake_timeout(async {
                         let mut stream = stream::open(&session.connection).await?;
                         wire::request(&mut stream, &target).await?;
                         wire::read_response(&mut stream).await?;
                         Ok::<_, anyhow::Error>(stream)
                     })
-                    .await??;
+                    .await?;
                     stream.retain(Box::new(lease));
                     Ok::<_, anyhow::Error>(Box::pin(stream) as BoxStream)
                 })
@@ -259,9 +258,8 @@ enum State {
 fn start_connect(settings: &Arc<Settings>, scope: &Scope, first: Request) -> State {
     let settings = settings.clone();
     let session_scope = scope.child();
-    let connecting: ConnectFuture = Box::pin(async move {
-        tokio::time::timeout(tls::IO_TIMEOUT, connect(&settings, session_scope)).await?
-    });
+    let connecting: ConnectFuture =
+        Box::pin(async move { p::with_handshake_timeout(connect(&settings, session_scope)).await });
     State::Connecting {
         connecting,
         waiters: vec![first],
@@ -392,6 +390,7 @@ async fn manage(
                         } else if draining.is_cancelled()
                             || session.connection.close_reason().is_some()
                         {
+                            close_requests(&mut requests);
                             retire_session(session).await;
                             return Ok(());
                         } else {
@@ -454,6 +453,7 @@ async fn manage(
                         if leases > 0 {
                             State::Active { session, generation: active_gen, leases }
                         } else if draining.is_cancelled() || session.connection.close_reason().is_some() {
+                            close_requests(&mut requests);
                             retire_session(session).await;
                             return Ok(());
                         } else {
@@ -474,6 +474,7 @@ async fn manage(
                 tokio::select! {
                     biased;
                     _ = draining.cancelled() => {
+                        close_requests(&mut requests);
                         retire_session(session).await;
                         return Ok(());
                     }
@@ -500,6 +501,7 @@ async fn manage(
                     }
                     _ = session.connection.closed() => return Ok(()),
                     _ = tokio::time::sleep_until(deadline) => {
+                        close_requests(&mut requests);
                         retire_session(session).await;
                         return Ok(());
                     }

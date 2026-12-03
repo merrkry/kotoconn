@@ -236,7 +236,7 @@ async fn session(
         tracing::debug!("session started");
 
         flow.sniff = if let Some(config) = &handler.sniff {
-            kotoconn_inbounds::sniff::udp(&mut incoming, config, &scope).await
+            Box::pin(kotoconn_inbounds::sniff::udp(&mut incoming, config, &scope)).await
         } else {
             None
         };

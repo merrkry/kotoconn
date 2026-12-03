@@ -8,8 +8,6 @@ use quinn::{
 };
 use std::{sync::Arc, time::Duration};
 
-pub const IO_TIMEOUT: Duration = Duration::from_secs(10);
-
 pub fn transport() -> Arc<TransportConfig> {
     let mut config = TransportConfig::default();
     config.congestion_controller_factory(Arc::new(BbrConfig::default()));

@@ -13,16 +13,19 @@ use std::{
 };
 use tokio::sync::OnceCell;
 
-/// Keeps `cronet::Engine::drop` off Tokio async worker threads.
+/// Keeps `cronet::Engine::drop` off Tokio async worker threads and tracked
+/// under the pool scope until `Cronet_Engine_Shutdown` finishes.
 pub(crate) struct EngineHandle {
     engine: Option<Engine>,
+    guard: Option<p::WorkGuard>,
     runtime: tokio::runtime::Handle,
 }
 
 impl EngineHandle {
-    fn new(engine: Engine, runtime: tokio::runtime::Handle) -> Self {
+    fn new(engine: Engine, runtime: tokio::runtime::Handle, guard: p::WorkGuard) -> Self {
         Self {
             engine: Some(engine),
+            guard: Some(guard),
             runtime,
         }
     }
@@ -41,6 +44,7 @@ impl EngineHandle {
     fn drop_now(handle: Arc<Self>) {
         if let Ok(mut owned) = Arc::try_unwrap(handle) {
             drop(owned.engine.take());
+            drop(owned.guard.take());
         }
     }
 }
@@ -50,12 +54,18 @@ impl Drop for EngineHandle {
         let Some(engine) = self.engine.take() else {
             return;
         };
+        let guard = self.guard.take();
         // `Cronet_Engine_Shutdown` blocks joining Cronet's network thread.
-        // Offload teardown when dropped from a Tokio runtime thread.
+        // Offload teardown when dropped from a Tokio runtime thread while
+        // retaining the scope `WorkGuard` until shutdown completes.
         if tokio::runtime::Handle::try_current().is_ok() {
-            self.runtime.spawn_blocking(move || drop(engine));
+            self.runtime.spawn_blocking(move || {
+                drop(engine);
+                drop(guard);
+            });
         } else {
             drop(engine);
+            drop(guard);
         }
     }
 }
@@ -261,18 +271,18 @@ impl Client {
                 .await??;
 
                 let pool = self.pool.clone();
-                let guard = match pool.track() {
-                    Ok(guard) => guard,
-                    Err(error) => {
+                let (task_guard, engine_guard) = match (pool.track(), pool.track()) {
+                    (Ok(task_guard), Ok(engine_guard)) => (task_guard, engine_guard),
+                    (Err(error), _) | (_, Err(error)) => {
                         let _ = tokio::task::spawn_blocking(move || drop(raw_engine)).await;
                         return Err(error);
                     }
                 };
-                let engine = Arc::new(EngineHandle::new(raw_engine, runtime.clone()));
+                let engine = Arc::new(EngineHandle::new(raw_engine, runtime.clone(), engine_guard));
                 self.tracker.set_engine(&engine, runtime);
                 let reference = Arc::downgrade(&engine);
                 tokio::spawn(async move {
-                    let _guard = guard;
+                    let _task_guard = task_guard;
                     pool.cancelled().await;
                     let _ = tokio::task::spawn_blocking(move || {
                         engine.close_all_connections();

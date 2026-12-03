@@ -16,7 +16,10 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use tokio::sync::mpsc;
+use tokio::sync::{Semaphore, mpsc};
+
+const MAX_CONNECTIONS: usize = 1024;
+const TCP_ADMISSION_BUFFER: usize = 256;
 
 pub struct Server {
     tls: quinn::ServerConfig,
@@ -68,6 +71,7 @@ impl p::Server for Server {
                 (local_addr, endpoint)
             };
             let password = self.password.clone();
+            let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS));
 
             Ok(BoundServer {
                 local_addr,
@@ -82,6 +86,10 @@ impl p::Server for Server {
                             _ = context.scope.cancelled() => return Ok(()),
                             incoming = endpoint.accept() => {
                                 let Some(incoming) = incoming else { return Ok(()); };
+                                let Ok(permit) = limit.clone().try_acquire_owned() else {
+                                    incoming.refuse();
+                                    continue;
+                                };
                                 let mut context = context.clone();
                                 context.scope = context.scope.child();
                                 let scope = context.scope.clone();
@@ -90,6 +98,7 @@ impl p::Server for Server {
                                 let lifetime = lifetime.clone();
 
                                 scope.spawn(async move {
+                                    let _permit = permit;
                                     let _scope = context.scope.clone().close_on_drop();
                                     let _endpoint = endpoint;
                                     let _lifetime = lifetime;
@@ -97,7 +106,7 @@ impl p::Server for Server {
                                     let connection = tokio::select! {
                                         biased;
                                         _ = context.stopping.cancelled() => return Ok(()),
-                                        result = tokio::time::timeout(tls::IO_TIMEOUT, incoming) => result??,
+                                        result = tokio::time::timeout(context.handshake_timeout, incoming) => result??,
                                     };
                                     let _close = CloseConnection(connection.clone());
 
@@ -118,8 +127,13 @@ async fn serve(
     password: String,
 ) -> Result<()> {
     let authenticated = Arc::new(AtomicBool::new(false));
-    let (tcp, mut incoming) = mpsc::channel(64);
-    let adapter = http3::Connection::new(connection.clone(), tcp, authenticated.clone());
+    let (tcp, mut incoming) = mpsc::channel(TCP_ADMISSION_BUFFER);
+    let adapter = http3::Connection::new(
+        connection.clone(),
+        tcp,
+        authenticated.clone(),
+        context.handshake_timeout,
+    );
     let mut http = h3::server::builder()
         .max_field_section_size(16384)
         .build::<_, Bytes>(adapter)
@@ -133,7 +147,7 @@ async fn serve(
     let udp_authenticated = authenticated.clone();
     udp_scope
         .spawn(async move { udp::server(udp_connection, udp_context, udp_authenticated).await })?;
-    let deadline = tokio::time::sleep(tls::IO_TIMEOUT);
+    let deadline = tokio::time::sleep(context.handshake_timeout);
     tokio::pin!(deadline);
 
     loop {
@@ -141,44 +155,29 @@ async fn serve(
             biased;
             _ = context.stopping.cancelled() => {
                 drop(incoming);
-                // Do not send HTTP/3 GOAWAY here: Hysteria2 proxy streams live outside
-                // h3, so GOAWAY causes the client's h3 driver to close the shared QUIC
-                // connection while already-admitted TCP streams are still draining.
-                tokio::join!(tcp_scope.wait(), udp_scope.wait());
-                return Ok(());
+                // Keep polling h3 while draining so newly opened bidi streams
+                // receive an immediate reset instead of stalling until idle
+                // timeout, without sending HTTP/3 GOAWAY that would close the
+                // shared QUIC connection under active proxy streams.
+                let drain = async {
+                    tokio::join!(tcp_scope.wait(), udp_scope.wait());
+                };
+                tokio::pin!(drain);
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = &mut drain => return Ok(()),
+                        request = http.accept() => {
+                            if matches!(request, Ok(None) | Err(_)) {
+                                drain.await;
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
             }
             _ = &mut deadline, if !authenticated.load(Ordering::Acquire) => {
                 ensure!(authenticated.load(Ordering::Acquire), "Hysteria authentication timed out");
-            }
-            request = http.accept() => {
-                let Some(request) = request? else { return Ok(()); };
-                let authenticated = authenticated.clone();
-                let password = password.clone();
-                context.scope.spawn(async move {
-                    tokio::time::timeout(tls::IO_TIMEOUT, async move {
-                        let (request, mut response) = request.resolve_request().await?;
-                        let valid = request.method() == http::Method::POST
-                            && request.uri().host() == Some("hysteria")
-                            && request.uri().path() == "/auth"
-                            && request.headers().get("Hysteria-Auth").is_some_and(|value| credentials_match(value.as_bytes(), password.as_bytes()));
-
-                        let reply = if valid {
-                            authenticated.store(true, Ordering::Release);
-                            http::Response::builder().status(233)
-                                .header("Hysteria-UDP", "true")
-                                .header("Hysteria-CC-RX", "auto")
-                                .header("Hysteria-Padding", wire::padding())
-                                .body(())?
-                        } else {
-                            // Ordinary web-server behavior for probes and bad credentials.
-                            http::Response::builder().status(404).header("content-length", "0").body(())?
-                        };
-
-                        response.send_response(reply).await?;
-                        response.finish().await?;
-                        Ok::<_, anyhow::Error>(())
-                    }).await?
-                })?;
             }
             stream = incoming.recv() => {
                 let Some(mut stream) = stream else { return Ok(()); };
@@ -204,6 +203,37 @@ async fn serve(
                     };
 
                     handler.tcp(peer, target, Box::pin(stream), connection_scope).await
+                })?;
+            }
+            request = http.accept() => {
+                let Some(request) = request? else { return Ok(()); };
+                let authenticated = authenticated.clone();
+                let password = password.clone();
+                let handshake_timeout = context.handshake_timeout;
+                context.scope.spawn(async move {
+                    tokio::time::timeout(handshake_timeout, async move {
+                        let (request, mut response) = request.resolve_request().await?;
+                        let valid = request.method() == http::Method::POST
+                            && request.uri().host() == Some("hysteria")
+                            && request.uri().path() == "/auth"
+                            && request.headers().get("Hysteria-Auth").is_some_and(|value| credentials_match(value.as_bytes(), password.as_bytes()));
+
+                        let reply = if valid {
+                            authenticated.store(true, Ordering::Release);
+                            http::Response::builder().status(233)
+                                .header("Hysteria-UDP", "true")
+                                .header("Hysteria-CC-RX", "auto")
+                                .header("Hysteria-Padding", wire::padding())
+                                .body(())?
+                        } else {
+                            // Ordinary web-server behavior for probes and bad credentials.
+                            http::Response::builder().status(404).header("content-length", "0").body(())?
+                        };
+
+                        response.send_response(reply).await?;
+                        response.finish().await?;
+                        Ok::<_, anyhow::Error>(())
+                    }).await?
                 })?;
             }
         }

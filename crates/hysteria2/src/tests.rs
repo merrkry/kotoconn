@@ -730,3 +730,135 @@ async fn server_drain_finishes_active_tcp_and_udp_and_rejects_new_sessions() -> 
     })
     .await?
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn salamander_fragmented_udp_and_burst_tcp_opens_succeed() -> Result<()> {
+    struct EchoHandler;
+    impl p::InboundHandler for EchoHandler {
+        fn tcp(
+            &self,
+            _: std::net::SocketAddr,
+            _: Endpoint,
+            mut stream: p::BoxStream,
+            _: Scope,
+        ) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                let mut buf = [0u8; 32];
+                let n = stream.read(&mut buf).await?;
+                stream.write_all(&buf[..n]).await?;
+                stream.shutdown().await?;
+                Ok(())
+            })
+        }
+
+        fn udp(&self, _: std::net::SocketAddr, mut packets: Datagram) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                while let Some(packet) = packets.rx.recv().await {
+                    packets.tx.send(packet).await?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()])?;
+        let obfs = Some("salamander-secret".into());
+        let server_cfg = Hysteria2InboundConfig {
+            listen: "127.0.0.1:0".parse()?,
+            password: "secret".into(),
+            tls: kotoconn_config::TlsServerConfig {
+                certificate: cert.cert.pem(),
+                private_key: cert.signing_key.serialize_pem().into(),
+            },
+            obfs_password: obfs.clone(),
+        };
+        let server = Server::new(&server_cfg)?;
+        let server_scope = Scope::new();
+        let stopping = tokio_util::sync::CancellationToken::new();
+        let bound = p::Server::bind(
+            &server,
+            "127.0.0.1:0".parse()?,
+            ServerContext {
+                handler: Arc::new(EchoHandler),
+                scope: server_scope.clone(),
+                stopping: stopping.clone(),
+                udp_idle_timeout: Duration::from_secs(30),
+                handshake_timeout: p::HANDSHAKE_TIMEOUT,
+            },
+        )
+        .await?;
+        let addr = bound.local_addr;
+        let server_run = tokio::spawn(bound.run);
+
+        let carrier_scope = Scope::new();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let carrier = Arc::new(LoopbackCarrier {
+            scope: carrier_scope.clone(),
+            dials,
+        });
+        let client = Arc::new(Client::new(
+            ServerEndpoint {
+                address: p::target(addr),
+                resolver: Arc::new(NoopResolver),
+            },
+            carrier,
+            &Hysteria2OutboundConfig {
+                server: p::target(addr),
+                password: "secret".into(),
+                tls: Some(kotoconn_config::TlsClientConfig {
+                    server_name: Some("localhost".into()),
+                    certificate: Some(cert.cert.pem()),
+                }),
+                obfs_password: obfs,
+            },
+        )?);
+
+        // Fragmented UDP over Salamander (payload > QUIC datagram MTU).
+        let dest = Endpoint::Domain {
+            name: "echo.example".into(),
+            port: 53,
+        };
+        let udp_scope = Scope::new();
+        let mut assoc = client.udp(dest.clone(), udp_scope.clone()).await?;
+        let big_payload = Bytes::from(vec![0x5cu8; 8192]);
+        assoc
+            .tx
+            .send(Packet {
+                target: dest.clone(),
+                payload: big_payload.clone(),
+            })
+            .await?;
+        let reply = assoc.rx.recv().await.unwrap();
+        assert_eq!(reply.target, dest);
+        assert_eq!(reply.payload, big_payload);
+        udp_scope.close();
+        drop(assoc);
+
+        // Burst of 80 concurrent TCP opens (> old 64 channel capacity) must all succeed.
+        let mut opens = Vec::with_capacity(80);
+        for i in 0..80usize {
+            let client = client.clone();
+            opens.push(tokio::spawn(async move {
+                let mut stream = client.tcp(p::target(addr), Scope::new()).await?;
+                let msg = format!("msg-{i:03}");
+                stream.write_all(msg.as_bytes()).await?;
+                let mut buf = Vec::new();
+                stream.read_to_end(&mut buf).await?;
+                assert_eq!(buf, msg.as_bytes());
+                Ok::<_, anyhow::Error>(())
+            }));
+        }
+        for task in opens {
+            task.await??;
+        }
+
+        client.drain();
+        stopping.cancel();
+        server_run.await??;
+        server_scope.wait().await;
+        carrier_scope.wait().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

@@ -22,6 +22,7 @@ tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cronet.workspace = true
+libc.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

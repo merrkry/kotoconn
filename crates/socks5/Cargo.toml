@@ -6,7 +6,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-fast-socks5.workspace = true
+bytes.workspace = true
 futures-util.workspace = true
 kotoconn-protocol.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }

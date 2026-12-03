@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use kotoconn_config::AnyTlsOutboundConfig;
-use kotoconn_protocol::{self as p, *};
+use kotoconn_protocol::{self as p, socks5_addr, *};
 use parking_lot::Mutex;
 use rustls::pki_types::ServerName;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
@@ -125,20 +125,28 @@ impl Client {
         })
     }
 
-    async fn connect(&self, address: Bytes, work: WorkGuard) -> Result<BoxStream> {
+    async fn connect(&self, address: Bytes, scope: &Scope) -> Result<BoxStream> {
         self.carrier.capabilities().require(Capabilities::TCP)?;
         let reusable = self.pool.lock().reuse(self.idle_timeout);
-        let session = match reusable {
-            Some(session) => session,
-            None => self.new_session().await?,
-        };
+        if let Some(session) = reusable {
+            let work = scope.track()?;
+            match session.open(address.clone(), work).await {
+                Ok(stream) => return Ok(stream),
+                Err(_) if session.is_closed() => {
+                    // The idle pooled session closed before accepting SYN; retry once
+                    // with a fresh session.
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        let work = scope.track()?;
+        let session = self.new_session().await?;
         session.open(address, work).await
     }
 
     async fn open(&self, address: Bytes, scope: Scope) -> Result<BoxStream> {
-        let work = scope.track()?;
         scope
-            .run(with_handshake_timeout(self.connect(address, work)))
+            .run(with_handshake_timeout(self.connect(address, &scope)))
             .await
     }
 
@@ -214,12 +222,15 @@ impl p::OutboundAdapter for Client {
     }
 
     fn tcp(&self, destination: Endpoint, scope: Scope) -> BoxFuture<'_, Result<BoxStream>> {
-        Box::pin(async move { self.open(wire::address(&destination)?.into(), scope).await })
+        Box::pin(async move {
+            self.open(socks5_addr::encode_vec(&destination)?.into(), scope)
+                .await
+        })
     }
 
     fn udp(&self, destination: Endpoint, scope: Scope) -> BoxFuture<'_, Result<Datagram>> {
         Box::pin(async move {
-            let mut address = wire::address(&udp::sentinel())?;
+            let mut address = socks5_addr::encode_vec(&udp::sentinel())?;
             address.extend(udp::request(&destination)?);
             let stream = self.open(address.into(), scope.clone()).await?;
             udp::start(stream, Some(destination), scope)

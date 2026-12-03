@@ -9,6 +9,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 use tokio::sync::mpsc;
 
@@ -21,6 +22,7 @@ pub struct Connection {
     pending: FuturesUnordered<Classification>,
     tcp: mpsc::Sender<Stream>,
     authenticated: Arc<AtomicBool>,
+    handshake_timeout: Duration,
 }
 
 impl Connection {
@@ -28,12 +30,14 @@ impl Connection {
         connection: quinn::Connection,
         tcp: mpsc::Sender<Stream>,
         authenticated: Arc<AtomicBool>,
+        handshake_timeout: Duration,
     ) -> Self {
         Self {
             inner: h3_quinn::Connection::new(connection),
             pending: FuturesUnordered::new(),
             tcp,
             authenticated,
+            handshake_timeout,
         }
     }
 }
@@ -61,13 +65,13 @@ impl quic::Connection<Bytes> for Connection {
         for _ in 0..32 {
             while self.pending.len() < 256 {
                 match quic::Connection::<Bytes>::poll_accept_bidi(&mut self.inner, cx) {
-                    Poll::Ready(Ok(stream)) => self.pending.push(Box::pin(async move {
-                        tokio::time::timeout(
-                            crate::tls::IO_TIMEOUT,
-                            stream::classify(Stream::new(stream)),
-                        )
-                        .await?
-                    })),
+                    Poll::Ready(Ok(stream)) => {
+                        let timeout = self.handshake_timeout;
+                        self.pending.push(Box::pin(async move {
+                            tokio::time::timeout(timeout, stream::classify(Stream::new(stream)))
+                                .await?
+                        }));
+                    }
                     Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                     Poll::Pending => break,
                 }

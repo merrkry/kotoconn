@@ -21,6 +21,10 @@ const DEFAULT: &str = "stop=8
 6=500-1000
 7=500-1000";
 
+const MAX_STOP: u32 = 64;
+const MAX_SEGMENTS_PER_PACKET: usize = 32;
+const MAX_PACKET_PADDING_BYTES: usize = 65_535;
+
 static DEFAULT_SCHEME: LazyLock<PaddingScheme> = LazyLock::new(|| {
     // SAFETY: The reference default scheme is a valid constant.
     PaddingScheme::parse(DEFAULT.as_bytes()).expect("default padding scheme")
@@ -63,16 +67,33 @@ impl PaddingScheme {
         let mut packets = HashMap::new();
         for (key, value) in text.split('\n').filter_map(|line| line.split_once('=')) {
             if key == "stop" {
-                stop = Some(value.parse::<u32>().context("invalid padding stop")?);
+                let parsed = value.parse::<u32>().context("invalid padding stop")?;
+                ensure!(parsed <= MAX_STOP, "padding stop exceeds limit");
+                stop = Some(parsed);
                 continue;
             }
             let packet = key
                 .parse::<u32>()
                 .with_context(|| format!("invalid padding packet number {key:?}"))?;
-            let segments = value
+            let segments: Box<[Segment]> = value
                 .split(',')
                 .map(|segment| self::segment(packet, segment))
                 .collect::<Result<_>>()?;
+            ensure!(
+                segments.len() <= MAX_SEGMENTS_PER_PACKET,
+                "padding packet has too many segments"
+            );
+            let max_bytes: usize = segments
+                .iter()
+                .map(|segment| match *segment {
+                    Segment::Record { max, .. } => usize::from(max),
+                    Segment::Check => 0,
+                })
+                .sum();
+            ensure!(
+                max_bytes <= MAX_PACKET_PADDING_BYTES,
+                "padding packet byte budget exceeded"
+            );
             packets.insert(packet, segments);
         }
         let Some(stop) = stop else {
@@ -169,13 +190,18 @@ pub(crate) async fn write_packet(
             writer.write_all(&payload[..size]).await?;
             payload = &payload[size..];
         } else if !payload.is_empty() {
-            let mut record = payload.to_vec();
-            if let Some(padding) = size.checked_sub(payload.len() + frame::HEADER)
-                && padding > 0
-            {
-                record.extend_from_slice(&waste(padding));
+            let padding = size
+                .checked_sub(payload.len() + frame::HEADER)
+                .filter(|&n| n > 0);
+            if let Some(padding) = padding {
+                let mut record = Vec::with_capacity(payload.len() + frame::HEADER + padding);
+                record.extend_from_slice(payload);
+                record.extend_from_slice(&frame::header(Command::Waste, 0, padding));
+                record.resize(record.len() + padding, 0);
+                writer.write_all(&record).await?;
+            } else {
+                writer.write_all(payload).await?;
             }
-            writer.write_all(&record).await?;
             payload = &[];
         } else {
             writer.write_all(&waste(size)).await?;
@@ -258,6 +284,8 @@ mod tests {
             "stop=2\n1=0-5",
             "stop=2\nnext=1-5",
             "stop=2\n1=5",
+            "stop=65\n1=10-10",
+            "stop=2\n1=65535-65535,1-1",
         ] {
             assert!(
                 PaddingScheme::parse(scheme.as_bytes()).is_err(),

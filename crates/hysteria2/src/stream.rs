@@ -1,7 +1,7 @@
 //! I/O adaptation only. h3-quinn retains HTTP/3's Quinn stream implementation.
 use bytes::Bytes;
 use h3::quic::{self, BidiStream, RecvStream, SendStream, SendStreamUnframed};
-use kotoconn_protocol::ChunkReader;
+use kotoconn_protocol::{ChunkReader, PeerStoppedReading};
 use std::{
     io,
     pin::Pin,
@@ -10,6 +10,31 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 type Error = quic::StreamErrorIncoming;
+
+fn map_h3_write_error(error: Error) -> io::Error {
+    match error {
+        quic::StreamErrorIncoming::StreamTerminated { .. } => PeerStoppedReading::error(),
+        other => io::Error::other(other),
+    }
+}
+
+fn map_quinn_write_error(error: quinn::WriteError) -> io::Error {
+    match error {
+        quinn::WriteError::Stopped(_) => PeerStoppedReading::error(),
+        other => other.into(),
+    }
+}
+
+fn map_quinn_io_error(error: io::Error) -> io::Error {
+    if error
+        .get_ref()
+        .and_then(|e| e.downcast_ref::<quinn::WriteError>())
+        .is_some_and(|e| matches!(e, quinn::WriteError::Stopped(_)))
+    {
+        return PeerStoppedReading::error();
+    }
+    error
+}
 
 pub struct Receive {
     reader: ChunkReader,
@@ -39,15 +64,9 @@ impl RecvStream for Receive {
 pub struct Stream {
     send: h3_quinn::SendStream<Bytes>,
     pub recv: Receive,
-    owner: Option<Box<dyn Send + Sync>>,
 }
 
 impl Stream {
-    pub fn retain(&mut self, owner: Box<dyn Send + Sync>) {
-        debug_assert!(self.owner.is_none());
-        self.owner = Some(owner);
-    }
-
     pub fn new(stream: h3_quinn::BidiStream<Bytes>) -> Self {
         let (send, inner) = stream.split();
         Self {
@@ -56,7 +75,6 @@ impl Stream {
                 reader: ChunkReader::new(),
                 inner,
             },
-            owner: None,
         }
     }
 }
@@ -84,15 +102,15 @@ impl AsyncWrite for Stream {
     ) -> Poll<io::Result<usize>> {
         self.send
             .poll_send(cx, &mut bytes)
-            .map_err(io::Error::other)
+            .map_err(map_h3_write_error)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.send.poll_ready(cx).map_err(io::Error::other)
+        self.send.poll_ready(cx).map_err(map_h3_write_error)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.send.poll_finish(cx).map_err(io::Error::other)
+        self.send.poll_finish(cx).map_err(map_h3_write_error)
     }
 }
 
@@ -121,7 +139,7 @@ impl kotoconn_protocol::Stream for Stream {
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        self.send.poll_send(cx, bytes).map_err(io::Error::other)
+        self.send.poll_send(cx, bytes).map_err(map_h3_write_error)
     }
 }
 
@@ -168,28 +186,78 @@ impl BidiStream<Bytes> for Stream {
     type RecvStream = Receive;
 
     fn split(self) -> (Self::SendStream, Self::RecvStream) {
-        debug_assert!(self.owner.is_none(), "only HTTP/3 streams are split");
         (self.send, self.recv)
     }
 }
 
-pub async fn open(connection: &quinn::Connection) -> anyhow::Result<Stream> {
-    let mut transport = h3_quinn::Connection::new(connection.clone());
-    let stream =
-        std::future::poll_fn(|cx| quic::OpenStreams::<Bytes>::poll_open_bidi(&mut transport, cx))
-            .await?;
-    Ok(Stream::new(stream))
+/// Direct Quinn bidirectional stream for client TCP tunnels, avoiding a
+/// throwaway `h3_quinn::Connection` wrapper on every opened stream.
+pub struct ClientStream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+    owner: Option<Box<dyn Send + Sync>>,
+}
+
+impl ClientStream {
+    pub fn retain(&mut self, owner: Box<dyn Send + Sync>) {
+        debug_assert!(self.owner.is_none());
+        self.owner = Some(owner);
+    }
+}
+
+impl AsyncRead for ClientStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.recv).poll_read(cx, out)
+    }
+}
+
+impl AsyncWrite for ClientStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.send)
+            .poll_write(cx, bytes)
+            .map_err(map_quinn_write_error)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send)
+            .poll_flush(cx)
+            .map_err(map_quinn_io_error)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.send)
+            .poll_shutdown(cx)
+            .map_err(map_quinn_io_error)
+    }
+}
+
+impl kotoconn_protocol::Stream for ClientStream {}
+
+pub async fn open(connection: &quinn::Connection) -> anyhow::Result<ClientStream> {
+    let (send, recv) = connection.open_bi().await?;
+    Ok(ClientStream {
+        send,
+        recv,
+        owner: None,
+    })
 }
 
 /// Read only the first frame type. Preserve every byte for ordinary HTTP/3.
 pub async fn classify(mut stream: Stream) -> anyhow::Result<(bool, Stream)> {
-    use quinn_proto::coding::Codec;
     use tokio::io::AsyncReadExt;
     let mut prefix = [0; 8];
     stream.read_exact(&mut prefix[..1]).await?;
     let length = 1 << (prefix[0] >> 6);
     stream.read_exact(&mut prefix[1..length]).await?;
-    let frame = quinn::VarInt::decode(&mut &prefix[..length])?.into_inner();
+    let frame = crate::wire::decode_varint(&mut &prefix[..length])?;
     let tcp = frame == crate::wire::TCP_REQUEST;
     if !tcp {
         let pending = stream.recv.reader.take_pending();

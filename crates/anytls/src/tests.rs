@@ -362,7 +362,9 @@ async fn uot_datagram_mode_uses_distinct_address_families() -> Result<()> {
         let mut stream =
             p::OutboundAdapter::tcp(&client, udp::sentinel(), fixture.scope.child()).await?;
         let mut request = vec![0];
-        request.extend(wire::address(&target("0.0.0.0:0".parse()?))?);
+        request.extend(kotoconn_protocol::socks5_addr::encode_vec(&target(
+            "0.0.0.0:0".parse()?,
+        ))?);
         stream.write_all(&request).await?;
         // Literal vectors, independent of the adapter's serializer.
         for (header, destination) in [
@@ -521,7 +523,8 @@ async fn received_fin_preserves_siblings_and_heartbeats_without_being_echoed() -
         let mut opening = vec![Frame::Settings(settings.into())];
         for id in [1, 2] {
             opening.push(Frame::Syn(sid(id)));
-            let address = wire::address(&target("127.0.0.1:80".parse()?))?;
+            let address =
+                kotoconn_protocol::socks5_addr::encode_vec(&target("127.0.0.1:80".parse()?))?;
             opening.push(Frame::Push(sid(id), address.into()));
         }
         writer.write_all(&encode(&opening)).await?;
@@ -684,7 +687,10 @@ async fn admitted_uot_drains_while_unadmitted_uot_aborts_on_stopping() -> Result
             .write_all(&encode(&[
                 Frame::Settings(settings.into()),
                 Frame::Syn(sid(1)),
-                Frame::Push(sid(1), Bytes::from(wire::address(&udp::sentinel())?)),
+                Frame::Push(
+                    sid(1),
+                    Bytes::from(kotoconn_protocol::socks5_addr::encode_vec(&udp::sentinel())?),
+                ),
             ]))
             .await?;
         assert!(matches!(

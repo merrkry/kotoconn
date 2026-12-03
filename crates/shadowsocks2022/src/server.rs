@@ -1,4 +1,4 @@
-use super::*;
+use super::{window::PacketWindowFilter, *};
 use bytes::BytesMut;
 use futures_util::future::BoxFuture;
 use kotoconn_protocol::{self as p, table::ExpiringTable, *};
@@ -6,7 +6,6 @@ use shadowsocks::relay::{
     tcprelay::proxy_stream::ProxyServerStream,
     udprelay::crypto_io::{decrypt_client_payload, encrypt_server_payload},
 };
-use shadowsocks_service::net::packet_window::PacketWindowFilter;
 use std::{sync::Arc, time::Duration};
 use tokio::{net::UdpSocket, sync::mpsc, time::Instant};
 
@@ -99,15 +98,35 @@ struct Association {
     session: Option<ActiveSession>,
 }
 
+enum ReplyEvent {
+    Packet {
+        id: u64,
+        generation: u64,
+        packet: Packet,
+    },
+    Completed {
+        id: u64,
+        generation: u64,
+    },
+}
+
 struct Completion {
     id: u64,
     generation: u64,
-    sender: mpsc::UnboundedSender<(u64, u64)>,
+    sender: Option<mpsc::UnboundedSender<(u64, u64)>>,
+}
+
+impl Completion {
+    fn disarm(&mut self) {
+        self.sender = None;
+    }
 }
 
 impl Drop for Completion {
     fn drop(&mut self) {
-        let _ = self.sender.send((self.id, self.generation));
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send((self.id, self.generation));
+        }
     }
 }
 
@@ -116,7 +135,7 @@ fn spawn_session(
     peer: SocketAddr,
     generation: &mut u64,
     context: &ServerContext,
-    responses: &queue::Sender<(u64, u64, Packet)>,
+    responses: &queue::Sender<ReplyEvent>,
     completed: &mpsc::UnboundedSender<(u64, u64)>,
 ) -> Option<ActiveSession> {
     let next_gen = generation.checked_add(1)?;
@@ -127,15 +146,14 @@ fn spawn_session(
     let tx = driver.tx.clone();
     let handler = context.handler.clone();
     let responses = responses.clone();
-    let completion = Completion {
+    let mut completion = Completion {
         id,
         generation: next_gen,
-        sender: completed.clone(),
+        sender: Some(completed.clone()),
     };
 
     if scope
         .spawn(async move {
-            let _completion = completion;
             let work = handler.udp(peer, connection);
             tokio::pin!(work);
 
@@ -143,15 +161,54 @@ fn spawn_session(
             loop {
                 tokio::select! {
                     result = &mut work => {
-                        while let Ok(response) = driver.rx.try_recv() {
-                            let _ = responses.try_send((id, next_gen, response));
+                        while let Ok(packet) = driver.rx.try_recv() {
+                            if responses
+                                .send(ReplyEvent::Packet {
+                                    id,
+                                    generation: next_gen,
+                                    packet,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
+                        // Enqueue completion on the same FIFO channel so every
+                        // queued reply is sent before this generation retires.
+                        let _ = responses
+                            .send(ReplyEvent::Completed {
+                                id,
+                                generation: next_gen,
+                            })
+                            .await;
+                        completion.disarm();
                         return result;
                     }
                     count = driver.rx.recv_many(&mut batch, 32) => {
-                        if count == 0 { return Ok(()); }
-                        for response in batch.drain(..) {
-                            let _ = responses.try_send((id, next_gen, response));
+                        if count == 0 {
+                            let result = work.await;
+                            let _ = responses
+                                .send(ReplyEvent::Completed {
+                                    id,
+                                    generation: next_gen,
+                                })
+                                .await;
+                            completion.disarm();
+                            return result;
+                        }
+                        for packet in batch.drain(..) {
+                            if responses
+                                .send(ReplyEvent::Packet {
+                                    id,
+                                    generation: next_gen,
+                                    packet,
+                                })
+                                .await
+                                .is_err()
+                            {
+                                return Ok(());
+                            }
                         }
                     }
                 }
@@ -171,10 +228,11 @@ fn spawn_session(
 
 async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> Result<()> {
     let mut associations = ExpiringTable::<u64, Association>::default();
-    let (responses, mut replies) = queue::channel(
-        queue::INITIAL_BYTES,
-        |(_, _, packet): &(u64, u64, Packet)| packet.payload.len(),
-    );
+    let (responses, mut replies) =
+        queue::channel(queue::INITIAL_BYTES, |event: &ReplyEvent| match event {
+            ReplyEvent::Packet { packet, .. } => packet.payload.len(),
+            ReplyEvent::Completed { .. } => 0,
+        });
     let (completed, mut completions) = mpsc::unbounded_channel();
     let mut generation = 0u64;
     let mut buffer = vec![0; 65536];
@@ -188,54 +246,78 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
     loop {
         let expiry = associations.next_expiry(retention);
         tokio::select! {
-            biased;
             // Connectionless UDP has no peer close signal; waiting for udp_idle_timeout
             // would stall graceful shutdown past the daemon deadline (matching TUN UDP).
             _ = context.stopping.cancelled() => return Ok(()),
             _ = context.scope.cancelled() => return Ok(()),
             count = replies.recv_many(&mut reply_batch, 32) => {
                 if count == 0 { return Ok(()); }
-                for (id, reply_gen, packet) in reply_batch.drain(..) {
-                    let Some(association) = associations.get_mut(&id) else {
-                        continue;
-                    };
-                    if !association
-                        .session
-                        .as_ref()
-                        .is_some_and(|session| session.generation == reply_gen)
-                    {
-                        continue;
-                    }
-                    association.packet += 1;
-                    if association.packet >= PACKET_LIMIT {
-                        associations.remove(&id);
-                        continue;
-                    }
-                    let peer = association.peer;
-                    let server = association.server;
-                    let packet_id = association.packet;
-
-                    wire.clear();
-                    encrypt_server_payload(
-                        &crypto.context,
-                        METHOD,
-                        crypto.config.key(),
-                        &address(packet.target),
-                        &control(id, server, packet_id),
-                        &packet.payload,
-                        &mut wire,
-                    );
-
-                    if wire.len() <= 65507 {
-                        match socket.send_to(&wire, peer).await {
-                            Ok(_) => {
-                                associations.touch(&id, Instant::now());
+                let now = Instant::now();
+                for event in reply_batch.drain(..) {
+                    match event {
+                        ReplyEvent::Completed { id, generation: done_gen } => {
+                            if let Some(association) = associations.get_mut(&id)
+                                && association
+                                    .session
+                                    .as_ref()
+                                    .is_some_and(|session| session.generation == done_gen)
+                            {
+                                association.session = None;
                             }
-                            Err(error) => {
-                                tracing::warn!(
-                                    error = %format_args!("{error:#}"),
-                                    "Shadowsocks UDP reply"
-                                );
+                        }
+                        ReplyEvent::Packet {
+                            id,
+                            generation: reply_gen,
+                            packet,
+                        } => {
+                            if packet.payload.len() > 65507 {
+                                continue;
+                            }
+                            let Ok(target) = address(packet.target) else {
+                                continue;
+                            };
+                            let Some(association) = associations.get_mut(&id) else {
+                                continue;
+                            };
+                            if !association
+                                .session
+                                .as_ref()
+                                .is_some_and(|session| session.generation == reply_gen)
+                            {
+                                continue;
+                            }
+                            association.packet += 1;
+                            if association.packet >= PACKET_LIMIT {
+                                associations.remove(&id);
+                                continue;
+                            }
+                            let peer = association.peer;
+                            let server = association.server;
+                            let packet_id = association.packet;
+
+                            wire.clear();
+                            encrypt_server_payload(
+                                &crypto.context,
+                                METHOD,
+                                crypto.config.key(),
+                                &target,
+                                &control(id, server, packet_id),
+                                &packet.payload,
+                                &mut wire,
+                            );
+
+                            if wire.len() <= 65507 {
+                                match socket.send_to(&wire, peer).await {
+                                    Ok(_) => {
+                                        associations.touch(&id, now);
+                                    }
+                                    Err(error) => {
+                                        tracing::warn!(
+                                            error = %format_args!("{error:#}"),
+                                            "Shadowsocks UDP reply"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -349,20 +431,26 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                     association.session = Some(session);
                 }
 
-                let target = from_address(destination);
-                let payload = pool.copy(&buffer[..n]);
+                let mut destination = Some(destination);
                 // SAFETY: `association.session` was ensured `Some` above.
-                let send_result = association
+                let first = match association
                     .session
                     .as_ref()
                     .expect("active association session")
                     .tx
-                    .try_send(Packet {
-                        target: target.clone(),
-                        payload: payload.clone(),
-                    });
-
-                let delivered = match send_result {
+                    .try_reserve(n)
+                {
+                    Ok(permit) => {
+                        // SAFETY: `destination` was initialized `Some` above and is consumed once.
+                        permit.send(Packet {
+                            target: from_address(destination.take().expect("destination")),
+                            payload: pool.copy(&buffer[..n]),
+                        });
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                };
+                let delivered = match first {
                     Ok(()) => true,
                     Err(queue::Error::Full) => false,
                     Err(queue::Error::Closed) => {
@@ -377,7 +465,17 @@ async fn udp(socket: UdpSocket, context: ServerContext, crypto: Arc<Crypto>) -> 
                         ) else {
                             return Ok(());
                         };
-                        let ok = session.tx.try_send(Packet { target, payload }).is_ok();
+                        let ok = match session.tx.try_reserve(n) {
+                            Ok(permit) => {
+                                // SAFETY: `first` returned `Err`, so `destination` is still `Some`.
+                                permit.send(Packet {
+                                    target: from_address(destination.take().expect("destination")),
+                                    payload: pool.copy(&buffer[..n]),
+                                });
+                                true
+                            }
+                            Err(_) => false,
+                        };
                         association.session = Some(session);
                         ok
                     }
@@ -438,7 +536,8 @@ mod tests {
             &address(Endpoint::Domain {
                 name: "example.com".into(),
                 port: 53,
-            }),
+            })
+            .unwrap(),
             &control(client_id, 0, packet_id),
             &[],
             payload,
