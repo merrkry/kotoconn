@@ -391,14 +391,38 @@ fn response_edns(max_payload: u16) -> Edns {
 }
 
 /// Emitting truncates a response that exceeds `limit`; a response that still
-/// cannot be encoded becomes SERVFAIL.
+/// cannot be encoded becomes SERVFAIL. Truncated EDNS replies retain OPT per
+/// RFC 6891 section 7.
 fn encode(message: &Message, id: u16, limit: u16) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(512);
     let mut encoder = BinEncoder::new(&mut bytes);
     encoder.set_max_size(limit);
 
     match message.emit(&mut encoder) {
-        Ok(()) => Some(bytes),
+        Ok(()) => {
+            // Hickory emits OPT after the answer/authority/additional sections,
+            // so truncation can drop OPT when those records fill `limit`.
+            if let Some(edns) = &message.edns
+                && bytes.get(2).is_some_and(|flags| flags & 0x02 != 0)
+                && Message::from_vec(&bytes)
+                    .ok()
+                    .and_then(|m| m.edns)
+                    .is_none()
+            {
+                let mut minimal = Message::response(id, message.metadata.op_code);
+                minimal.metadata = message.metadata;
+                minimal.metadata.truncation = true;
+                minimal.queries = message.queries.clone();
+                minimal.edns = Some(response_edns(edns.max_payload()));
+                let mut retry = Vec::with_capacity(512);
+                let mut retry_encoder = BinEncoder::new(&mut retry);
+                retry_encoder.set_max_size(limit);
+                if minimal.emit(&mut retry_encoder).is_ok() {
+                    return Some(retry);
+                }
+            }
+            Some(bytes)
+        }
         Err(error) => {
             tracing::error!(%error, "encoding a DNS response failed");
             Message::error_msg(id, OpCode::Query, ResponseCode::ServFail)
@@ -733,5 +757,57 @@ mod tests {
         let out_edns = parsed.edns.unwrap();
         assert_eq!(out_edns.version(), 0);
         assert!(out_edns.options().as_ref().is_empty());
+
+        // Truncated EDNS responses must retain OPT within the advertised UDP budget.
+        struct LargeAnswer;
+        impl Handler for LargeAnswer {
+            fn handle(
+                &self,
+                request: DnsRequest,
+                _: DnsRequestInfo,
+            ) -> BoxFuture<'_, Result<DnsHandlerResult>> {
+                Box::pin(async move {
+                    let (mut message, _) = request.into_parts();
+                    message.metadata.message_type = MessageType::Response;
+                    let qname = message.queries[0].name.clone();
+                    for _ in 0..10 {
+                        message
+                            .answers
+                            .push(hickory_server::proto::rr::Record::from_rdata(
+                                qname.clone(),
+                                60,
+                                hickory_server::proto::rr::RData::TXT(
+                                    hickory_server::proto::rr::rdata::TXT::new(vec![
+                                        "x".repeat(100),
+                                    ]),
+                                ),
+                            ));
+                    }
+                    Ok(DnsHandlerResult::Response(
+                        hickory_server::proto::op::DnsResponse::from_message(message)?,
+                    ))
+                })
+            }
+        }
+        let large_responder =
+            Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(LargeAnswer));
+        let mut edns_512 = plain.clone();
+        let mut edns = Edns::new();
+        edns.set_max_payload(512);
+        edns_512.edns = Some(edns);
+        let reply = large_responder
+            .respond(
+                edns_512.to_vec().unwrap(),
+                "127.0.0.1:53".parse().unwrap(),
+                TransportProtocol::Udp,
+            )
+            .await
+            .unwrap();
+        assert!(reply.len() <= 512);
+        let parsed = Message::from_vec(&reply).unwrap();
+        assert!(parsed.metadata.truncation);
+        let out_edns = parsed.edns.expect("truncated EDNS reply retains OPT");
+        assert_eq!(out_edns.version(), 0);
+        assert_eq!(out_edns.max_payload(), 512);
     }
 }

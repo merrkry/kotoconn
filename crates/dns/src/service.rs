@@ -42,7 +42,9 @@ enum Slot {
 pub struct Service {
     config: DnsServiceConfig,
     runtime: Runtime,
-    connections: Arc<[Mutex<Slot>; 2]>,
+    /// Single-flight pooled TCP connection. UDP exchanges bind a fresh carrier
+    /// association per query (matching Hickory's per-query UDP socket lifecycle).
+    tcp_connection: Arc<Mutex<Slot>>,
     generation: std::sync::atomic::AtomicU64,
     cache: Option<ResponseCache>,
     /// Whether truncated UDP responses are retried over TCP through the same carrier.
@@ -77,7 +79,7 @@ impl Service {
                 scope,
                 finished: CancellationToken::new(),
             },
-            connections: Arc::new([Mutex::new(Slot::Empty), Mutex::new(Slot::Empty)]),
+            tcp_connection: Arc::new(Mutex::new(Slot::Empty)),
             generation: std::sync::atomic::AtomicU64::new(0),
             cache,
             tcp_fallback,
@@ -146,13 +148,30 @@ impl Service {
         protocol: TransportProtocol,
         deadline: tokio::time::Instant,
     ) -> Result<DnsResponse> {
-        let slot = match protocol {
-            TransportProtocol::Tcp => 0,
-            TransportProtocol::Udp => 1,
-        };
+        if protocol == TransportProtocol::Udp {
+            let conn_scope = self.runtime.scope.child();
+            let _close_scope = conn_scope.clone().close_on_drop();
+            let runtime = Runtime {
+                carrier: self.runtime.carrier.clone(),
+                scope: conn_scope,
+                finished: CancellationToken::new(),
+            };
+            let exchange = UdpClientStream::builder(self.config.upstream.server, runtime)
+                .with_timeout(Some(self.config.timeout))
+                .exchange();
+            return match tokio::time::timeout_at(deadline, exchange.send(request).next()).await {
+                Ok(Some(result)) => result.map_err(anyhow::Error::from),
+                Ok(None) => Err(anyhow::Error::from(NetError::from(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "DNS upstream closed without a response",
+                )))),
+                Err(_) => Err(anyhow::Error::from(NetError::Timeout)),
+            };
+        }
+
         let mut reconnected = false;
         loop {
-            let (connection, reused) = self.acquire(slot, protocol, deadline).await?;
+            let (connection, reused) = self.acquire_tcp(deadline).await?;
 
             let result = match tokio::time::timeout_at(
                 deadline,
@@ -169,21 +188,18 @@ impl Service {
             };
             if let Err(error) = &result {
                 let broken = error.is_connection_closed() || connection.finished.is_cancelled();
-                // Evict TCP connections on any error (including timeout) so a half-open
-                // or stalled TCP stream cannot poison subsequent pooled queries; keep
-                // healthy UDP associations across single-query packet timeouts.
-                if broken || protocol == TransportProtocol::Tcp {
-                    let mut cached = self.connections[slot].lock().await;
-                    if matches!(
-                        &*cached,
-                        Slot::Ready(current) if current.generation == connection.generation
-                    ) {
-                        *cached = Slot::Empty;
-                    }
+                // Evict the pooled TCP connection on any error (including timeout) so
+                // a half-open or stalled TCP stream cannot poison subsequent queries.
+                let mut cached = self.tcp_connection.lock().await;
+                if matches!(
+                    &*cached,
+                    Slot::Ready(current) if current.generation == connection.generation
+                ) {
+                    *cached = Slot::Empty;
                 }
                 // A server may close an idle pooled TCP connection. Reconnect once
                 // for that failure; deadlines and DNS error responses are not retried.
-                if reused && !reconnected && protocol == TransportProtocol::Tcp && broken {
+                if reused && !reconnected && broken {
                     reconnected = true;
                     continue;
                 }
@@ -192,14 +208,9 @@ impl Service {
         }
     }
 
-    async fn acquire(
-        &self,
-        slot: usize,
-        protocol: TransportProtocol,
-        deadline: tokio::time::Instant,
-    ) -> Result<(Connection, bool)> {
+    async fn acquire_tcp(&self, deadline: tokio::time::Instant) -> Result<(Connection, bool)> {
         let mut waiter = {
-            let mut cached = self.connections[slot].lock().await;
+            let mut cached = self.tcp_connection.lock().await;
             if matches!(
                 &*cached,
                 Slot::Ready(connection) if connection.finished.is_cancelled()
@@ -218,7 +229,7 @@ impl Service {
                         generation,
                         result: rx.clone(),
                     };
-                    let connections = self.connections.clone();
+                    let slot = self.tcp_connection.clone();
                     let server = self.config.upstream.server;
                     let timeout = self.config.timeout;
                     let carrier = self.runtime.carrier.clone();
@@ -231,26 +242,17 @@ impl Service {
                             scope: conn_scope,
                             finished: CancellationToken::new(),
                         };
-                        let created = match protocol {
-                            TransportProtocol::Tcp => {
-                                // Configure Hickory with the full service timeout; each
-                                // caller bounds its own wait with `timeout_at(deadline)`.
-                                TcpClientStream::exchange(
-                                    server,
-                                    None,
-                                    timeout,
-                                    // Multiplexing is limited by the DNS transaction-ID space.
-                                    Some(usize::from(u16::MAX) + 1),
-                                    runtime.clone(),
-                                )
-                                .await
-                            }
-                            TransportProtocol::Udp => {
-                                Ok(UdpClientStream::builder(server, runtime.clone())
-                                    .with_timeout(Some(timeout))
-                                    .exchange())
-                            }
-                        };
+                        // Configure Hickory with the full service timeout; each
+                        // caller bounds its own wait with `timeout_at(deadline)`.
+                        let created = TcpClientStream::exchange(
+                            server,
+                            None,
+                            timeout,
+                            // Multiplexing is limited by the DNS transaction-ID space.
+                            Some(usize::from(u16::MAX) + 1),
+                            runtime.clone(),
+                        )
+                        .await;
                         let outcome = match created {
                             Ok(handle) => {
                                 let connection = Connection {
@@ -259,7 +261,7 @@ impl Service {
                                     finished: runtime.finished,
                                     _scope: close_scope,
                                 };
-                                let mut cached = connections[slot].lock().await;
+                                let mut cached = slot.lock().await;
                                 if matches!(
                                     &*cached,
                                     Slot::Connecting { generation: g, .. } if *g == generation
@@ -269,7 +271,7 @@ impl Service {
                                 DialState::Ready(connection)
                             }
                             Err(error) => {
-                                let mut cached = connections[slot].lock().await;
+                                let mut cached = slot.lock().await;
                                 if matches!(
                                     &*cached,
                                     Slot::Connecting { generation: g, .. } if *g == generation
