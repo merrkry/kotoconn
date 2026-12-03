@@ -404,6 +404,12 @@ async fn custom_thenables_preserve_promise_resolution_semantics() {
                     });
                     return promise;
                 }
+                if (name === 'proxy-throwing-prototype') {
+                    return new Proxy(
+                        { then(resolve) { resolve([k.ip('192.0.2.13')]); } },
+                        { getPrototypeOf() { throw new Error('prototype unavailable'); } },
+                    );
+                }
                 return [];
             }"#,
         ),
@@ -415,6 +421,7 @@ async fn custom_thenables_preserve_promise_resolution_semantics() {
         ("microtask-order", "192.0.2.10"),
         ("shadowed-call", "192.0.2.11"),
         ("promise-then-getter", "192.0.2.12"),
+        ("proxy-throwing-prototype", "192.0.2.13"),
     ] {
         assert_eq!(
             script.resolve(&handler, name).await.unwrap(),

@@ -613,15 +613,16 @@ export async function subscription(
     return applied;
   };
 
-  const abortIfStopped = (created: readonly Outbound[]) => {
-    if (!signal.aborted) return false;
-    for (const outbound of created) {
-      try {
-        outbound.close();
-      } catch (error) {
-        log("warn", `subscription outbound cleanup failed: ${String(error)}`);
-      }
+  const closeOutbound = (outbound: Outbound) => {
+    try {
+      outbound.close();
+    } catch (error) {
+      log("warn", `subscription outbound cleanup failed: ${String(error)}`);
     }
+  };
+
+  const abortIfStopped = () => {
+    if (!signal.aborted) return false;
     if (!initialized) {
       throw signal.reason ?? new Error("subscription aborted");
     }
@@ -629,26 +630,47 @@ export async function subscription(
   };
 
   const apply = async () => {
-    if (abortIfStopped([])) return;
+    if (abortIfStopped()) return;
     const loaded = await options.load();
-    if (abortIfStopped([])) return;
+    if (abortIfStopped()) return;
 
-    const created: Outbound[] = [];
-    const resolved = await Promise.all(
-      [...loaded].map(async ([key, config]): Promise<[string, Outbound] | undefined> => {
-        const existing = outbounds.get(key);
-        if (existing) return [key, existing];
-        try {
-          const outbound = await daemon.outbound(config);
-          created.push(outbound);
-          return [key, outbound];
-        } catch (error) {
-          log("warn", `subscription outbound ${key} failed: ${String(error)}`);
-          return undefined;
-        }
-      }),
-    );
-    if (abortIfStopped(created)) return;
+    const created = new Set<Outbound>();
+    const closeCreated = () => {
+      for (const outbound of created) {
+        created.delete(outbound);
+        closeOutbound(outbound);
+      }
+    };
+    signal.addEventListener("abort", closeCreated, { once: true });
+    let resolved: ([string, Outbound] | undefined)[];
+    try {
+      resolved = await Promise.all(
+        [...loaded].map(async ([key, config]): Promise<[string, Outbound] | undefined> => {
+          const existing = outbounds.get(key);
+          if (existing) return [key, existing];
+          if (signal.aborted) return undefined;
+          try {
+            const outbound = await daemon.outbound(config);
+            if (signal.aborted) {
+              closeOutbound(outbound);
+              return undefined;
+            }
+            created.add(outbound);
+            return [key, outbound];
+          } catch (error) {
+            log("warn", `subscription outbound ${key} failed: ${String(error)}`);
+            return undefined;
+          }
+        }),
+      );
+    } finally {
+      signal.removeEventListener("abort", closeCreated);
+    }
+    if (signal.aborted) {
+      closeCreated();
+      abortIfStopped();
+      return;
+    }
 
     const next = new Map<string, Outbound>();
     for (const entry of resolved) {

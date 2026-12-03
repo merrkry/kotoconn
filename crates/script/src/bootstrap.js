@@ -6,6 +6,9 @@
 const { createRequire, registerHooks } = require("node:module");
 const { readFileSync } = require("node:fs");
 const { fileURLToPath, pathToFileURL } = require("node:url");
+const {
+  types: { isPromise },
+} = require("node:util");
 
 const [, entry] = process.argv;
 
@@ -230,7 +233,7 @@ function invoke(fn, input, call) {
   }
   const onFulfilled = (value) => internal.settle(call, true, value);
   const onRejected = (error) => internal.settle(call, false, describe(error));
-  if (result instanceof Promise && then === promiseThen) {
+  if (isPromise(result) && then === promiseThen) {
     reflectApply(promiseThen, result, [onFulfilled, onRejected]);
     return;
   }
