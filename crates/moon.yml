@@ -2,9 +2,7 @@ language: rust
 fileGroups:
   rust_format:
     - /mise.toml
-    - /Cargo.toml
     - /crates/**/*.rs
-    - /crates/**/Cargo.toml
     - /e2e/anytls/**/*.rs
   rust_toolchain:
     - /mise.toml
@@ -40,7 +38,9 @@ fileGroups:
     - /crates/**/*
     - /packages/api/src/**/*
     - /e2e/anytls/**/*.rs
-    - /external/smoltcp/**/*
+    - /external/smoltcp/Cargo.toml
+    - /external/smoltcp/build.rs
+    - /external/smoltcp/src/**/*
 tasks:
   format:
     inputs: ["@group(rust_format)"]

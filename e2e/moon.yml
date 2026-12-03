@@ -11,6 +11,12 @@ tasks:
       cache: false
   build:
     deps: [build-app, build-runtime, build-anytls]
+  check-anytls-peer:
+    command: sh -c 'test -z "$(gofmt -l e2e/anytls/reference)" && go -C e2e/anytls/reference vet -mod=readonly ./...'
+    env:
+      CGO_ENABLED: "0"
+      GOTOOLCHAIN: local
+    inputs: [/e2e/anytls/reference/**/*, /mise.toml, $KOTOCONN_BUILD_HOST]
   build-anytls-peer:
     command: go -C e2e/anytls/reference build -mod readonly -trimpath -o ../../../target/anytls-interop/anytls-go-peer .
     env:
@@ -37,6 +43,8 @@ tasks:
       cache: false
   test-isolation:
     command: uv run --no-project python e2e/tun_support/check_isolation.py
+    # Wait for image builds so their temporary build containers do not alter
+    # host network snapshots taken concurrently by check_isolation.py.
     deps: [rust:build-linux-debug, build]
     options:
       cache: false

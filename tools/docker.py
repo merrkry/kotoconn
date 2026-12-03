@@ -19,7 +19,9 @@ def main():
     cache = None
     export = None
 
-    if cache_root:
+    if cache_root and args.target == "test-runtime":
+        # Only cache the slow base/Python runtime layers; app and anytls-interop
+        # repackage freshly built binaries on each commit and would bloat cache.
         cache = Path(cache_root).resolve() / args.target
         export = cache.with_name(cache.name + "-next")
         if export.exists():

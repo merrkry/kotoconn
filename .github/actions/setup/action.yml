@@ -22,14 +22,29 @@ runs:
     - uses: actions/cache@v5
       with:
         path: |
-          ${{ steps.stores.outputs.pnpm }}
-          ${{ steps.stores.outputs.uv }}
           ${{ steps.stores.outputs.cargo }}/registry
           ${{ steps.stores.outputs.cargo }}/git
-          ${{ steps.stores.outputs.go-mod }}
-        key: deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml') }}-${{ hashFiles('Cargo.lock', 'pnpm-lock.yaml', 'uv.lock', 'e2e/anytls/reference/go.mod', 'e2e/anytls/reference/go.sum') }}
+        key: deps-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
         restore-keys: |
-          deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('mise.toml') }}-
+          deps-cargo-${{ runner.os }}-${{ runner.arch }}-
+    - uses: actions/cache@v5
+      with:
+        path: ${{ steps.stores.outputs.pnpm }}
+        key: deps-pnpm-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml') }}
+        restore-keys: |
+          deps-pnpm-${{ runner.os }}-${{ runner.arch }}-
+    - uses: actions/cache@v5
+      with:
+        path: ${{ steps.stores.outputs.uv }}
+        key: deps-uv-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('uv.lock') }}
+        restore-keys: |
+          deps-uv-${{ runner.os }}-${{ runner.arch }}-
+    - uses: actions/cache@v5
+      with:
+        path: ${{ steps.stores.outputs.go-mod }}
+        key: deps-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('e2e/anytls/reference/go.mod', 'e2e/anytls/reference/go.sum') }}
+        restore-keys: |
+          deps-go-${{ runner.os }}-${{ runner.arch }}-
     - uses: actions/cache@v5
       with:
         path: |
