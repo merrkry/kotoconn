@@ -54,8 +54,6 @@ def corpus(ipv6: bool, sequence: int, port: int):
         value = checksum(pseudo(17, len(segment)) + segment) or 0xFFFF
         return segment[:6] + struct.pack("!H", value) + segment[8:]
 
-    # This independent valid twin must reach the socket server during mixed runs.
-    yield "positive-control", ip(17, udp(b"CONTROL" + sequence.to_bytes(8, "big")))
     segment = udp(b"INVALID-checksum" + sequence.to_bytes(8, "big"))
     value = int.from_bytes(segment[6:8], "big")
     wrong = 2 if value == 1 else 1
@@ -87,6 +85,9 @@ def corpus(ipv6: bool, sequence: int, port: int):
         yield "tcp-flags" if flags == 3 else "tcp-offset", ip(6, segment)
     for length in (1, 8, 19, 39):
         yield "truncated-header", ip(17, udp(b"INVALID-truncated"))[:length]
+    # Sent last so its arrival confirms the malformed corpus ahead of it was
+    # already injected.
+    yield "positive-control", ip(17, udp(b"CONTROL" + sequence.to_bytes(8, "big")))
 
 
 class Injector:

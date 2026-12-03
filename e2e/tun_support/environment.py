@@ -549,10 +549,12 @@ def traffic(
         tool.send("start")
         thread = threading.Thread(target=sample, daemon=True)
         thread.start()
-        result = tool.event(
-            "complete",
-            timeout=spec.get("duration_ms", 0) / 1000 + spec.get("timeout", 30) + 10,
+        complete_timeout = (
+            spec.get("duration_ms", 0) / 1000
+            + spec.get("timeout", 30) * (2 if inject else 1)
+            + 10
         )
+        result = tool.event("complete", timeout=complete_timeout)
         wall = time.monotonic() - started
         after = {
             "daemon": resource(daemon.process.pid),

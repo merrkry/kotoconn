@@ -1085,14 +1085,25 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
         export default async function (daemon) {
             const config = (label) => ({ label, via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound() });
             let phase = 0;
-            let bReady;
-            let cEntered;
-            let releaseC;
+            let bReady, cEntered, cReady, releaseC, dEntered, releaseD;
             const bCreated = new Promise((resolve) => { bReady = resolve; });
             const cStarted = new Promise((resolve) => { cEntered = resolve; });
+            const cCreated = new Promise((resolve) => { cReady = resolve; });
             const cGate = new Promise((resolve) => { releaseC = resolve; });
+            const dStarted = new Promise((resolve) => { dEntered = resolve; });
+            const dGate = new Promise((resolve) => { releaseD = resolve; });
             let updates = 0;
-            let bOutbound;
+            let bOutbound, cOutbound;
+
+            const assertClosed = async (outbound, message) => {
+                let rejected = false;
+                try {
+                    await daemon.outbound({ via: outbound, resolveServer: () => [], protocol: k.directOutbound() });
+                } catch (error) {
+                    rejected = String(error).includes('referenced resource is closed');
+                }
+                if (!rejected) throw Error(message);
+            };
 
             const wrappedDaemon = {
                 signal: daemon.signal,
@@ -1101,10 +1112,18 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
                         cEntered();
                         await cGate;
                     }
+                    if (cfg.label === 'd') {
+                        dEntered();
+                        await dGate;
+                    }
                     const outbound = await daemon.outbound(cfg);
                     if (cfg.label === 'b') {
                         bOutbound = outbound;
                         bReady();
+                    }
+                    if (cfg.label === 'c') {
+                        cOutbound = outbound;
+                        cReady();
                     }
                     return outbound;
                 },
@@ -1115,25 +1134,25 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
                 load: async () => {
                     phase++;
                     if (phase === 1) return new Map([['a', config('a')]]);
-                    return new Map([['a', config('a')], ['b', config('b')], ['c', config('c')]]);
+                    return new Map([['a', config('a')], ['b', config('b')], ['c', config('c')], ['d', config('d')]]);
                 },
                 update: () => { updates++; },
             });
             const pending = sub.refresh();
-            await Promise.all([bCreated, cStarted]);
+            await Promise.all([bCreated, cStarted, dStarted]);
             // Flush microtasks so `b` is recorded in the in-flight batch before closing.
             await Promise.resolve();
             sub.close();
-            // `b` must be closed immediately on `close()`, without waiting for `c` to resolve.
-            let bRejected = false;
-            try {
-                await daemon.outbound({ via: bOutbound, resolveServer: () => [], protocol: k.directOutbound() });
-            } catch (error) {
-                bRejected = String(error).includes('referenced resource is closed');
-            }
-            if (!bRejected) throw Error('completed sibling outbound stayed open until batch finished');
+            // `b` must be closed immediately on `close()`, without waiting for `c` or `d`.
+            await assertClosed(bOutbound, 'completed sibling outbound stayed open until batch finished');
 
+            // Releasing `c` while `d` is still pending must close `c` as soon as it resolves.
             releaseC();
+            await cCreated;
+            await Promise.resolve();
+            await assertClosed(cOutbound, 'late outbound stayed open while the final sibling was pending');
+
+            releaseD();
             await pending;
             if (updates !== 1) throw Error(`closed subscription called update: ${updates}`);
             if (sub.outbounds.length !== 1) throw Error('closed subscription replaced outbounds');
@@ -1146,8 +1165,9 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
     use kotoconn_config::ResourceId;
     use std::num::NonZeroU64;
     let id = |id| ResourceId(NonZeroU64::new(id).unwrap());
-    assert_eq!(recorder.created().len(), 3);
+    assert_eq!(recorder.created().len(), 4);
     assert_eq!(recorder.ended(id(1)), None);
     assert_eq!(recorder.ended(id(2)), Some(Ending::Abort));
     assert_eq!(recorder.ended(id(3)), Some(Ending::Abort));
+    assert_eq!(recorder.ended(id(4)), Some(Ending::Abort));
 }

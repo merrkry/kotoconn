@@ -12,7 +12,7 @@ use clap::{Parser, ValueEnum};
 use serde_json::json;
 use std::{io::Write, net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncBufReadExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, BufReader},
     sync::{Barrier, oneshot, watch},
     task::JoinSet,
     time::Instant,
@@ -139,6 +139,15 @@ fn main() -> Result<()> {
 }
 
 async fn run(args: Args) -> Result<()> {
+    run_with_hooks(args, BufReader::new(tokio::io::stdin()), emit, None).await
+}
+
+async fn run_with_hooks(
+    args: Args,
+    input: impl AsyncBufRead + Unpin,
+    mut emit_event: impl FnMut(serde_json::Value) -> Result<()>,
+    on_flows_done: Option<oneshot::Sender<()>>,
+) -> Result<()> {
     ensure!(
         args.source.is_ipv4() == args.target.is_ipv4(),
         "address families differ"
@@ -190,8 +199,8 @@ async fn run(args: Args) -> Result<()> {
         "udp_server_receive_buffer_requested": args.udp_server_receive_buffer,
         "udp_server_receive_buffer_actual": receive_buffer,
     });
-    let mut input = BufReader::new(tokio::io::stdin()).lines();
-    emit(json!({"event": "ready", "settings": settings}))?;
+    let mut input = input.lines();
+    emit_event(json!({"event": "ready", "settings": settings}))?;
     if args.controlled {
         ensure!(
             input.next_line().await?.as_deref() == Some("start"),
@@ -252,19 +261,22 @@ async fn run(args: Args) -> Result<()> {
         flows.push(flow);
     }
     let _ = stop.send(());
+    server.await??;
+    if let Some(done) = on_flows_done {
+        let _ = done.send(());
+    }
     if args.expect_positive_control {
         wait_for_positive_control(Duration::from_secs(args.timeout), &mut positive_control_rx)
             .await;
     }
     let _ = udp_stop.send(());
-    server.await??;
     let positive_controls = udp_server.await??;
     flows.sort_by_key(|v| v["flow"].as_u64());
     let elapsed = started.elapsed();
     let active = last_completed
         .map_or(elapsed, |at| at.saturating_duration_since(started))
         .min(elapsed);
-    emit(json!({
+    emit_event(json!({
         "event": "complete",
         "schema_version": 1,
         "seconds": elapsed.as_secs_f64(),
@@ -330,35 +342,64 @@ mod tests {
             &[1]
         };
         for &batch in batches {
-            let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-            let port = probe.local_addr().unwrap().port();
-            drop(probe);
+            let tcp_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = tcp_probe.local_addr().unwrap().port();
+            drop(tcp_probe);
 
-            let args = Arc::new(
-                Args::try_parse_from([
-                    "traffic",
-                    "--source",
-                    "127.0.0.1",
-                    "--target",
-                    "127.0.0.1",
-                    "--port",
-                    &port.to_string(),
-                    "--udp-echo-batch",
-                    &batch.to_string(),
-                    "--expect-positive-control",
-                ])
-                .unwrap(),
-            );
-            let (udp_stop, udp_stopping) = oneshot::channel();
-            let (udp_server, _, mut controls_rx) = udp::serve(args, udp_stopping).await.unwrap();
-            let peer: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-
-            let waiter = tokio::spawn(async move {
-                wait_for_positive_control(Duration::from_secs(5), &mut controls_rx).await;
-                let _ = udp_stop.send(());
+            let args = Args::try_parse_from([
+                "traffic",
+                "--source",
+                "127.0.0.1",
+                "--target",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--protocol",
+                "tcp",
+                "--workload",
+                "bulk",
+                "--connections",
+                "1",
+                "--rounds",
+                "1",
+                "--bytes",
+                "16",
+                "--timeout",
+                "5",
+                "--udp-echo-batch",
+                &batch.to_string(),
+                "--expect-positive-control",
+            ])
+            .unwrap();
+            let (events_tx, mut events_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (flows_done_tx, flows_done_rx) = oneshot::channel();
+            let task = tokio::spawn(async move {
+                run_with_hooks(
+                    args,
+                    BufReader::new(tokio::io::empty()),
+                    move |event| {
+                        let _ = events_tx.send(event);
+                        Ok(())
+                    },
+                    Some(flows_done_tx),
+                )
+                .await
             });
 
-            // A regular datagram does not release the waiter.
+            let ready = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(ready["event"], "ready");
+
+            // Wait until the traffic flow inside `run_with_hooks` has finished.
+            tokio::time::timeout(Duration::from_secs(5), flows_done_rx)
+                .await
+                .unwrap()
+                .unwrap();
+
+            // A regular datagram still echoes and does not complete the run.
+            let peer: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
             let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
             client.send_to(b"ordinary", peer).await.unwrap();
             let mut reply = [0u8; 64];
@@ -367,9 +408,12 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(&reply[..n], b"ordinary");
-            assert!(!waiter.is_finished());
+            assert!(
+                events_rx.try_recv().is_err(),
+                "completed before CONTROL arrived"
+            );
 
-            // Sending CONTROL wakes the waiter and stops the UDP server with count 1.
+            // Sending CONTROL after flows finish releases the server and completes with count 1.
             client.send_to(b"CONTROL12345678", peer).await.unwrap();
             let (n, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut reply))
                 .await
@@ -377,11 +421,17 @@ mod tests {
                 .unwrap();
             assert_eq!(&reply[..n], b"CONTROL12345678");
 
-            tokio::time::timeout(Duration::from_secs(5), waiter)
+            let complete = tokio::time::timeout(Duration::from_secs(5), events_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(udp_server.await.unwrap().unwrap(), 1);
+            assert_eq!(complete["event"], "complete");
+            assert_eq!(complete["positive_controls"], 1);
+            tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
         }
     }
 }
