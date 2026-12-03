@@ -1,5 +1,14 @@
 {
   "plugins": ["typescript"],
-  "categories": { "correctness": "error" },
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error",
+    "perf": "error"
+  },
+  "rules": {
+    "no-await-in-loop": "off",
+    "no-shadow": "off",
+    "no-underscore-dangle": "off"
+  },
   "ignorePatterns": ["**/generated.d.ts", "**/dist/**"]
 }
