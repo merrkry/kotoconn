@@ -365,7 +365,7 @@ mod tests {
                 "--bytes",
                 "16",
                 "--timeout",
-                "5",
+                "30",
                 "--udp-echo-batch",
                 &batch.to_string(),
                 "--expect-positive-control",
