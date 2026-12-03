@@ -6,7 +6,9 @@ use crate::{
 use anyhow::ensure;
 use bytes::Bytes;
 use cronet::{BidirectionalStream, BidirectionalStreamHandle, BidirectionalStreamHandler, Header};
-use kotoconn_protocol::{BoxStream, ChunkBuffer, Scope, Stream, with_handshake_timeout};
+use kotoconn_protocol::{
+    BoxStream, ChunkBuffer, Scope, Stream, pool::Pool, with_handshake_timeout,
+};
 use std::{
     cell::UnsafeCell,
     future::poll_fn,
@@ -327,39 +329,12 @@ struct NativeIo {
     session: Arc<OwnedSession>,
 }
 
-impl AsyncRead for NativeIo {
-    fn poll_read(
-        self: Pin<&mut Self>,
+impl NativeIo {
+    fn poll_start_read(
+        &self,
+        mut state: MutexGuard<'_, State>,
         cx: &mut Context<'_>,
-        out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if out.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let mut state = self.session.shared.lock()?;
-        failure(&state)?;
-        match &mut state.read {
-            ReadState::Buffered(range) => {
-                let n = out.remaining().min(range.len());
-                let start = range.start;
-                // SAFETY: `ReadState::Buffered` proves Cronet is not writing `read_buf`,
-                // and we hold `state`.
-                let read_buf = unsafe { &*self.session.shared.read_buf.get() };
-                out.put_slice(&read_buf[start..start + n]);
-                range.start += n;
-                if range.start == range.end {
-                    state.read = ReadState::Idle;
-                }
-                return Poll::Ready(Ok(()));
-            }
-            ReadState::Eof => return Poll::Ready(Ok(())),
-            ReadState::Reading => {
-                state.reader = Some(cx.waker().clone());
-                return Poll::Pending;
-            }
-            ReadState::Idle => {}
-        }
-
         match state.phase {
             StreamPhase::Terminal => Poll::Ready(Ok(())),
             StreamPhase::Starting | StreamPhase::Canceling => {
@@ -393,6 +368,43 @@ impl AsyncRead for NativeIo {
                 Poll::Pending
             }
         }
+    }
+}
+
+impl AsyncRead for NativeIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let mut state = self.session.shared.lock()?;
+        failure(&state)?;
+        match &mut state.read {
+            ReadState::Buffered(range) => {
+                let n = out.remaining().min(range.len());
+                let start = range.start;
+                // SAFETY: `ReadState::Buffered` proves Cronet is not writing `read_buf`,
+                // and we hold `state`.
+                let read_buf = unsafe { &*self.session.shared.read_buf.get() };
+                out.put_slice(&read_buf[start..start + n]);
+                range.start += n;
+                if range.start == range.end {
+                    state.read = ReadState::Idle;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            ReadState::Eof => return Poll::Ready(Ok(())),
+            ReadState::Reading => {
+                state.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            ReadState::Idle => {}
+        }
+
+        self.poll_start_read(state, cx)
     }
 }
 
@@ -495,7 +507,39 @@ impl AsyncWrite for NativeIo {
     }
 }
 
-impl Stream for NativeIo {}
+impl Stream for NativeIo {
+    fn poll_read_chunk(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        _buffer: &mut ChunkBuffer,
+    ) -> Poll<io::Result<Bytes>> {
+        let mut state = self.session.shared.lock()?;
+        failure(&state)?;
+        match &state.read {
+            ReadState::Buffered(range) => {
+                let range = range.clone();
+                // SAFETY: `ReadState::Buffered` proves Cronet is not writing `read_buf`,
+                // and we hold `state`. Copy directly into a pooled chunk to avoid the
+                // intermediate `RECEIVE_SCRATCH` copy used by the default `AsyncRead` path.
+                let read_buf = unsafe { &*self.session.shared.read_buf.get() };
+                let bytes = Pool::shared().copy(&read_buf[range]);
+                state.read = ReadState::Idle;
+                return Poll::Ready(Ok(bytes));
+            }
+            ReadState::Eof => return Poll::Ready(Ok(Bytes::new())),
+            ReadState::Reading => {
+                state.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            ReadState::Idle => {}
+        }
+        match self.poll_start_read(state, cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(Bytes::new())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
 
 struct Tunnel {
     io: Padding<NativeIo>,

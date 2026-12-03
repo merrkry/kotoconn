@@ -137,12 +137,17 @@ impl p::Server for Server {
                                         bool::from(value.as_bytes().ct_eq(authorization.as_bytes()))
                                     });
                                 if !authenticated {
-                                    response.send_response(
+                                    if let Err(error) = response.send_response(
                                         Response::builder()
                                             .status(StatusCode::NOT_FOUND)
                                             .body(())?,
                                         true,
-                                    )?;
+                                    ) {
+                                        tracing::debug!(
+                                            %error,
+                                            "Naive H2 stream closed before auth rejection"
+                                        );
+                                    }
                                     continue;
                                 }
 
@@ -152,12 +157,17 @@ impl p::Server for Server {
                                     .filter(|_| request.method() == Method::CONNECT)
                                     .and_then(|value| authority::parse(value.as_str()).ok());
                                 let Some(destination) = destination else {
-                                    response.send_response(
+                                    if let Err(error) = response.send_response(
                                         Response::builder()
                                             .status(StatusCode::BAD_REQUEST)
                                             .body(())?,
                                         true,
-                                    )?;
+                                    ) {
+                                        tracing::debug!(
+                                            %error,
+                                            "Naive H2 stream closed before bad-request reply"
+                                        );
+                                    }
                                     continue;
                                 };
                                 let padded = request.headers().contains_key("padding");
@@ -166,7 +176,16 @@ impl p::Server for Server {
                                     reply = reply.header("padding", padding::header(true));
                                 }
                                 // Admission precedes routing, as with the other inbound adapters.
-                                let send = response.send_response(reply.body(())?, false)?;
+                                let send = match response.send_response(reply.body(())?, false) {
+                                    Ok(send) => send,
+                                    Err(error) => {
+                                        tracing::debug!(
+                                            %error,
+                                            "Naive H2 stream closed before CONNECT reply"
+                                        );
+                                        continue;
+                                    }
+                                };
                                 let io = Padding::new(H2Io::new(request.into_body(), send), padded);
                                 let session = scope.child();
                                 let handler = handler.clone();
@@ -223,6 +242,27 @@ impl H2Io {
             }
         }
     }
+    fn poll_reserve_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        wanted: usize,
+    ) -> Poll<io::Result<usize>> {
+        if self.shutdown {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        if wanted == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        self.send.reserve_capacity(wanted);
+        while self.send.capacity() == 0 {
+            match ready!(self.send.poll_capacity(cx)) {
+                Some(Ok(_)) => {}
+                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
+                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            }
+        }
+        Poll::Ready(Ok(wanted.min(self.send.capacity())))
+    }
 }
 
 impl AsyncRead for H2Io {
@@ -254,23 +294,11 @@ impl AsyncWrite for H2Io {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        if self.shutdown {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if bytes.is_empty() {
+        let wanted = bytes.len().min(64 * 1024);
+        let n = ready!(self.poll_reserve_write(cx, wanted))?;
+        if n == 0 {
             return Poll::Ready(Ok(0));
         }
-        let wanted = bytes.len().min(16 * 1024);
-        self.send.reserve_capacity(wanted);
-        while self.send.capacity() == 0 {
-            match ready!(self.send.poll_capacity(cx)) {
-                Some(Ok(_)) => {}
-                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            }
-        }
-
-        let n = wanted.min(self.send.capacity());
         self.send
             .send_data(Bytes::copy_from_slice(&bytes[..n]), false)
             .map_err(io::Error::other)?;
@@ -318,22 +346,10 @@ impl p::Stream for H2Io {
         cx: &mut Context<'_>,
         bytes: &mut Bytes,
     ) -> Poll<io::Result<usize>> {
-        if self.shutdown {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-        }
-        if bytes.is_empty() {
+        let n = ready!(self.poll_reserve_write(cx, bytes.len()))?;
+        if n == 0 {
             return Poll::Ready(Ok(0));
         }
-        let wanted = bytes.len().min(16 * 1024);
-        self.send.reserve_capacity(wanted);
-        while self.send.capacity() == 0 {
-            match ready!(self.send.poll_capacity(cx)) {
-                Some(Ok(_)) => {}
-                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
-                None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-            }
-        }
-        let n = wanted.min(self.send.capacity());
         let chunk = bytes.split_to(n);
         self.send
             .send_data(chunk, false)
@@ -404,5 +420,98 @@ mod tests {
             stopping.cancel();
             assert!(opening.await.unwrap().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn h2io_writes_large_chunks_without_16k_cap_and_isolates_stream_resets() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(256 * 1024)
+                .initial_connection_window_size(256 * 1024)
+                .handshake::<_, Bytes>(a)
+                .await
+                .unwrap();
+            let (req, mut resp) = conn.accept().await.unwrap().unwrap();
+            let send = resp
+                .send_response(
+                    Response::builder().status(StatusCode::OK).body(()).unwrap(),
+                    false,
+                )
+                .unwrap();
+            let mut io = H2Io::new(req.into_body(), send);
+            let drive = tokio::spawn(async move {
+                while let Some(res) = conn.accept().await {
+                    let (_req, mut resp) = res.unwrap();
+                    let _ = resp.send_response(
+                        Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(())
+                            .unwrap(),
+                        true,
+                    );
+                }
+            });
+            let mut payload = Bytes::from(vec![0xabu8; 48 * 1024]);
+            let written = std::future::poll_fn(|cx| {
+                p::Stream::poll_write_chunk(Pin::new(&mut io), cx, &mut payload)
+            })
+            .await
+            .unwrap();
+            assert_eq!(written, 48 * 1024);
+            assert!(payload.is_empty());
+            io.shutdown().await.unwrap();
+            let mut back = Vec::new();
+            io.read_to_end(&mut back).await.unwrap();
+            assert_eq!(back, b"ok");
+            drive.abort();
+        });
+
+        let (mut client, h2_conn) = h2::client::Builder::new()
+            .initial_window_size(256 * 1024)
+            .initial_connection_window_size(256 * 1024)
+            .handshake::<_, Bytes>(b)
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = h2_conn.await;
+        });
+
+        let req = http::Request::builder()
+            .method(Method::CONNECT)
+            .uri("example.com:443")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut send_stream) = client.send_request(req, false).unwrap();
+
+        // Reset a second stream before response arrives; the primary stream must survive.
+        let req2 = http::Request::builder()
+            .method(Method::GET)
+            .uri("https://example.com/")
+            .body(())
+            .unwrap();
+        let (resp2_fut, mut send2) = client.send_request(req2, true).unwrap();
+        send2.send_reset(h2::Reason::CANCEL);
+        drop(resp2_fut);
+
+        let resp = resp_fut.await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        let mut received = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let chunk = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(chunk.len());
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(received.len(), 48 * 1024);
+        assert!(received.iter().all(|&b| b == 0xab));
+        send_stream
+            .send_data(Bytes::from_static(b"ok"), true)
+            .unwrap();
+
+        server_task.await.unwrap();
+        conn_task.abort();
     }
 }
