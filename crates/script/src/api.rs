@@ -4,9 +4,8 @@
 
 use crate::convert::{FromJs, IntoJs, Result, camel_case, within};
 use napi::{
-    Env, JsValue,
+    Env,
     bindgen_prelude::{FunctionCallContext, ToNapiValue, Unknown},
-    sys,
 };
 use std::marker::PhantomData;
 use ts_rs::TS;
@@ -140,46 +139,48 @@ macro_rules! api_install {
             $(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
         }
     ) => {
-        /// Adds the functions to `object`, bound to `host`.
+        /// Adds the functions to `object` via `napi_define_properties` without capturing `Host`.
         pub(crate) fn $install(
             env: &napi::Env,
             object: &mut napi::bindgen_prelude::Object<'_>,
-            host: &std::rc::Rc<Host>,
         ) -> crate::convert::Result<()> {
-            $({
-                let host = host.clone();
-                let js_name = $crate::convert::camel_case(stringify!($name));
-                let function = env.create_function_from_closure::<(), napi::sys::napi_value, _>(
-                    &js_name,
-                    move |context| {
+            let specs = [
+                $({
+                    unsafe extern "C" fn callback(
+                        raw_env: napi::sys::napi_env,
+                        info: napi::sys::napi_callback_info,
+                    ) -> napi::sys::napi_value {
                         #[allow(clippy::needless_lifetimes)]
                         fn dispatch<'env>(
-                            host: &Host,
                             env: &'env napi::Env,
-                            context: &napi::bindgen_prelude::FunctionCallContext<'_>,
-                        ) -> crate::convert::Result<napi::sys::napi_value> {
+                            _args: &[napi::bindgen_prelude::Unknown<'env>],
+                        ) -> crate::convert::Result<napi::bindgen_prelude::Unknown<'env>> {
                             #[allow(unused_variables, clippy::needless_lifetimes)]
                             fn $name<'env>(
                                 $host: &Host,
                                 $env: &'env napi::Env $(, $arg: $ty)*
                             ) -> crate::convert::Result<$ret> $body
 
-                            let _ = context;
-                            let mut _index = 0;
+                            let host = Host::get(env)?;
+                            let mut _index = 0usize;
                             $(
-                                let $arg: $ty = crate::api::argument(env, context, _index, stringify!($arg))?;
+                                let $arg: $ty = crate::class::cb_arg(env, _args, _index, stringify!($arg))?;
                                 _index += 1;
                             )*
-                            let result = $name(host, env $(, $arg)*)?;
-                            crate::api::returned(env, result)
+                            let result = $name(&host, env $(, $arg)*)?;
+                            crate::convert::IntoJs::into_js(result, env)
                         }
-                        let env: &napi::Env = &*context.env;
-                        dispatch(&host, env, &context)
-                    },
-                )?;
-                napi::bindgen_prelude::JsObjectValue::set_named_property(object, &js_name, function)?;
-            })*
-            Ok(())
+                        const ARGC: usize = 0 $(+ { let _ = stringify!($arg); 1 })*;
+                        // SAFETY: Node-API invokes `callback` with live `raw_env` and `info`.
+                        unsafe { crate::class::invoke_function::<ARGC>(raw_env, info, dispatch) }
+                    }
+                    crate::class::FunctionSpec {
+                        js_name: $crate::convert::camel_case(stringify!($name)),
+                        callback,
+                    }
+                }),*
+            ];
+            crate::class::define_functions(env, object, &specs)
         }
     };
 }
@@ -200,10 +201,6 @@ pub(crate) fn argument<'env, T: FromJs<'env>>(
         ().into_unknown(env)?
     };
     T::from_js(env, value).map_err(|error| within(&camel_case(name), error))
-}
-
-pub(crate) fn returned<'env>(env: &'env Env, value: impl IntoJs<'env>) -> Result<sys::napi_value> {
-    Ok(value.into_js(env)?.raw())
 }
 
 /// The result of a method that returns no value.

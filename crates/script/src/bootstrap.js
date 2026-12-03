@@ -190,7 +190,7 @@ function resolveApiModule(specifier, parentURL) {
   const resolved = new URL(specifier, parentURL).href;
   if (!resolved.startsWith(API_BASE) || !resolved.endsWith(".js")) return undefined;
   const target = `${resolved.slice(0, -3)}.ts`;
-  return Object.hasOwn(internal.api, target) ? target : undefined;
+  return internal.loadApi(target) !== undefined ? target : undefined;
 }
 
 function resolveTsSibling(specifier, parentURL) {
@@ -237,8 +237,11 @@ registerHooks({
       ].join("\n");
       return { format: "module", source, shortCircuit: true };
     }
-    if (Object.hasOwn(internal.api, url)) {
-      return { format: "module", source: internal.api[url], shortCircuit: true };
+    if (url.startsWith(API_BASE)) {
+      const source = internal.loadApi(url);
+      if (source !== undefined) {
+        return { format: "module", source, shortCircuit: true };
+      }
     }
     if (url === LOADER) {
       const source = "module.exports = (url) => import(url);";
@@ -263,17 +266,30 @@ function describe(value) {
   }
 }
 
+const pendingCalls = new FinalizationRegistry((call) => internal.abandon(call));
+
 /** Awaits a thenable whose `.then` property was already read once and reports its settled result. */
 function awaitThenable(result, then, call) {
-  const onFulfilled = (value) => internal.settle(call, true, value);
-  const onRejected = (error) => internal.settle(call, false, describe(error));
+  const token = {};
+  let settled = false;
+  const settle = (fulfilled, value) => {
+    if (settled) return;
+    settled = true;
+    pendingCalls.unregister(token);
+    internal.settle(call, fulfilled, value);
+  };
+  const onFulfilled = (value) => settle(true, value);
+  const onRejected = (error) => settle(false, describe(error));
   if (isPromise(result) && then === promiseThen) {
+    pendingCalls.register(result, call, token);
     reflectApply(promiseThen, result, [onFulfilled, onRejected]);
     return;
   }
-  Promise.resolve()
-    .then(() => new Promise((resolve, reject) => reflectApply(then, result, [resolve, reject])))
-    .then(onFulfilled, onRejected);
+  const chained = Promise.resolve().then(
+    () => new Promise((resolve, reject) => reflectApply(then, result, [resolve, reject])),
+  );
+  pendingCalls.register(chained, call, token);
+  reflectApply(promiseThen, chained, [onFulfilled, onRejected]);
 }
 
 function isShutdownAbort(error) {

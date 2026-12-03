@@ -131,15 +131,14 @@ impl Resources for Recorder {
 }
 
 /// Writes `sources`, relative paths and their contents, to a new directory under
-/// Cargo's scratch directory for tests, and returns the directory.
-pub fn write(sources: &[(&str, &str)]) -> std::path::PathBuf {
+/// Cargo's scratch directory for tests, and returns the directory handle.
+pub fn write(sources: &[(&str, &str)]) -> tempfile::TempDir {
     let directory = tempfile::Builder::new()
         .prefix("policy-")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
-        .unwrap()
-        .keep();
+        .unwrap();
     for (name, source) in sources {
-        let path = directory.join(name);
+        let path = directory.path().join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, source).unwrap();
     }
@@ -158,7 +157,7 @@ pub async fn start_with(
     sources: &[(&str, &str)],
 ) -> Result<(Script, Arc<Recorder>), kotoconn_script::Error> {
     let directory = write(sources);
-    let script = Script::start(&directory.join("main.ts"), recorder.clone())?;
+    let script = Script::start(&directory.path().join("main.ts"), recorder.clone())?;
     script.ready().await?;
     Ok((script, recorder))
 }

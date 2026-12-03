@@ -43,11 +43,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut generated = String::from("const API_SOURCES: &[(&str, &str)] = &[\n");
-    for (rel, path) in files {
-        let path_str = path
-            .to_str()
-            .ok_or_else(|| format!("non-UTF-8 path: {}", path.display()))?;
-        generated.push_str(&format!("    ({rel:?}, include_str!({path_str:?})),\n"));
+    for (rel, _) in files {
+        let include = format!("/../../packages/api/src/{rel}");
+        generated.push_str(&format!(
+            "    ({rel:?}, include_str!(concat!(env!(\"CARGO_MANIFEST_DIR\"), {include:?}))),\n"
+        ));
     }
     generated.push_str("];\n");
 

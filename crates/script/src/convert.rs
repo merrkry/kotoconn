@@ -195,11 +195,12 @@ impl<'env, T: FromJs<'env>> FromJs<'env> for Vec<T> {
 
 impl<'env, T: IntoJs<'env>> IntoJs<'env> for Vec<T> {
     fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
-        let values = self
-            .into_iter()
-            .map(|value| value.into_js(env))
-            .collect::<Result<Vec<_>>>()?;
-        Array::from_vec(env, values)?.into_unknown(env)
+        let len = u32::try_from(self.len()).map_err(|_| invalid("array too large"))?;
+        let mut array = env.create_array(len)?;
+        for (index, value) in self.into_iter().enumerate() {
+            array.set(index as u32, value.into_js(env)?)?;
+        }
+        array.into_unknown(env)
     }
 }
 
@@ -280,7 +281,7 @@ impl<'env> IntoJs<'env> for std::net::SocketAddr {
 impl<'env, K> FromJs<'env> for config::Handler<K> {
     fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
         let callback = Callback::from_js(env, value)?;
-        Host::get(env)?.register(callback)
+        Host::with_sync(env, |host| host.register(callback))
     }
 }
 

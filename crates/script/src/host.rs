@@ -35,7 +35,12 @@ use tracing::Instrument;
 
 /// Receives the settled result of a call through `Host::invoke`: the value, or a
 /// description of what the call threw or rejected with.
-pub(crate) type Settled = Box<dyn FnOnce(&Env, std::result::Result<Unknown<'_>, String>)>;
+pub(crate) trait PendingCall {
+    /// Returns true once the native waiter has dropped its receiver and no longer needs the result.
+    fn is_closed(&self) -> bool;
+
+    fn settle(self: Box<Self>, env: &Env, result: std::result::Result<Unknown<'_>, String>);
+}
 
 /// Functions of the bootstrap script that native code calls.
 pub(crate) struct Bootstrap {
@@ -70,9 +75,10 @@ pub(crate) struct Host {
     /// Functions that native references keep registered.
     handlers: RefCell<HashMap<NonZeroU64, Callback>>,
     next_handler: Cell<u64>,
-    /// Calls waiting for `settle`.
-    calls: RefCell<HashMap<u64, Settled>>,
+    /// Calls waiting for `settle` or `abandon`.
+    calls: RefCell<HashMap<u64, Box<dyn PendingCall>>>,
     next_call: Cell<u64>,
+    next_prune: Cell<usize>,
 }
 
 /// Keeps a handler registered until the last native reference drops.
@@ -108,6 +114,7 @@ impl Host {
             next_handler: Cell::new(0),
             calls: RefCell::default(),
             next_call: Cell::new(0),
+            next_prune: Cell::new(64),
         }
     }
 
@@ -116,6 +123,17 @@ impl Host {
         env.get_instance_data::<Rc<Self>>()?
             .map(|host| host.clone())
             .ok_or_else(|| invalid("kotoconn is only available on the policy's main thread"))
+    }
+
+    /// Borrows the environment's host without cloning `Rc<Host>`.
+    ///
+    /// Callers must not invoke JavaScript inside `f`, since re-entering `env.get_instance_data`
+    /// while this borrow is live would alias the instance-data reference.
+    pub fn with_sync<R>(env: &Env, f: impl FnOnce(&Self) -> Result<R>) -> Result<R> {
+        let host = env
+            .get_instance_data::<Rc<Self>>()?
+            .ok_or_else(|| invalid("kotoconn is only available on the policy's main thread"))?;
+        f(host)
     }
 
     /// Registers a function for native calls until the returned reference and all
@@ -186,29 +204,32 @@ impl Host {
 
     /// Calls a registered handler. Native callers hold a reference for the whole
     /// call, so a called handler is still registered.
-    pub fn call_handler<F>(&self, env: &Env, id: NonZeroU64, input: Unknown<'_>, done: F)
-    where
-        F: FnOnce(&Env, std::result::Result<Unknown<'_>, String>) + 'static,
-    {
+    pub fn call_handler<C: PendingCall + 'static>(
+        &self,
+        env: &Env,
+        id: NonZeroU64,
+        input: Unknown<'_>,
+        done: C,
+    ) {
         let handlers = self.handlers.borrow();
         let Some(handler) = handlers.get(&id) else {
             drop(handlers);
-            return done(env, Err("handler is no longer registered".into()));
+            return Box::new(done).settle(env, Err("handler is no longer registered".into()));
         };
         let function = handler.unknown(env);
         drop(handlers);
 
         match function {
             Ok(function) => self.invoke(env, function, input, done),
-            Err(error) => done(env, Err(self.clear_error(env, error).to_string())),
+            Err(error) => {
+                let message = self.clear_error(env, error).to_string();
+                Box::new(done).settle(env, Err(message));
+            }
         }
     }
 
     /// Runs shutdown: aborts `daemon.signal` and waits for the entry function to finish unwinding.
-    pub fn shutdown<F>(&self, env: &Env, done: F)
-    where
-        F: FnOnce(&Env, std::result::Result<Unknown<'_>, String>) + 'static,
-    {
+    pub fn shutdown<C: PendingCall + 'static>(&self, env: &Env, done: C) {
         match self
             .bootstrap
             .shutdown
@@ -216,23 +237,22 @@ impl Host {
             .and_then(|function| Ok((function, Undefined.into_js(env)?)))
         {
             Ok((function, input)) => self.invoke(env, function, input, done),
-            Err(error) => done(env, Err(self.clear_error(env, error).to_string())),
+            Err(error) => {
+                let message = self.clear_error(env, error).to_string();
+                Box::new(done).settle(env, Err(message));
+            }
         }
     }
 
-    fn invoke<F>(&self, env: &Env, function: Unknown<'_>, input: Unknown<'_>, done: F)
-    where
-        F: FnOnce(&Env, std::result::Result<Unknown<'_>, String>) + 'static,
-    {
-        let undefined = match Undefined.into_js(env) {
-            Ok(undefined) => undefined,
-            Err(error) => {
-                let message = self.clear_error(env, error).to_string();
-                done(env, Err(message));
-                self.discard_stray_exception(env, "invoke");
-                return;
-            }
-        };
+    fn call_and_extract_then<'env>(
+        &self,
+        env: &'env Env,
+        function: Unknown<'_>,
+        input: Unknown<'_>,
+    ) -> std::result::Result<(Unknown<'env>, Option<Unknown<'env>>), String> {
+        let undefined = Undefined
+            .into_js(env)
+            .map_err(|error| self.clear_error(env, error).to_string())?;
         let arg = input.raw();
         let mut result_raw = ptr::null_mut();
         // SAFETY: `env` is active on this thread; `undefined`, `function`, and `arg` live in the
@@ -248,68 +268,68 @@ impl Host {
             )
         };
         if status != sys::Status::napi_ok {
-            let message = self.clear_status(env, status).to_string();
-            done(env, Err(message));
-            self.discard_stray_exception(env, "invoke");
-            return;
+            return Err(self.clear_status(env, status).to_string());
         }
         // SAFETY: `napi_call_function` succeeded and returned `result_raw` in the current scope.
         let result = unsafe { Unknown::from_raw_unchecked(env.raw(), result_raw) };
 
-        let result_type = match result.get_type() {
-            Ok(ty) => ty,
-            Err(error) => {
-                let message = self.clear_error(env, error).to_string();
-                done(env, Err(message));
+        let result_type = result
+            .get_type()
+            .map_err(|error| self.clear_error(env, error).to_string())?;
+        if !matches!(result_type, ValueType::Object | ValueType::Function) {
+            return Ok((result, None));
+        }
+
+        let mut then_raw = ptr::null_mut();
+        // SAFETY: `result` is an object or function in `env`; `"then"` is NUL-terminated.
+        let status = unsafe {
+            sys::napi_get_named_property(env.raw(), result.raw(), c"then".as_ptr(), &mut then_raw)
+        };
+        if status != sys::Status::napi_ok {
+            return Err(self.clear_status(env, status).to_string());
+        }
+        // SAFETY: `napi_get_named_property` succeeded and returned `then_raw` in scope.
+        let then = unsafe { Unknown::from_raw_unchecked(env.raw(), then_raw) };
+        let then_type = then
+            .get_type()
+            .map_err(|error| self.clear_error(env, error).to_string())?;
+        Ok((result, (then_type == ValueType::Function).then_some(then)))
+    }
+
+    fn invoke<C: PendingCall + 'static>(
+        &self,
+        env: &Env,
+        function: Unknown<'_>,
+        input: Unknown<'_>,
+        done: C,
+    ) {
+        let (result, then) = match self.call_and_extract_then(env, function, input) {
+            Ok(outcome) => outcome,
+            Err(message) => {
+                Box::new(done).settle(env, Err(message));
                 self.discard_stray_exception(env, "invoke");
                 return;
             }
         };
 
-        let then = if matches!(result_type, ValueType::Object | ValueType::Function) {
-            let mut then_raw = ptr::null_mut();
-            // SAFETY: `result` is an object or function in `env`; `"then"` is NUL-terminated.
-            let status = unsafe {
-                sys::napi_get_named_property(
-                    env.raw(),
-                    result.raw(),
-                    c"then".as_ptr(),
-                    &mut then_raw,
-                )
-            };
-            if status != sys::Status::napi_ok {
-                let message = self.clear_status(env, status).to_string();
-                done(env, Err(message));
-                self.discard_stray_exception(env, "invoke");
-                return;
-            }
-            // SAFETY: `napi_get_named_property` succeeded and returned `then_raw` in scope.
-            let then = unsafe { Unknown::from_raw_unchecked(env.raw(), then_raw) };
-            match then.get_type() {
-                Ok(ValueType::Function) => Some(then),
-                Ok(_) => None,
-                Err(error) => {
-                    let message = self.clear_error(env, error).to_string();
-                    done(env, Err(message));
-                    self.discard_stray_exception(env, "invoke");
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-
-        // Fast path: non-thenable return values settle synchronously without boxing `Settled`,
-        // touching `Host.calls`, or round-tripping through JS `awaitThenable` / `internal.settle`.
+        // Fast path: non-thenable return values settle synchronously without touching
+        // `Host.calls` or round-tripping through JS `awaitThenable` / `internal.settle`.
         let Some(then) = then else {
-            done(env, Ok(result));
+            Box::new(done).settle(env, Ok(result));
             self.discard_stray_exception(env, "invoke");
             return;
         };
 
         let call = self.next_call.get() + 1;
         self.next_call.set(call);
-        self.calls.borrow_mut().insert(call, Box::new(done));
+        {
+            let mut calls = self.calls.borrow_mut();
+            if calls.len() >= self.next_prune.get() {
+                calls.retain(|_, pending| !pending.is_closed());
+                self.next_prune.set((calls.len() * 2).max(64));
+            }
+            calls.insert(call, Box::new(done));
+        }
 
         let awaited = self
             .bootstrap
@@ -320,8 +340,9 @@ impl Host {
             });
         if let Err(error) = awaited {
             let message = self.clear_error(env, error).to_string();
-            if let Some(done) = self.calls.borrow_mut().remove(&call) {
-                done(env, Err(message));
+            let done = self.calls.borrow_mut().remove(&call);
+            if let Some(done) = done {
+                done.settle(env, Err(message));
             }
         }
         self.discard_stray_exception(env, "invoke");
@@ -330,11 +351,22 @@ impl Host {
     /// Delivers the result of a call started by `invoke`.
     pub fn settle(&self, env: &Env, call: u64, result: std::result::Result<Unknown<'_>, String>) {
         let done = self.calls.borrow_mut().remove(&call);
-        debug_assert!(done.is_some(), "each call settles once");
         if let Some(done) = done {
-            done(env, result);
+            done.settle(env, result);
         }
         self.discard_stray_exception(env, "settle");
+    }
+
+    /// Fails a pending call whose JS promise was garbage-collected without settling.
+    pub fn abandon(&self, env: &Env, call: u64) {
+        let done = self.calls.borrow_mut().remove(&call);
+        if let Some(done) = done {
+            done.settle(
+                env,
+                Err("policy handler returned a promise that never settled".into()),
+            );
+        }
+        self.discard_stray_exception(env, "abandon");
     }
 
     /// Runs native work on Tokio and returns a promise for its converted result.
