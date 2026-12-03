@@ -316,3 +316,113 @@ async fn direct_tcp_respects_single_and_nested_control_cancellation() {
     root.close();
     root.wait().await;
 }
+
+#[tokio::test]
+async fn dropping_one_system_connection_keeps_shared_caller_scope_and_siblings_alive() {
+    use std::{future::poll_fn, time::Duration};
+    use tokio::io::AsyncWriteExt;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tcp_dest = target(listener.local_addr().unwrap());
+        let tcp_server = tokio::spawn(async move {
+            let (mut a, _) = listener.accept().await.unwrap();
+            let mut tag = [0u8; 1];
+            a.read_exact(&mut tag).await.unwrap();
+            let (mut b, _) = listener.accept().await.unwrap();
+            b.read_exact(&mut tag).await.unwrap();
+            assert_eq!(a.read(&mut [0]).await.unwrap(), 0);
+            let mut buf = [0u8; 4];
+            b.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"live");
+        });
+
+        let udp_echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_dest = target(udp_echo.local_addr().unwrap());
+        let udp_server = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            for _ in 0..2 {
+                let (n, peer) = udp_echo.recv_from(&mut buf).await.unwrap();
+                udp_echo.send_to(&buf[..n], peer).await.unwrap();
+            }
+        });
+
+        let root = Scope::new();
+        let system = System::new(root.clone(), Default::default()).unwrap();
+        let shared = root.child();
+
+        let mut tcp_a = system
+            .tcp_scoped(tcp_dest.clone(), shared.clone())
+            .await
+            .unwrap();
+        tcp_a.write_all(b"a").await.unwrap();
+        let mut tcp_b = system.tcp_scoped(tcp_dest, shared.clone()).await.unwrap();
+        tcp_b.write_all(b"b").await.unwrap();
+        let udp_a = system
+            .udp_scoped(udp_dest.clone(), shared.clone())
+            .await
+            .unwrap();
+        let mut udp_b = system
+            .udp_scoped(udp_dest.clone(), shared.clone())
+            .await
+            .unwrap();
+        let native_a = system
+            .udp_native_scoped(udp_dest.clone(), shared.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut native_b = system
+            .udp_native_scoped(udp_dest.clone(), shared.clone())
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Dropping one connection from each kind must not close the shared caller scope.
+        drop((tcp_a, udp_a, native_a));
+        assert!(!shared.is_closed());
+
+        tcp_b.write_all(b"live").await.unwrap();
+        tcp_server.await.unwrap();
+
+        udp_b
+            .tx
+            .send(Packet {
+                target: udp_dest.clone(),
+                payload: b"ping".as_slice().into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(udp_b.rx.recv().await.unwrap().payload, b"ping"[..]);
+
+        let packet = Packet {
+            target: udp_dest,
+            payload: b"pong".as_slice().into(),
+        };
+        assert_eq!(
+            poll_fn(|cx| native_b.io.poll_send(cx, std::slice::from_ref(&packet)))
+                .await
+                .unwrap(),
+            1
+        );
+        let mut received = Vec::new();
+        assert_eq!(
+            poll_fn(|cx| native_b.io.poll_recv(cx, &mut received))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(received[0].payload, b"pong"[..]);
+        udp_server.await.unwrap();
+
+        // Closing the shared caller scope revokes all remaining sibling connections.
+        shared.close();
+        shared.wait().await;
+        assert_eq!(tcp_b.read(&mut [0]).await.unwrap(), 0);
+        assert!(udp_b.scope.is_closed());
+        assert!(native_b.scope.is_closed());
+        root.close();
+        root.wait().await;
+    })
+    .await
+    .unwrap();
+}

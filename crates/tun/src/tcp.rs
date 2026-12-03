@@ -62,6 +62,7 @@ struct Shared {
     finish: AtomicBool,
     abort: AtomicBool,
     reset: AtomicBool,
+    retired: AtomicBool,
     queued: AtomicBool,
     ready: mpsc::UnboundedSender<FlowId>,
     id: FlowId,
@@ -90,6 +91,13 @@ pub(crate) struct Stream {
     head: Bytes,
     read_eof: bool,
     write_eof: bool,
+}
+
+#[cfg(test)]
+impl Stream {
+    pub(crate) fn rx_counters(&self) -> Arc<Counters> {
+        self.shared.rx.clone()
+    }
 }
 
 impl Drop for Stream {
@@ -220,15 +228,32 @@ impl kotoconn_protocol::Stream for Stream {
             return None;
         }
         let peer = peer.take()?;
+        let taken_prefix = std::mem::take(prefix);
         let head = std::mem::take(&mut self.head);
+        if self.shared.reset.load(Ordering::Acquire) || self.shared.retired.load(Ordering::Acquire)
+        {
+            drop((peer, taken_prefix, head));
+            self.read_eof = true;
+            self.write_eof = true;
+            return Some(Box::pin(async { Err(reset_error()) }));
+        }
         let (done, completion) = oneshot::channel();
         self.shared.attachment.push(direct::Attachment {
             peer,
-            prefix: std::mem::take(prefix),
+            prefix: taken_prefix,
             head,
             done,
         });
-        self.shared.wake();
+        // Pair with the SeqCst fence in Connection::drop so an attachment pushed
+        // concurrently with flow retirement is always drained by one side.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.shared.retired.load(Ordering::Relaxed) {
+            while let Some(attachment) = self.shared.attachment.pop() {
+                drop(attachment);
+            }
+        } else {
+            self.shared.wake();
+        }
         let cancellation = direct::Cancellation {
             shared: self.shared.clone(),
             armed: true,
@@ -427,6 +452,7 @@ impl Connection {
             finish: AtomicBool::new(false),
             abort: AtomicBool::new(false),
             reset: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             queued: AtomicBool::new(false),
             ready,
             id: FlowId::Tcp(flow, generation),
@@ -733,6 +759,13 @@ impl Drop for Connection {
     fn drop(&mut self) {
         if !self.closed_normally {
             self.shared.reset.store(true, Ordering::Release);
+        }
+        self.shared.retired.store(true, Ordering::Release);
+        // Pair with the SeqCst fence in Stream::take_over so any attachment
+        // pushed concurrently with retirement is dropped and fails its waiter.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        while let Some(attachment) = self.shared.attachment.pop() {
+            drop(attachment);
         }
         self.shared.reader.wake();
         self.shared.writer.wake();

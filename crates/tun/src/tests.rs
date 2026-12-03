@@ -1331,6 +1331,7 @@ async fn tcp_direct_drains_pre_handoff_outgoing_and_empty_chunk_writes_succeed()
 async fn direct_takeover_preserves_sniffed_prefix_and_unread_head_accounting() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let (mut stream, packets, mut replies, driver, server_seq) = accepted(false).await;
+        let rx = stream.rx_counters();
         let first_chunk: Vec<u8> = (0u8..64).collect();
         packets
             .send(segment(
@@ -1346,15 +1347,19 @@ async fn direct_takeover_preserves_sniffed_prefix_and_unread_head_accounting() {
         // Simulate partial sniffing: 16 bytes become Prefix, 48 bytes stay in Stream::head.
         let mut sniffed = [0u8; 16];
         stream.read_exact(&mut sniffed).await.unwrap();
+        assert_eq!(
+            rx.outstanding.load(std::sync::atomic::Ordering::Acquire),
+            48
+        );
         let mut prefixed =
             kotoconn_protocol::prefix(bytes::Bytes::copy_from_slice(&sniffed), Box::pin(stream));
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client_socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
-            .await
-            .unwrap();
-        let (mut peer_socket, _) = listener.accept().await.unwrap();
-        let mut peer: Option<kotoconn_protocol::BoxStream> = Some(Box::pin(client_socket));
+        let uploaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut peer: Option<kotoconn_protocol::BoxStream> = Some(Box::pin(ChunkedDirectPeer {
+            outgoing: b"reply".to_vec(),
+            uploaded: uploaded.clone(),
+            max_write: 10,
+        }));
         let mut extra = bytes::Bytes::new();
         let completion = prefixed
             .as_mut()
@@ -1374,14 +1379,6 @@ async fn direct_takeover_preserves_sniffed_prefix_and_unread_head_accounting() {
             ))
             .await
             .unwrap();
-
-        let peer_task = tokio::spawn(async move {
-            let mut uploaded = Vec::new();
-            peer_socket.read_to_end(&mut uploaded).await.unwrap();
-            peer_socket.write_all(b"reply").await.unwrap();
-            peer_socket.shutdown().await.unwrap();
-            uploaded
-        });
 
         let mut downloaded = Vec::new();
         let client_end = 101 + first_chunk.len() as i32 + trailing.len() as i32 + 1;
@@ -1412,16 +1409,148 @@ async fn direct_takeover_preserves_sniffed_prefix_and_unread_head_accounting() {
             }
         }
 
-        let uploaded = peer_task.await.unwrap();
         let expected_upload: Vec<u8> = (0u8..96).collect();
-        assert_eq!(uploaded, expected_upload);
-        assert_eq!(downloaded, b"reply");
         assert_eq!(completion.await.unwrap(), (96, 5));
+        assert_eq!(*uploaded.lock().unwrap(), expected_upload);
+        assert_eq!(downloaded, b"reply");
+        assert_eq!(rx.outstanding.load(std::sync::atomic::Ordering::Acquire), 0);
         driver.abort();
         let _ = driver.await;
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn direct_takeover_after_reset_returns_error_without_hanging() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut stream, packets, _replies, driver, server_seq) = accepted(false).await;
+        let first_chunk: Vec<u8> = (0u8..64).collect();
+        packets
+            .send(segment(
+                flow(false),
+                101,
+                Some(server_seq),
+                TcpControl::None,
+                &first_chunk,
+            ))
+            .await
+            .unwrap();
+
+        let mut sniffed = [0u8; 16];
+        stream.read_exact(&mut sniffed).await.unwrap();
+        let mut prefixed =
+            kotoconn_protocol::prefix(bytes::Bytes::copy_from_slice(&sniffed), Box::pin(stream));
+
+        // Client resets the connection after sniffing, retiring the TUN worker flow.
+        packets
+            .send(segment(
+                flow(false),
+                101 + first_chunk.len() as i32,
+                Some(server_seq),
+                TcpControl::Rst,
+                &[],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            driver.await.unwrap().unwrap_err().kind(),
+            io::ErrorKind::ConnectionReset
+        );
+
+        let uploaded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let peer: kotoconn_protocol::BoxStream = Box::pin(ChunkedDirectPeer {
+            outgoing: Vec::new(),
+            uploaded: uploaded.clone(),
+            max_write: 64,
+        });
+        let error = kotoconn_protocol::relay(&mut prefixed, peer)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
+        assert!(uploaded.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+struct ChunkedDirectPeer {
+    outgoing: Vec<u8>,
+    uploaded: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    max_write: usize,
+}
+
+impl tokio::io::AsyncRead for ChunkedDirectPeer {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if !self.outgoing.is_empty() {
+            let n = out.remaining().min(self.outgoing.len());
+            out.put_slice(&self.outgoing.drain(..n).collect::<Vec<_>>());
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for ChunkedDirectPeer {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let n = buf.len().min(self.max_write);
+        self.uploaded.lock().unwrap().extend_from_slice(&buf[..n]);
+        std::task::Poll::Ready(Ok(n))
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> std::task::Poll<io::Result<usize>> {
+        let mut remaining = self.max_write;
+        let mut written = 0;
+        let mut uploaded = self.uploaded.lock().unwrap();
+        for slice in bufs {
+            if remaining == 0 {
+                break;
+            }
+            let take = slice.len().min(remaining);
+            uploaded.extend_from_slice(&slice[..take]);
+            remaining -= take;
+            written += take;
+        }
+        std::task::Poll::Ready(Ok(written))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl kotoconn_protocol::Stream for ChunkedDirectPeer {
+    fn poll_direct(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<bool>> {
+        std::task::Poll::Ready(Ok(true))
+    }
 }
 
 struct DirectPeer {

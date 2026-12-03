@@ -70,8 +70,8 @@ impl System {
     }
 
     fn connection_scope(&self, caller: Scope) -> Scope {
-        if self.scope.is_strict_ancestor_of(&caller) {
-            caller
+        if self.scope.is_strict_ancestor_of(&caller) || self.scope.same_scope(&caller) {
+            caller.child()
         } else {
             self.scope.child().tracked_by(&caller)
         }

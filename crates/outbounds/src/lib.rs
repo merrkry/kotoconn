@@ -172,7 +172,9 @@ impl Connector for Outbound {
             match &self.target {
                 Target::Direct(carrier) => {
                     let stream = scope.run(carrier.tcp_scoped(target, scope.clone())).await?;
-                    if stream.scope().is_some_and(|lower| scope.same_scope(lower)) {
+                    if stream.scope().is_some_and(|lower| {
+                        scope.same_scope(lower) || scope.is_strict_ancestor_of(lower)
+                    }) {
                         Ok(stream)
                     } else {
                         stream_task(scope, async move { Ok(stream) })
@@ -234,7 +236,7 @@ impl Connector for Outbound {
 }
 
 fn follow_datagram(scope: Scope, lower: Scope) -> Result<()> {
-    if scope.same_scope(&lower) {
+    if scope.same_scope(&lower) || scope.is_strict_ancestor_of(&lower) {
         return Ok(());
     }
     let close = lower.clone().close_on_drop();
