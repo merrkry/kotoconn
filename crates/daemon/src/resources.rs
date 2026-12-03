@@ -515,9 +515,11 @@ impl Manager {
         let (outbound, lifetime) = self.open_outbound(id)?;
 
         ensure!(probe.length > 0, "a probe reads at least one response byte");
+        let probe_scope = Scope::new();
+        let _close_probe = probe_scope.clone().close_on_drop();
         let started = Instant::now();
         let exchange = async {
-            let mut stream = outbound.tcp_scoped(probe.target, Scope::new()).await?;
+            let mut stream = outbound.tcp_scoped(probe.target, probe_scope).await?;
             if !probe.request.is_empty() {
                 stream.write_all(&probe.request).await?;
             }

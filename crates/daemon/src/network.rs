@@ -80,10 +80,11 @@ impl p::InboundHandler for SessionHandler {
         );
         Box::pin(
             async move {
-                let registration = self
-                    .sessions
-                    .register(destination.clone(), TransportProtocol::Tcp, scope.clone())
-                    .await?;
+                let registration = self.sessions.register(
+                    destination.clone(),
+                    TransportProtocol::Tcp,
+                    scope.clone(),
+                );
                 tracing::Span::current().record("session_id", registration.id.0);
                 tracing::debug!("session started");
 

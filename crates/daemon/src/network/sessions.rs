@@ -1,7 +1,11 @@
-use anyhow::{Result, anyhow};
 use kotoconn_protocol::{Endpoint, Scope, TransportProtocol};
-use std::collections::HashMap;
-use tokio::sync::{mpsc, oneshot};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SessionId(pub u64);
@@ -24,94 +28,67 @@ impl SessionHandle {
     }
 }
 
-enum Command {
-    Register(
-        Endpoint,
-        TransportProtocol,
-        Scope,
-        mpsc::UnboundedSender<Command>,
-        oneshot::Sender<Registration>,
-    ),
-    Remove(SessionId),
-    List(oneshot::Sender<Vec<SessionHandle>>),
+struct SessionsInner {
+    next: AtomicU64,
+    sessions: Mutex<HashMap<SessionId, SessionHandle>>,
+}
+
+impl SessionsInner {
+    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, SessionHandle>> {
+        // Each operation performs a single insert, remove, or snapshot clone, so the
+        // map stays consistent even if a thread panicked elsewhere.
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Clone)]
 pub(crate) struct Sessions {
-    tx: mpsc::UnboundedSender<Command>,
+    inner: Arc<SessionsInner>,
 }
 
 pub(crate) struct Registration {
     pub(crate) id: SessionId,
-    tx: mpsc::UnboundedSender<Command>,
+    inner: Arc<SessionsInner>,
 }
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        let _ = self.tx.send(Command::Remove(self.id));
+        self.inner.lock().remove(&self.id);
     }
 }
 
 impl Sessions {
-    /// The registry task ends once the last handle drops.
     pub fn new() -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel();
-
-        tokio::spawn(async move {
-            let mut sessions = HashMap::new();
-            let mut next = 0;
-
-            while let Some(command) = rx.recv().await {
-                match command {
-                    Command::Register(destination, protocol, control, tx, reply) => {
-                        next += 1;
-                        let handle = SessionHandle {
-                            id: SessionId(next),
-                            destination,
-                            protocol,
-                            control,
-                        };
-                        sessions.insert(handle.id, handle.clone());
-                        let _ = reply.send(Registration { id: handle.id, tx });
-                    }
-                    Command::Remove(id) => {
-                        sessions.remove(&id);
-                    }
-                    Command::List(reply) => {
-                        let _ = reply.send(sessions.values().cloned().collect());
-                    }
-                }
-            }
-        });
-        Self { tx }
+        Self {
+            inner: Arc::new(SessionsInner {
+                next: AtomicU64::new(1),
+                sessions: Mutex::new(HashMap::new()),
+            }),
+        }
     }
 
-    pub(crate) async fn register(
+    pub(crate) fn register(
         &self,
         destination: Endpoint,
         protocol: TransportProtocol,
-        scope: Scope,
-    ) -> Result<Registration> {
-        let (tx, rx) = oneshot::channel();
-
-        self.tx.send(Command::Register(
+        control: Scope,
+    ) -> Registration {
+        let id = SessionId(self.inner.next.fetch_add(1, Ordering::Relaxed));
+        let handle = SessionHandle {
+            id,
             destination,
             protocol,
-            scope,
-            self.tx.clone(),
-            tx,
-        ))?;
-
-        Ok(rx.await?)
+            control,
+        };
+        let previous = self.inner.lock().insert(id, handle);
+        debug_assert!(previous.is_none(), "session IDs are unique");
+        Registration {
+            id,
+            inner: self.inner.clone(),
+        }
     }
 
-    pub async fn list(&self) -> Result<Vec<SessionHandle>> {
-        let (tx, rx) = oneshot::channel();
-
-        self.tx
-            .send(Command::List(tx))
-            .map_err(|_| anyhow!("session registry closed"))?;
-
-        Ok(rx.await?)
+    pub fn list(&self) -> Vec<SessionHandle> {
+        self.inner.lock().values().cloned().collect()
     }
 }
