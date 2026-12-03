@@ -87,6 +87,9 @@ static KNOWN_RECORD_TYPES: std::sync::LazyLock<Vec<(u16, &'static str)>> =
         (0..=u16::MAX)
             .filter_map(|code| {
                 let record_type = rr::RecordType::from(code);
+                if matches!(record_type, rr::RecordType::Unknown(_)) {
+                    return None;
+                }
                 let name: &'static str = record_type.into();
                 (name.parse::<rr::RecordType>().ok() == Some(record_type)).then_some((code, name))
             })

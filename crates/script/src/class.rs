@@ -11,7 +11,6 @@ use napi::{
 };
 use std::{
     any::Any,
-    cell::Cell,
     ffi::{CString, c_void},
     mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -61,14 +60,105 @@ pub(crate) trait RegisteredClass: NativeClass {
     fn constructor(classes: &Classes) -> &FunctionRef<(), ()>;
 }
 
-/// Defines `T`'s class in `env` and returns its persistent constructor reference and
-/// constructor value in the current handle scope.
+pub(crate) struct FunctionSpec {
+    pub js_name: String,
+    pub callback: unsafe extern "C" fn(sys::napi_env, sys::napi_callback_info) -> sys::napi_value,
+}
+
+/// Defines enumerable function properties on `object` without allocating per-function JS closures.
+pub(crate) fn define_functions(
+    env: &Env,
+    object: &mut napi::bindgen_prelude::Object<'_>,
+    specs: &[FunctionSpec],
+) -> Result<()> {
+    let names = specs
+        .iter()
+        .map(|spec| CString::new(spec.js_name.as_str()).map_err(|_| invalid("invalid property")))
+        .collect::<Result<Vec<_>>>()?;
+    let descriptors = specs
+        .iter()
+        .zip(&names)
+        .map(|(spec, name)| sys::napi_property_descriptor {
+            utf8name: name.as_ptr(),
+            name: ptr::null_mut(),
+            method: Some(spec.callback),
+            getter: None,
+            setter: None,
+            value: ptr::null_mut(),
+            attributes: sys::PropertyAttributes::writable
+                | sys::PropertyAttributes::enumerable
+                | sys::PropertyAttributes::configurable,
+            data: ptr::null_mut(),
+        })
+        .collect::<Vec<_>>();
+
+    // SAFETY: `env` and `object` are live on this thread; `names` and `descriptors` live
+    // for the entire `napi_define_properties` call.
+    check(unsafe {
+        sys::napi_define_properties(
+            env.raw(),
+            object.raw(),
+            descriptors.len(),
+            descriptors.as_ptr(),
+        )
+    })
+}
+
+/// Dispatches a Node-API standalone function callback, converting errors into JS exceptions.
 ///
 /// # Safety
-/// `constructing` must stay at a stable memory address for the entire lifetime of `env`.
-pub(crate) unsafe fn define_class<'env, T: NativeClass>(
+/// Must be called from a Node-API callback with its live `raw_env` and `info`.
+pub(crate) unsafe fn invoke_function<const N: usize>(
+    raw_env: sys::napi_env,
+    info: sys::napi_callback_info,
+    body: impl for<'env> FnOnce(&'env Env, &[Unknown<'env>]) -> Result<Unknown<'env>>,
+) -> sys::napi_value {
+    let env = Env::from_raw(raw_env);
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut argc = N;
+        let mut argv = [ptr::null_mut(); N];
+        // SAFETY: caller passes live `raw_env` and `info`; `argv` has capacity `N`.
+        check(unsafe {
+            sys::napi_get_cb_info(
+                raw_env,
+                info,
+                &mut argc,
+                if N == 0 {
+                    ptr::null_mut()
+                } else {
+                    argv.as_mut_ptr()
+                },
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        })?;
+        let argc = argc.min(N);
+        let mut args = [MaybeUninit::<Unknown<'_>>::uninit(); N];
+        for (slot, &raw) in args[..argc].iter_mut().zip(&argv[..argc]) {
+            // SAFETY: `napi_get_cb_info` populated `argv[..argc]` with live values in `env`.
+            slot.write(unsafe { Unknown::from_raw_unchecked(raw_env, raw) });
+        }
+        // SAFETY: the loop above initialized every element of `args[..argc]`.
+        let args = unsafe { std::slice::from_raw_parts(args.as_ptr().cast::<Unknown<'_>>(), argc) };
+        body(&env, args).map(|v| v.raw())
+    }));
+    match result {
+        Ok(Ok(raw)) => raw,
+        Ok(Err(error)) => throw(&env, error),
+        Err(payload) => throw(
+            &env,
+            napi::Error::new(
+                napi::Status::GenericFailure,
+                format!("native callback panicked: {}", panic_message(&*payload)),
+            ),
+        ),
+    }
+}
+
+/// Defines `T`'s class in `env` and returns its persistent constructor reference and
+/// constructor value in the current handle scope.
+pub(crate) fn define_class<'env, T: NativeClass>(
     env: &'env Env,
-    constructing: *const Cell<bool>,
 ) -> Result<(FunctionRef<(), ()>, Unknown<'env>)> {
     let class_name = CString::new(T::NAME).map_err(|_| invalid("invalid class name"))?;
     let properties = T::properties();
@@ -107,15 +197,14 @@ pub(crate) unsafe fn define_class<'env, T: NativeClass>(
 
     let mut constructor = ptr::null_mut();
     // SAFETY: `env` is active on this thread; `class_name`, `names`, and `descriptors`
-    // live for the entire `napi_define_class` call; `constructing` is guaranteed by the
-    // caller to remain valid at this address for the lifetime of `env`.
+    // live for the entire `napi_define_class` call.
     check(unsafe {
         sys::napi_define_class(
             env.raw(),
             class_name.as_ptr(),
             T::NAME.len() as isize,
             Some(construct),
-            constructing.cast_mut().cast(),
+            ptr::null_mut(),
             descriptors.len(),
             descriptors.as_ptr(),
             &mut constructor,
@@ -131,10 +220,10 @@ pub(crate) unsafe fn define_class<'env, T: NativeClass>(
     Ok((reference, ctor))
 }
 
-pub(crate) struct ConstructGuard<'a>(&'a Cell<bool>);
+pub(crate) struct ConstructGuard<'a>(&'a std::cell::Cell<bool>);
 
 impl<'a> ConstructGuard<'a> {
-    pub fn enter(constructing: &'a Cell<bool>) -> Self {
+    pub fn enter(constructing: &'a std::cell::Cell<bool>) -> Self {
         constructing.set(true);
         Self(constructing)
     }
@@ -366,7 +455,6 @@ unsafe extern "C" fn construct(
     let env = Env::from_raw(raw_env);
     let result = catch_unwind(AssertUnwindSafe(|| {
         let mut this = ptr::null_mut();
-        let mut data = ptr::null_mut();
         // SAFETY: Node-API invokes `construct` with valid `raw_env` and `info`.
         let status = unsafe {
             sys::napi_get_cb_info(
@@ -375,17 +463,15 @@ unsafe extern "C" fn construct(
                 ptr::null_mut(),
                 ptr::null_mut(),
                 &mut this,
-                &mut data,
+                ptr::null_mut(),
             )
         };
-        if status != sys::Status::napi_ok || data.is_null() {
+        if status != sys::Status::napi_ok {
             return Err(invalid("failed to construct native value"));
         }
 
-        // SAFETY: `data` points to `Classes::constructing` (`Box<Cell<bool>>`), whose heap
-        // address is stable and lives in `env`'s instance data for the entire JS lifetime.
-        let constructing = unsafe { &*data.cast::<Cell<bool>>() };
-        if constructing.replace(false) {
+        let allowed = Host::with_sync(&env, |host| Ok(host.classes.take_constructing()))?;
+        if allowed {
             Ok(this)
         } else {
             Err(invalid("native values cannot be constructed directly"))

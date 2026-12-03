@@ -26,8 +26,9 @@ export function dnsResolver(query: DnsQuery): (name: string) => Promise<IpAddr[]
   const lookup = async (name: string, type: "A" | "AAAA") => {
     const request = dnsRequest(name, type);
     const response = await query(request);
-    if (response.code !== "NOERROR" && response.code !== "NXDOMAIN") {
-      throw new Error(`${type} query for ${name} returned ${response.code}`);
+    const code = response.code;
+    if (code !== "NOERROR" && code !== "NXDOMAIN") {
+      throw new Error(`${type} query for ${name} returned ${code}`);
     }
 
     // Addresses count only for the queried name and the aliases its CNAME chain reaches.

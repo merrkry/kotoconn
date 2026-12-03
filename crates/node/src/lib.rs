@@ -124,12 +124,17 @@ pub fn run<F: FnMut(i32)>(
     struct State<F> {
         on_exit: F,
         errors: Vec<String>,
+        panic: Option<Box<dyn std::any::Any + Send>>,
     }
 
     extern "C" fn exited<F: FnMut(i32)>(code: c_int, data: *mut c_void) {
         // SAFETY: `data` points to the `State<F>` that outlives `kotoconn_node_run`.
         let state = unsafe { &mut *data.cast::<State<F>>() };
-        (state.on_exit)(code);
+        if let Err(payload) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (state.on_exit)(code)))
+        {
+            state.panic = Some(payload);
+        }
     }
 
     extern "C" fn failed<F>(message: *const c_char, data: *mut c_void) {
@@ -141,6 +146,7 @@ pub fn run<F: FnMut(i32)>(
     let mut state = State {
         on_exit,
         errors: Vec::new(),
+        panic: None,
     };
     // SAFETY: the strings and `state` outlive the call, which runs the callbacks only on
     // this thread before it returns. `stop` stays borrowed meanwhile.
@@ -158,6 +164,10 @@ pub fn run<F: FnMut(i32)>(
             (&raw mut state).cast(),
         )
     };
+
+    if let Some(payload) = state.panic {
+        std::panic::resume_unwind(payload);
+    }
 
     if state.errors.is_empty() {
         Ok(code)
@@ -248,5 +258,16 @@ mod tests {
         let reused = run(&args, "", test_binding(), &stop, |_| {})
             .expect_err("reusing a Stop handle should fail");
         assert!(reused.to_string().contains("already been used"), "{reused}");
+
+        let panicked = std::panic::catch_unwind(|| {
+            let _ = run(
+                &args,
+                "process.exit(9);",
+                test_binding(),
+                &Stop::new(),
+                |code| panic!("exit callback boom {code}"),
+            );
+        });
+        assert!(panicked.is_err(), "panic in on_exit should unwind cleanly");
     }
 }

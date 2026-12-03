@@ -25,6 +25,7 @@ use std::{
     },
 };
 use tokio::sync::{oneshot, watch};
+use tokio_util::sync::CancellationToken;
 
 pub type NativeFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -81,6 +82,7 @@ pub struct Script {
     ready: watch::Receiver<Option<Result<(), Error>>>,
     done: watch::Receiver<Option<Result<(), Error>>>,
     finished: watch::Receiver<Option<Result<(), Error>>>,
+    stopped: CancellationToken,
     stop: Arc<kotoconn_node::Stop>,
     stopping: Arc<AtomicBool>,
 }
@@ -112,6 +114,7 @@ impl Script {
             ready: started.ready,
             done: started.done,
             finished: started.finished,
+            stopped: started.stopped,
             stop,
             stopping,
         })
@@ -222,7 +225,7 @@ impl Script {
         // dropping them, so their reply channels never close.
         tokio::select! {
             result = result => result.map_err(|_| stopped())?,
-            _ = settled(&self.finished) => Err(stopped()),
+            _ = self.stopped.cancelled() => Err(stopped()),
         }
     }
 }

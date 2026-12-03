@@ -116,35 +116,89 @@ async fn native_references_cannot_be_manufactured() {
     assert!(error.to_string().contains("expected an array"), "{error}");
 }
 
+/// Signals `entered` the first time any resource is closed.
+struct SignalOnClose {
+    recorder: Recorder,
+    entered: Mutex<Option<oneshot::Sender<()>>>,
+}
+
+impl Resources for SignalOnClose {
+    fn create(&self, config: ResourceConfig) -> NativeFuture<Result<ResourceId, String>> {
+        self.recorder.create(config)
+    }
+    fn close(&self, id: ResourceId) -> Result<(), String> {
+        if let Some(tx) = self.entered.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        self.recorder.close(id)
+    }
+    fn drain(&self, id: ResourceId, timeout: Option<Duration>) -> Result<(), String> {
+        self.recorder.drain(id, timeout)
+    }
+    fn released(&self, id: ResourceId) -> NativeFuture<()> {
+        self.recorder.released(id)
+    }
+    fn probe(
+        &self,
+        outbound: OutboundId,
+        probe: Probe,
+    ) -> NativeFuture<Result<ProbeResult, String>> {
+        self.recorder.probe(outbound, probe)
+    }
+    fn dns_query(
+        &self,
+        service: DnsServiceId,
+        request: DnsRequest,
+    ) -> NativeFuture<Result<DnsResponse, String>> {
+        self.recorder.dns_query(service, request)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stopping_interrupts_running_javascript_and_fails_pending_calls() {
-    let directory = tempfile::tempdir().unwrap();
-    let entered = directory.path().join("entered");
-    let (script, recorder) = load(&format!(
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let resources = Arc::new(SignalOnClose {
+        recorder: Recorder::default(),
+        entered: Mutex::new(Some(entered_tx)),
+    });
+    let directory = resources::write(&[(
+        "main.ts",
         r#"
         import * as k from '@kotoconn/bindings';
-        import {{ writeFileSync }} from 'node:fs';
-        export default async function (daemon) {{
-            {}
+        export default async function (daemon) {
+            const marker = await daemon.outbound({via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound()});
+            await daemon.outbound({
+                via: k.hostNetwork({}),
+                resolveServer: () => { marker.close(); for (;;) {} },
+                protocol: k.directOutbound(),
+            });
             await daemon.serve();
-        }}
+        }
         "#,
-        with_resolver(&format!(
-            "() => {{ writeFileSync({entered:?}, ''); for (;;) {{}} }}"
-        ))
-    ))
-    .await;
-    let handler = recorder.resolve_server();
-    let script = Arc::new(script);
+    )]);
+    let script =
+        Arc::new(Script::start(&directory.path().join("main.ts"), resources.clone()).unwrap());
+    script.ready().await.unwrap();
+    let handler = resources
+        .recorder
+        .created()
+        .into_iter()
+        .filter_map(|(_, config)| match config {
+            ResourceConfig::Outbound(outbound) => outbound.resolve_server,
+            _ => None,
+        })
+        .nth(1)
+        .unwrap();
 
     let call = tokio::spawn({
         let script = script.clone();
         let handler = handler.clone();
         async move { script.resolve(&handler, "spin").await }
     });
-    while !entered.exists() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(TIMEOUT, entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
 
     script.stop();
     let result = tokio::time::timeout(TIMEOUT, call).await.unwrap().unwrap();
@@ -261,7 +315,7 @@ async fn stopping_cancels_native_work_that_policy_started() {
         }
         "#,
     )]);
-    let script = Script::start(&directory.join("main.ts"), resources.clone()).unwrap();
+    let script = Script::start(&directory.path().join("main.ts"), resources.clone()).unwrap();
     script.ready().await.unwrap();
 
     tokio::time::timeout(TIMEOUT, start).await.unwrap().unwrap();
@@ -624,4 +678,140 @@ async fn concurrent_shutdown_does_not_swallow_post_ready_crash() {
     let (_, done) = tokio::join!(script.shutdown(), script.done());
     let error = done.expect_err("expected post-ready crash to be reported");
     assert!(error.to_string().contains("post-ready crash"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gc_abandoned_promise_fails_call_instead_of_hanging() {
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let resources = Arc::new(SignalOnClose {
+        recorder: Recorder::default(),
+        entered: Mutex::new(Some(entered_tx)),
+    });
+    let directory = resources::write(&[(
+        "main.ts",
+        r#"
+        import * as k from '@kotoconn/bindings';
+        import { setFlagsFromString } from 'node:v8';
+        import { runInNewContext } from 'node:vm';
+        export default async function (daemon) {
+            setFlagsFromString('--expose-gc');
+            const gc = runInNewContext('gc');
+            const marker = await daemon.outbound({
+                via: k.hostNetwork({}),
+                resolveServer: () => [],
+                protocol: k.directOutbound(),
+            });
+            await daemon.outbound({
+                via: k.hostNetwork({}),
+                resolveServer: (name) => {
+                    if (name === 'hang') {
+                        marker.close();
+                        return new Promise(() => {});
+                    }
+                    if (name === 'gc') {
+                        gc();
+                        return new Promise((resolve) => setImmediate(() => resolve([])));
+                    }
+                    return [];
+                },
+                protocol: k.directOutbound(),
+            });
+            await daemon.serve();
+        }
+        "#,
+    )]);
+    let script =
+        Arc::new(Script::start(&directory.path().join("main.ts"), resources.clone()).unwrap());
+    script.ready().await.unwrap();
+    let handler = resources
+        .recorder
+        .created()
+        .into_iter()
+        .filter_map(|(_, config)| match config {
+            ResourceConfig::Outbound(outbound) => outbound.resolve_server,
+            _ => None,
+        })
+        .nth(1)
+        .unwrap();
+
+    let mut pending = tokio::spawn({
+        let script = script.clone();
+        let handler = handler.clone();
+        async move { script.resolve(&handler, "hang").await }
+    });
+    tokio::time::timeout(TIMEOUT, entered_rx)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let result = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            tokio::select! {
+                outcome = &mut pending => return outcome.unwrap(),
+                gc = script.resolve(&handler, "gc") => {
+                    gc.unwrap();
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let error = result.expect_err("GC'd unresolved promise should fail");
+    assert!(error.to_string().contains("never settled"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_rejects_tcp_udp_decision_mismatch() {
+    let (script, recorder) = load(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {
+            const outbound = await daemon.outbound({
+                via: k.hostNetwork({}),
+                resolveServer: () => [],
+                protocol: k.directOutbound(),
+            });
+            await daemon.inbound({
+                implementation: k.httpInbound({ listen: { address: k.ip('127.0.0.1'), port: 0 } }),
+                udpIdleTimeout: { seconds: 1 },
+                route: (flow) =>
+                    flow.protocol === 'udp'
+                        ? k.route(outbound, flow.destination)
+                        : k.routeUdp(outbound),
+            });
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
+    let created = recorder.created();
+    let (inbound_id, inbound) = created
+        .iter()
+        .find_map(|(id, config)| match config {
+            ResourceConfig::Inbound(inbound) => Some((*id, inbound)),
+            _ => None,
+        })
+        .unwrap();
+    let make_flow = |protocol| SessionInfo {
+        inbound: InboundId(inbound_id.0),
+        source: "192.0.2.1:12345".parse().unwrap(),
+        protocol,
+        sniff: None,
+        destination: Endpoint::Ip {
+            address: "192.0.2.2".parse().unwrap(),
+            port: 443,
+        },
+    };
+    let udp_err = script
+        .route(&inbound.route, make_flow(TransportProtocol::Udp))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(udp_err.contains("routeUdp"), "{udp_err}");
+    let tcp_err = script
+        .route(&inbound.route, make_flow(TransportProtocol::Tcp))
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(tcp_err.contains("must use route"), "{tcp_err}");
 }

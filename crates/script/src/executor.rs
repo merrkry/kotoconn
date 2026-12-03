@@ -7,7 +7,7 @@ use crate::convert::{FromJs, IntoJs, Result};
 use crate::data::ProbeResult;
 use crate::dns::{Request, Response};
 use crate::handler::PolicyBinding;
-use crate::host::Host;
+use crate::host::{Host, PendingCall};
 use crate::native::ResourceHandle;
 use kotoconn_config as config;
 use napi::{
@@ -16,7 +16,7 @@ use napi::{
     sys,
     threadsafe_function::{ThreadsafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
-use std::{num::NonZeroU64, sync::Arc};
+use std::{marker::PhantomData, num::NonZeroU64, rc::Rc, sync::Arc};
 use tokio::sync::oneshot;
 
 /// Native async result carried back to the JS thread to settle a `Deferred`.
@@ -119,6 +119,51 @@ impl Executor {
     }
 }
 
+struct ShutdownCall(oneshot::Sender<std::result::Result<(), Error>>);
+
+impl PendingCall for ShutdownCall {
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    fn settle(self: Box<Self>, _env: &Env, result: std::result::Result<Unknown<'_>, String>) {
+        let _ = self.0.send(result.map(drop).map_err(Error));
+    }
+}
+
+struct PolicyCall<P, Out, M> {
+    host: Rc<Host>,
+    reply: oneshot::Sender<std::result::Result<Out, Error>>,
+    map: M,
+    _policy: PhantomData<fn() -> P>,
+}
+
+impl<P, Out, M> PendingCall for PolicyCall<P, Out, M>
+where
+    P: PolicyBinding + 'static,
+    Out: Send + 'static,
+    M: FnOnce(P::Output) -> Out + 'static,
+{
+    fn is_closed(&self) -> bool {
+        self.reply.is_closed()
+    }
+
+    fn settle(self: Box<Self>, env: &Env, result: std::result::Result<Unknown<'_>, String>) {
+        let Self {
+            host, reply, map, ..
+        } = *self;
+        if reply.is_closed() {
+            return;
+        }
+        let output = result.map_err(Error).and_then(|value| {
+            P::Output::from_js(env, value)
+                .map(map)
+                .map_err(|error| host.clear_error(env, error))
+        });
+        let _ = reply.send(output);
+    }
+}
+
 fn execute(env: &Env, work: Work) {
     match work {
         Work::Route { id, flow, reply } => {
@@ -133,17 +178,16 @@ fn execute(env: &Env, work: Work) {
             run_policy::<config::DnsPolicy, _>(env, id, *request, reply, |result| result);
         }
         Work::Shutdown { reply } => match Host::get(env) {
-            Ok(host) => host.shutdown(env, move |_, result| {
-                let _ = reply.send(result.map(drop).map_err(Error));
-            }),
+            Ok(host) => host.shutdown(env, ShutdownCall(reply)),
             Err(error) => {
                 let _ = reply.send(Err(error.into()));
             }
         },
         Work::ReleaseHandler { id } => {
-            if let Ok(host) = Host::get(env) {
+            let _ = Host::with_sync(env, |host| {
                 host.release_handler(id);
-            }
+                Ok(())
+            });
         }
         Work::Settle { deferred, result } => deferred.settle(env, result),
     }
@@ -156,7 +200,7 @@ fn run_policy<P, Out>(
     reply: oneshot::Sender<std::result::Result<Out, Error>>,
     map: impl FnOnce(P::Output) -> Out + 'static,
 ) where
-    P: PolicyBinding,
+    P: PolicyBinding + 'static,
     Out: Send + 'static,
 {
     if reply.is_closed() {
@@ -176,18 +220,17 @@ fn run_policy<P, Out>(
             return;
         }
     };
-    let host_for_done = host.clone();
-    host.call_handler(env, id, input, move |env, result| {
-        if reply.is_closed() {
-            return;
-        }
-        let output = result.map_err(Error).and_then(|value| {
-            P::Output::from_js(env, value)
-                .map(map)
-                .map_err(|error| host_for_done.clear_error(env, error))
-        });
-        let _ = reply.send(output);
-    });
+    host.call_handler(
+        env,
+        id,
+        input,
+        PolicyCall::<P, Out, _> {
+            host: host.clone(),
+            reply,
+            map,
+            _policy: PhantomData,
+        },
+    );
 }
 
 /// A promise that native work settles later on the JavaScript thread.

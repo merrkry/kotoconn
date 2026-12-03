@@ -19,3 +19,18 @@ fn emits_inline_source_map() {
         "expected inline source map in:\n{code}"
     );
 }
+
+#[test]
+fn transpiles_enums_parameter_properties_and_type_imports() {
+    let source = r#"
+import type { Foo } from "./types.ts";
+export enum Mode { Fast = 1, Slow = 2 }
+export class Boxed {
+    constructor(public readonly mode: Mode, private value?: Foo) {}
+}
+"#;
+    let code = transpile("policy.ts", source).unwrap();
+    assert!(!code.contains("import type"), "{code}");
+    assert!(code.contains("this.mode = mode"), "{code}");
+    assert!(code.contains("Fast"), "{code}");
+}

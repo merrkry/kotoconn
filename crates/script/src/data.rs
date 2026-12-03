@@ -157,7 +157,6 @@ pub(crate) struct ProbeResult {
 }
 
 js_objects! {
-    (into; config::SessionInfo { inbound, source, protocol, destination, sniff }),
     (into; config::SniffResult { protocol, domain }),
     (from, into; SocketAddr { address, port }),
     (into; ProbeResult { latency, response }),

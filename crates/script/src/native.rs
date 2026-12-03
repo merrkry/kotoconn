@@ -202,6 +202,30 @@ native_class! {
 }
 
 native_class! {
+    SessionInfo(config::SessionInfo) {
+        get inbound(this, _env) -> config::InboundId {
+            Ok(this.inbound)
+        }
+
+        get source(this, _env) -> crate::data::SocketAddr {
+            Ok(this.source.into())
+        }
+
+        get protocol(this, _env) -> config::TransportProtocol {
+            Ok(this.protocol)
+        }
+
+        get destination(this, _env) -> config::Endpoint {
+            Ok(this.destination.clone())
+        }
+
+        get sniff(this, _env) -> OrUndefined<config::SniffResult> {
+            Ok(OrUndefined(this.sniff.clone()))
+        }
+    }
+}
+
+native_class! {
     Endpoint(config::Endpoint) {
         get port(this, _env) -> u16 {
             Ok(this.port())
@@ -280,7 +304,7 @@ macro_rules! with_resource_members {
                 let label = match this.label.get() {
                     Some(label) => label.clone(),
                     None => {
-                        let resolved = Host::get(env)?.resources.label(this.id.into());
+                        let resolved = Host::with_sync(env, |host| Ok(host.resources.label(this.id.into())))?;
                         let _ = this.label.set(resolved.clone());
                         resolved
                     }
@@ -291,10 +315,9 @@ macro_rules! with_resource_members {
             /// Stops admission and aborts in-flight work immediately.
             /// Throws while another open resource still depends on this one; close dependents first.
             fn close(this, env) -> Void {
-                Host::get(env)?
-                    .resources
-                    .close(this.id.into())
-                    .map_err(invalid)?;
+                Host::with_sync(env, |host| {
+                    host.resources.close(this.id.into()).map_err(invalid)
+                })?;
                 Ok(Void)
             }
 
@@ -303,10 +326,11 @@ macro_rules! with_resource_members {
             /// Throws while another open resource still depends on this one; close dependents first.
             fn drain(this, env, options: Optional<DrainOptions>) -> Void {
                 let timeout = options.0.and_then(|options| options.timeout);
-                Host::get(env)?
-                    .resources
-                    .drain(this.id.into(), timeout)
-                    .map_err(invalid)?;
+                Host::with_sync(env, |host| {
+                    host.resources
+                        .drain(this.id.into(), timeout)
+                        .map_err(invalid)
+                })?;
                 Ok(Void)
             }
 
@@ -419,14 +443,16 @@ macro_rules! native_classes {
         pub(crate) struct Classes {
             $($r_field: FunctionRef<(), ()>,)*
             $($o_field: FunctionRef<(), ()>,)*
-            /// Boxed so its address stays stable across moves into `Host`, allowing
-            /// `napi_define_class` callbacks to check it directly without `Host::get`.
-            constructing: Box<Cell<bool>>,
+            constructing: Cell<bool>,
         }
 
         impl Classes {
             pub fn begin_construct(&self) -> ConstructGuard<'_> {
                 ConstructGuard::enter(&self.constructing)
+            }
+
+            pub fn take_constructing(&self) -> bool {
+                self.constructing.replace(false)
             }
         }
 
@@ -449,23 +475,18 @@ macro_rules! native_classes {
         /// Registers all native classes in `env` and returns the constructors of the
         /// `Resource` classes so bootstrap can install `[Symbol.asyncDispose]`.
         pub(crate) fn register_classes<'env>(env: &'env Env) -> Result<(Classes, Array<'env>)> {
-            let constructing = Box::new(Cell::new(false));
-            let constructing_ptr: *const Cell<bool> = &*constructing;
             let mut resources = Vec::new();
             $(
-                // SAFETY: `constructing` stays boxed inside `Classes`, which is stored in
-                // `env`'s instance data (`Rc<Host>`) for the entire JS lifetime of `env`.
-                let ($r_field, ctor) = unsafe { define_class::<$resource>(env, constructing_ptr)? };
+                let ($r_field, ctor) = define_class::<$resource>(env)?;
                 resources.push(ctor);
             )*
             $(
-                // SAFETY: as above.
-                let ($o_field, _) = unsafe { define_class::<$other>(env, constructing_ptr)? };
+                let ($o_field, _) = define_class::<$other>(env)?;
             )*
             let classes = Classes {
                 $($r_field,)*
                 $($o_field,)*
-                constructing,
+                constructing: Cell::new(false),
             };
             Ok((classes, Array::from_vec(env, resources)?))
         }
@@ -497,6 +518,7 @@ native_classes! {
     others: [
         ip_addr: IpAddr,
         cidr: Cidr,
+        session_info: config::SessionInfo,
         endpoint: config::Endpoint,
         request: Request,
         response: Response,

@@ -1513,3 +1513,142 @@ async fn cell_aborts_and_discards_inflight_replace_on_dispose() {
     )
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_lifecycle_edge_cases_cleanup_and_abort_signals() {
+    load(
+        r#"
+        import { autoRoute, cell, fastest, subscription } from '@kotoconn/api';
+        export default async function (daemon) {
+            // 1. cell: using a disposed scope does not leak refcount on another resource.
+            let disposedCount = 0;
+            const makeTracked = () => ({
+                async [Symbol.asyncDispose]() { disposedCount++; },
+            });
+            const v1 = makeTracked();
+            const v2 = makeTracked();
+            let leakedScope;
+            const slot = await cell((scope) => {
+                leakedScope = scope;
+                return scope.use(v1);
+            });
+            await slot.replace((scope) => scope.use(v2));
+            let useThrew = false;
+            try { leakedScope.use(v2); } catch { useThrew = true; }
+            if (!useThrew) throw Error('expected disposed scope.use to throw');
+            await slot[Symbol.asyncDispose]();
+            if (disposedCount !== 2) throw Error(`expected both resources disposed without leaked refcount, got ${disposedCount}`);
+
+            // 2. autoRoute: preserves drain error via SuppressedError when remove() also fails.
+            let failRemove = false;
+            const fakeInbound = {
+                drain() { throw new Error('drain boom'); },
+                wait() { return Promise.resolve(); },
+            };
+            const ar = await autoRoute({
+                interface: 'tun0',
+                inbound: fakeInbound,
+                mark: 1,
+                exec: async (argv) => {
+                    if (failRemove && argv.includes('del')) throw new Error('remove boom');
+                    if (argv.includes('del')) return { status: 1, stderr: '' };
+                    return { status: 0, stderr: '' };
+                },
+            });
+            failRemove = true;
+            let closeErr;
+            try { await ar.close(); } catch (e) { closeErr = e; }
+            if (!(closeErr instanceof SuppressedError)) {
+                throw Error(`expected SuppressedError, got ${String(closeErr)}`);
+            }
+            if (!String(closeErr.suppressed).includes('drain boom') || !String(closeErr.error).includes('remove boom')) {
+                throw Error(`unexpected SuppressedError contents: ${String(closeErr.suppressed)} / ${String(closeErr.error)}`);
+            }
+
+            // 3. group: passes AbortSignal and does not duplicate startup probes on immediate check().
+            const fakeOutbounds = [
+                { id: 1, equals(o) { return o.id === 1; } },
+                { id: 2, equals(o) { return o.id === 2; } },
+            ];
+            let probeCalls = 0;
+            let capturedSignal;
+            const grp = fastest({
+                outbounds: fakeOutbounds,
+                interval: { hours: 1 },
+                check: async (o, signal) => {
+                    probeCalls++;
+                    capturedSignal = signal;
+                    return Temporal.Duration.from({ milliseconds: o.id * 10 });
+                },
+            });
+            await grp.check();
+            await new Promise((r) => setImmediate(r));
+            if (probeCalls !== 2) throw Error(`expected 2 probe calls without duplicate startup round, got ${probeCalls}`);
+            grp.close();
+            if (!capturedSignal?.aborted) throw Error('closing group did not abort health check signal');
+
+            // 4. subscription: close() awaits aborted outbounds created during an interrupted refresh.
+            let releaseAbortedWait;
+            let releaseOutbound2;
+            let outbound2Started;
+            const outbound2Gate = new Promise((r) => { releaseOutbound2 = r; });
+            const outbound2Begun = new Promise((r) => { outbound2Started = r; });
+            let abortedWaitDone = false;
+            let callIndex = 0;
+            const fakeDaemon = {
+                signal: daemon.signal,
+                async outbound() {
+                    const idx = ++callIndex;
+                    if (idx === 2) {
+                        outbound2Started();
+                        await outbound2Gate;
+                    }
+                    return {
+                        id: idx,
+                        close() {},
+                        drain() {},
+                        wait() {
+                            if (idx === 2) {
+                                return new Promise((resolve) => {
+                                    releaseAbortedWait = () => { abortedWaitDone = true; resolve(); };
+                                });
+                            }
+                            return Promise.resolve();
+                        },
+                    };
+                },
+            };
+            let loadCount = 0;
+            const sub = await subscription(fakeDaemon, {
+                interval: { hours: 1 },
+                update() {},
+                load: async () => {
+                    loadCount++;
+                    if (loadCount === 1) return new Map([['a', {}]]);
+                    return new Map([['a', {}], ['b', {}]]);
+                },
+            });
+            const refreshing = sub.refresh();
+            await outbound2Begun;
+            let subClosed = false;
+            const closing = sub.close().then(() => { subClosed = true; });
+            releaseOutbound2();
+            await new Promise((r) => setImmediate(r));
+            if (!releaseAbortedWait) {
+                throw Error('expected aborted outbound wait() to be tracked');
+            }
+            if (subClosed) {
+                throw Error('subscription.close() resolved before aborted outbound wait() finished');
+            }
+            releaseAbortedWait();
+            await Promise.allSettled([refreshing, closing]);
+            if (!abortedWaitDone || !subClosed) {
+                throw Error('aborted outbound wait() did not complete before close()');
+            }
+
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
+}

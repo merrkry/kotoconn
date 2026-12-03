@@ -14,6 +14,7 @@ use napi::{
 };
 use std::{
     cell::RefCell,
+    collections::HashMap,
     ffi::c_void,
     panic::{AssertUnwindSafe, catch_unwind},
     path::PathBuf,
@@ -24,13 +25,14 @@ use std::{
     },
 };
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 
 include!(concat!(env!("OUT_DIR"), "/api_sources.rs"));
 
 /// `@kotoconn/api` modules as JavaScript, transpiled once per process.
-static API_MODULES: LazyLock<std::result::Result<Vec<(String, String)>, String>> =
+static API_MODULES: LazyLock<std::result::Result<HashMap<String, String>, String>> =
     LazyLock::new(|| {
         API_SOURCES
             .iter()
@@ -96,6 +98,7 @@ pub(crate) struct Started {
     pub ready: watch::Receiver<Option<std::result::Result<(), Error>>>,
     pub done: watch::Receiver<Option<std::result::Result<(), Error>>>,
     pub finished: watch::Receiver<Option<std::result::Result<(), Error>>>,
+    pub stopped: CancellationToken,
 }
 
 pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
@@ -103,6 +106,8 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
     let (ready, ready_receiver) = watch::channel(None);
     let (done, done_receiver) = watch::channel(None);
     let (finished, finished_receiver) = watch::channel(None);
+    let stopped = CancellationToken::new();
+    let thread_stopped = stopped.clone();
     let startup = Startup {
         resources: launch.resources,
         runtime: launch.runtime,
@@ -154,6 +159,7 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
                 }
                 unset
             });
+            thread_stopped.cancel();
             finished.send_replace(Some(result));
         });
 
@@ -165,6 +171,7 @@ pub(crate) fn spawn(launch: Launch) -> std::result::Result<Started, Error> {
         ready: ready_receiver,
         done: done_receiver,
         finished: finished_receiver,
+        stopped,
     })
 }
 
@@ -241,20 +248,23 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     env.set_instance_data(host.clone(), (), |_| {})?;
 
     let mut exports = Object::new(env)?;
-    crate::host::install_exports(env, &mut exports, &host)?;
+    crate::host::install_exports(env, &mut exports)?;
 
     let mut daemon = Object::new(env)?;
-    crate::host::install_daemon(env, &mut daemon, &host)?;
+    crate::host::install_daemon(env, &mut daemon)?;
 
     let mut internal = Object::new(env)?;
-    let api_modules = API_MODULES
+    let _ = API_MODULES
         .as_ref()
         .map_err(|error| invalid(error.clone()))?;
-    let mut api = Object::new(env)?;
-    for (url, code) in api_modules {
-        api.set_named_property(url, code.as_str().into_js(env)?)?;
-    }
-    internal.set_named_property("api", api)?;
+    add(env, &mut internal, "loadApi", |env, context| {
+        let url: String = crate::api::argument(env, context, 0, "url")?;
+        let modules = API_MODULES
+            .as_ref()
+            .map_err(|error| invalid(error.clone()))?;
+        let source = modules.get(&url).map(String::as_str);
+        Ok(source.into_js(env)?.raw())
+    })?;
     add(env, &mut internal, "transpile", |env, context| {
         let path: String = crate::api::argument(env, context, 0, "path")?;
         let source: String = crate::api::argument(env, context, 1, "source")?;
@@ -277,12 +287,8 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
         Ok(Undefined.into_js(env)?.raw())
     })?;
 
-    let settling = host.clone();
-    add(env, &mut internal, "settle", move |env, context| {
-        let call: f64 = crate::api::argument(env, context, 0, "call")?;
-        if !call.is_finite() || call.fract() != 0.0 || call < 0.0 || call > MAX_SAFE_INTEGER {
-            return Err(invalid("call: integer out of range"));
-        }
+    add(env, &mut internal, "settle", |env, context| {
+        let call = parse_call_id(env, context)?;
         let fulfilled: bool = crate::api::argument(env, context, 1, "fulfilled")?;
         let value = context.get::<Unknown>(2)?;
         let result = if fulfilled {
@@ -290,7 +296,13 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
         } else {
             Err(String::from_js(env, value)?)
         };
-        settling.settle(env, call as u64, result);
+        Host::get(env)?.settle(env, call, result);
+        Ok(Undefined.into_js(env)?.raw())
+    })?;
+
+    add(env, &mut internal, "abandon", |env, context| {
+        let call = parse_call_id(env, context)?;
+        Host::get(env)?.abandon(env, call);
         Ok(Undefined.into_js(env)?.raw())
     })?;
 
@@ -315,6 +327,14 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
 
     startup.executor.send_replace(Some(executor));
     Ok(started.into_unknown(env)?.raw())
+}
+
+fn parse_call_id(env: &Env, context: &FunctionCallContext<'_>) -> Result<u64> {
+    let call: f64 = crate::api::argument(env, context, 0, "call")?;
+    if !call.is_finite() || call.fract() != 0.0 || call < 0.0 || call > MAX_SAFE_INTEGER {
+        return Err(invalid("call: integer out of range"));
+    }
+    Ok(call as u64)
 }
 
 fn add(
