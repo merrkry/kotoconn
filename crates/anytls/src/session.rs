@@ -6,7 +6,11 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use bytes::{Bytes, BytesMut};
 use kotoconn_protocol::{BoxStream, Scope, WorkGuard};
-use std::{collections::HashMap, io::IoSlice, sync::Arc};
+use std::{
+    collections::{HashMap, VecDeque},
+    io::IoSlice,
+    sync::Arc,
+};
 use tokio::{
     io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch},
@@ -26,6 +30,14 @@ const WRITE_QUEUE: usize = 64;
 
 /// One batch of unpadded frames coalesces into a single vectored TLS write.
 const WRITE_BATCH: usize = 16;
+
+/// Bounded session-control queue. Draining at most `CONTROL_QUEUE` items per
+/// batch after pulling up to `WRITE_BATCH` data/FIN items guarantees both:
+/// - control traffic cannot starve stream data or FINs, and
+/// - any `SynAck` queued before a stream's `Push` still precedes it in the batch.
+const CONTROL_QUEUE: usize = WRITE_BATCH / 2;
+
+const MAX_WRITE_BATCH: usize = WRITE_BATCH + CONTROL_QUEUE;
 
 /// Each write is one counted packet for padding. Streams enqueue their own
 /// data, so a stream's frames keep their order relative to its SYN and FIN.
@@ -147,7 +159,11 @@ pub(crate) struct Session {
     last_sid: u32,
     closed: mpsc::UnboundedReceiver<Closed>,
     close_sender: mpsc::UnboundedSender<Closed>,
+    control: mpsc::Sender<Write>,
     writes: mpsc::Sender<Write>,
+    /// Ordered FIN and flush barriers waiting for space in `writes`, so a full
+    /// stream data queue cannot block the receive loop and cause deadlock.
+    pending_writes: VecDeque<Write>,
 }
 
 impl Session {
@@ -206,6 +222,7 @@ impl Session {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let (close_sender, closed) = mpsc::unbounded_channel();
+        let (control, control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (writes, pending) = mpsc::channel(WRITE_QUEUE);
         let mut session = Self {
             role,
@@ -216,7 +233,9 @@ impl Session {
             last_sid: 0,
             closed,
             close_sender,
+            control,
             writes,
+            pending_writes: VecDeque::new(),
         };
 
         let (reader, writer) = tokio::io::split(io);
@@ -224,7 +243,7 @@ impl Session {
         let guard = done.clone().drop_guard();
         scope.spawn(async move {
             let _guard = guard;
-            let writing = write(writer, pending, shaping);
+            let writing = write(writer, control_rx, pending, shaping);
             tokio::pin!(writing);
             tokio::select! {
                 result = session.run(FrameReader::new(reader)) => result?,
@@ -248,12 +267,17 @@ impl Session {
         };
         let mut ending = false;
         loop {
-            if ending && self.entries.is_empty() {
+            if ending && self.entries.is_empty() && self.pending_writes.is_empty() {
                 return Ok(());
             }
 
             tokio::select! {
                 _ = stopping.cancelled(), if !ending => ending = true,
+                permit = self.writes.clone().reserve_owned(), if !self.pending_writes.is_empty() => {
+                    let permit = permit.map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))?;
+                    // SAFETY: Guard ensures `pending_writes` is nonempty.
+                    permit.send(self.pending_writes.pop_front().expect("pending session write"));
+                }
                 frame = frames.next(), if self.blocked.is_none() => {
                     let frame = frame?.ok_or_else(|| anyhow::anyhow!("AnyTLS peer disconnected"))?;
                     self.received(frame).await?;
@@ -266,12 +290,12 @@ impl Session {
                     }
                     bail!(error);
                 }
-                open = next_open(&mut self.role), if !ending => match open {
+                open = next_open(&mut self.role), if !ending && self.pending_writes.is_empty() => match open {
                     Some(open) => self.open(open).await?,
                     None => ending = true,
                 },
                 Some(closed) = self.closed.recv() => {
-                    self.close(closed.sid, None, closed.complete).await?;
+                    self.close(closed.sid, None, closed.complete)?;
                 }
             }
         }
@@ -293,32 +317,56 @@ impl Session {
         stream
     }
 
-    /// Session frames wait for writer capacity like stream data, so while the
-    /// peer does not read, this session stops reading as well, as the
-    /// reference receive loop does. Clients open one stream per session at a
-    /// time, so in practice this couples only the two directions of a stream.
-    async fn send(&self, frames: &[Frame]) -> Result<()> {
+    fn encode_control(frames: &[Frame]) -> Bytes {
         let mut bytes = BytesMut::new();
         for frame in frames {
             frame.encode(&mut bytes);
         }
-        self.writes
-            .send(Write::Control(bytes.freeze()))
+        bytes.freeze()
+    }
+
+    /// Session-level control frames use a dedicated channel so a full stream
+    /// data queue cannot block acknowledgements or heartbeats.
+    async fn send_control(&self, frames: &[Frame]) -> Result<()> {
+        self.control
+            .send(Write::Control(Self::encode_control(frames)))
             .await
             .map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))
     }
 
+    /// Queue a write behind earlier stream data without blocking the receive loop.
+    fn queue_ordered(&mut self, item: Write) -> Result<()> {
+        if self.pending_writes.is_empty() {
+            match self.writes.try_send(item) {
+                Ok(()) => return Ok(()),
+                Err(mpsc::error::TrySendError::Full(item)) => {
+                    self.pending_writes.push_back(item);
+                    return Ok(());
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    bail!("AnyTLS writer closed");
+                }
+            }
+        }
+        self.pending_writes.push_back(item);
+        Ok(())
+    }
+
     async fn alert(&self, message: &'static str) -> Result<()> {
-        self.send(&[Frame::Alert(Bytes::from_static(message.as_bytes()))])
+        self.send_control(&[Frame::Alert(Bytes::from_static(message.as_bytes()))])
             .await?;
         // The writer ends with the session; a lost alert must not hide the cause.
-        let _ = self.flushed().await;
+        let (flushed, complete) = oneshot::channel();
+        if self.control.send(Write::Flushed(flushed)).await.is_ok() {
+            let _ = complete.await;
+        }
         bail!("AnyTLS peer rejected: {message}");
     }
 
     async fn open(&mut self, open: Open) -> Result<()> {
         ensure!(self.entries.is_empty(), "AnyTLS session is busy");
         debug_assert!(self.unacknowledged.is_none(), "pooled before SYNACK");
+        debug_assert!(self.pending_writes.is_empty());
         let Role::Client {
             padding, started, ..
         } = &mut self.role
@@ -349,7 +397,10 @@ impl Session {
         self.unacknowledged = Some((sid, Instant::now() + crate::HANDSHAKE_TIMEOUT));
 
         // Settings, SYN and the target address form the first counted packet.
-        self.send(&frames).await?;
+        self.writes
+            .send(Write::Control(Self::encode_control(&frames)))
+            .await
+            .map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))?;
         let stream = self.stream(sid, Some(open.work));
         // A cancelled opener drops its stream, queuing normal cleanup.
         let _ = open.complete.send(Ok(stream));
@@ -367,7 +418,7 @@ impl Session {
 
     /// `flushed` completes once the FIN and every frame queued before it
     /// reached the transport, without holding up this session's other streams.
-    async fn close(
+    fn close(
         &mut self,
         sid: Sid,
         error: Option<String>,
@@ -389,12 +440,9 @@ impl Session {
         };
         entry.status.close(error);
         drop(entry);
-        self.send(&[Frame::Fin(sid)]).await?;
+        self.queue_ordered(Write::Control(Self::encode_control(&[Frame::Fin(sid)])))?;
         if let Some(flushed) = flushed {
-            self.writes
-                .send(Write::Flushed(flushed))
-                .await
-                .map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))?;
+            self.queue_ordered(Write::Flushed(flushed))?;
         }
         self.idle();
         Ok(())
@@ -455,17 +503,17 @@ impl Session {
             Frame::Alert(message) => {
                 bail!("AnyTLS alert: {}", String::from_utf8_lossy(&message));
             }
-            Frame::HeartRequest => self.send(&[Frame::HeartResponse]).await?,
+            Frame::HeartRequest => self.send_control(&[Frame::HeartResponse]).await?,
             Frame::Waste | Frame::HeartResponse | Frame::Unknown(_) => {}
             frame => match self.role {
-                Role::Client { .. } => self.client_received(frame).await?,
+                Role::Client { .. } => self.client_received(frame)?,
                 Role::Server { .. } => self.server_received(frame).await?,
             },
         }
         Ok(())
     }
 
-    async fn client_received(&mut self, frame: Frame) -> Result<()> {
+    fn client_received(&mut self, frame: Frame) -> Result<()> {
         let Role::Client { padding, .. } = &self.role else {
             // SAFETY: received dispatches here only for a client role, which
             // never changes during a session.
@@ -477,7 +525,7 @@ impl Session {
                 // closing already ended both directions.
                 if !error.is_empty() {
                     let error = String::from_utf8_lossy(&error).into_owned();
-                    self.close(sid, Some(error), None).await?;
+                    self.close(sid, Some(error), None)?;
                 }
                 if self
                     .unacknowledged
@@ -503,7 +551,10 @@ impl Session {
 
     async fn server_received(&mut self, frame: Frame) -> Result<()> {
         let Role::Server {
-            padding, settings, ..
+            padding,
+            settings,
+            stopping,
+            ..
         } = &self.role
         else {
             // SAFETY: received dispatches here only for a server role, which
@@ -511,6 +562,7 @@ impl Session {
             unreachable!("server frame on a client session");
         };
         let settled = *settings;
+        let draining = stopping.is_cancelled();
         match frame {
             Frame::Settings(_) if settled => self.alert("duplicate client settings").await,
             Frame::Settings(payload) => {
@@ -527,22 +579,29 @@ impl Session {
                 if let Role::Server { settings, .. } = &mut self.role {
                     *settings = true;
                 }
-                self.send(&replies).await
+                self.send_control(&replies).await
             }
             Frame::Syn(_) if !settled => self.alert("client did not send its settings").await,
             Frame::Syn(sid) => {
                 ensure!(sid.get() > self.last_sid, "AnyTLS stream IDs must increase");
                 self.last_sid = sid.get();
+                if draining {
+                    let error = Bytes::from_static(b"server stopping");
+                    return self
+                        .send_control(&[Frame::SynAck(sid, error), Frame::Fin(sid)])
+                        .await;
+                }
                 if self.entries.len() >= MAX_STREAMS {
                     let error = Bytes::from_static(b"stream limit reached");
                     return self
-                        .send(&[Frame::SynAck(sid, error), Frame::Fin(sid)])
+                        .send_control(&[Frame::SynAck(sid, error), Frame::Fin(sid)])
                         .await;
                 }
 
                 // Acknowledge on admission; routing failures close the stream.
                 let stream = self.stream(sid, None);
-                self.send(&[Frame::SynAck(sid, Bytes::new())]).await?;
+                self.send_control(&[Frame::SynAck(sid, Bytes::new())])
+                    .await?;
                 let Role::Server { incoming, .. } = &self.role else {
                     // SAFETY: This function starts by matching a server role,
                     // which never changes during a session.
@@ -601,34 +660,115 @@ impl Drop for Session {
 /// even if a later padding update raises it.
 async fn write<W: AsyncWrite + Unpin>(
     mut writer: W,
+    mut control: mpsc::Receiver<Write>,
     mut pending: mpsc::Receiver<Write>,
     mut shaping: Option<watch::Receiver<PaddingScheme>>,
 ) -> Result<()> {
     let mut packet = 1u32;
-    let mut batch = Vec::with_capacity(WRITE_BATCH);
+    let mut batch = Vec::with_capacity(MAX_WRITE_BATCH);
+    let mut data_buf = Vec::with_capacity(WRITE_BATCH);
+    let mut flushed = Vec::new();
+    let mut headers = Vec::with_capacity(WRITE_BATCH);
+    let mut control_closed = false;
+    let mut pending_closed = false;
     loop {
-        if pending.recv_many(&mut batch, WRITE_BATCH).await == 0 {
-            return Ok(());
+        batch.clear();
+        data_buf.clear();
+
+        // Pull stream data/FINs first so continuous control traffic cannot starve them.
+        if !pending_closed {
+            while data_buf.len() < WRITE_BATCH {
+                match pending.try_recv() {
+                    Ok(item) => data_buf.push(item),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        pending_closed = true;
+                        break;
+                    }
+                }
+            }
         }
+        // Drain control frames after freezing `data_buf` and place them ahead of
+        // `data_buf` so any `SynAck` queued before a stream's `Push` goes out first.
+        if !control_closed {
+            while batch.len() < CONTROL_QUEUE {
+                match control.try_recv() {
+                    Ok(item) => batch.push(item),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        control_closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if batch.is_empty() && data_buf.is_empty() {
+            if control_closed && pending_closed {
+                return Ok(());
+            }
+            tokio::select! {
+                item = control.recv(), if !control_closed => match item {
+                    Some(item) => batch.push(item),
+                    None => {
+                        control_closed = true;
+                        continue;
+                    }
+                },
+                item = pending.recv(), if !pending_closed => match item {
+                    Some(item) => data_buf.push(item),
+                    None => {
+                        pending_closed = true;
+                        continue;
+                    }
+                },
+            }
+            if !pending_closed {
+                while data_buf.len() < WRITE_BATCH {
+                    match pending.try_recv() {
+                        Ok(item) => data_buf.push(item),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            pending_closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if !control_closed {
+                while batch.len() < CONTROL_QUEUE {
+                    match control.try_recv() {
+                        Ok(item) => batch.push(item),
+                        Err(mpsc::error::TryRecvError::Empty) => break,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            control_closed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        batch.append(&mut data_buf);
 
         let scheme = shaping.as_ref().map(|shaping| shaping.borrow().clone());
         let scheme = scheme.filter(|scheme| scheme.applies(packet));
         if scheme.is_none() {
             shaping = None;
         }
-        let mut flushed = Vec::new();
+        flushed.clear();
         tokio::time::timeout(crate::WRITE_TIMEOUT, async {
             match &scheme {
                 Some(scheme) => {
                     write_shaped(&mut writer, &mut batch, &mut flushed, scheme, &mut packet).await?
                 }
-                None => write_batch(&mut writer, &mut batch, &mut flushed).await?,
+                None => write_batch(&mut writer, &mut batch, &mut headers, &mut flushed).await?,
             }
             writer.flush().await?;
             Ok::<_, anyhow::Error>(())
         })
         .await??;
-        for complete in flushed {
+        for complete in flushed.drain(..) {
             let _ = complete.send(());
         }
     }
@@ -676,36 +816,41 @@ fn encode(write: &Write) -> Bytes {
 async fn write_batch<W: AsyncWrite + Unpin>(
     writer: &mut W,
     batch: &mut Vec<Write>,
+    headers: &mut Vec<[u8; frame::HEADER]>,
     flushed: &mut Vec<oneshot::Sender<()>>,
 ) -> Result<()> {
-    let mut headers = Vec::with_capacity(batch.len());
+    headers.clear();
     for write in batch.iter() {
         if let Write::Push { sid, data } = write {
             headers.push(frame::header(Command::Push, sid.get(), data.len()));
         }
     }
 
-    let mut slices = Vec::with_capacity(batch.len() * 2);
-    let mut headers = headers.iter();
+    let mut slices = [IoSlice::new(&[]); MAX_WRITE_BATCH * 2];
+    let mut slice_count = 0;
+    let mut header_iter = headers.iter();
     for write in batch.iter() {
         match write {
             Write::Push { data, .. } => {
-                // SAFETY: The loop above stored one header per Push, in order.
-                slices.push(IoSlice::new(headers.next().expect("PSH header")));
-                slices.push(IoSlice::new(data));
+                // SAFETY: The loop above stored one header per Push, in order, and batch.len() <= MAX_WRITE_BATCH.
+                slices[slice_count] = IoSlice::new(header_iter.next().expect("PSH header"));
+                slices[slice_count + 1] = IoSlice::new(data);
+                slice_count += 2;
             }
-            Write::Control(bytes) => slices.push(IoSlice::new(bytes)),
+            Write::Control(bytes) => {
+                slices[slice_count] = IoSlice::new(bytes);
+                slice_count += 1;
+            }
             Write::Flushed(_) => {}
         }
     }
 
-    let mut remaining = &mut slices[..];
+    let mut remaining = &mut slices[..slice_count];
     while !remaining.is_empty() {
         let written = writer.write_vectored(remaining).await?;
         ensure!(written > 0, "AnyTLS transport closed");
         IoSlice::advance_slices(&mut remaining, written);
     }
-    drop(slices);
 
     for write in batch.drain(..) {
         if let Write::Flushed(complete) = write {
@@ -908,6 +1053,7 @@ mod tests {
 
     /// A server session driven by direct calls instead of its run loop.
     fn unstarted() -> (Session, mpsc::Receiver<Write>) {
+        let (control, _control_rx) = mpsc::channel(CONTROL_QUEUE);
         let (writes, pending) = mpsc::channel(WRITE_QUEUE);
         let (close_sender, closed) = mpsc::unbounded_channel();
         let session = Session {
@@ -924,7 +1070,9 @@ mod tests {
             last_sid: 0,
             closed,
             close_sender,
+            control,
             writes,
+            pending_writes: VecDeque::new(),
         };
         (session, pending)
     }
@@ -937,10 +1085,7 @@ mod tests {
         assert!(futures_util::poll!(&mut shutdown).is_pending());
 
         let closed = session.closed.recv().await.unwrap();
-        session
-            .close(closed.sid, None, closed.complete)
-            .await
-            .unwrap();
+        session.close(closed.sid, None, closed.complete).unwrap();
         // The writer ends with the FIN still queued.
         drop(pending);
         assert!(shutdown.await.is_err());
@@ -1076,5 +1221,132 @@ mod tests {
         assert!(scope.is_closed());
         drop(receiver);
         caller.wait().await;
+    }
+
+    #[tokio::test]
+    async fn draining_server_rejects_new_syn_with_error_synack_and_fin() -> Result<()> {
+        tokio::time::timeout(LIMIT, async {
+            let stopping = CancellationToken::new();
+            let (_stream, mut peer) = server_stream(stopping.clone()).await?;
+            stopping.cancel();
+
+            let sid2 = Sid::new(2).unwrap();
+            let mut opening = BytesMut::new();
+            Frame::Syn(sid2).encode(&mut opening);
+            peer.writer.write_all(&opening).await?;
+
+            match peer.frames.next().await? {
+                Some(Frame::SynAck(sid, error)) => {
+                    assert_eq!(sid, sid2);
+                    assert!(!error.is_empty());
+                }
+                other => panic!("expected rejecting SynAck, got {other:?}"),
+            }
+            assert_eq!(peer.frames.next().await?, Some(Frame::Fin(sid2)));
+            assert!(peer.accepted.try_recv().is_err());
+            Ok(())
+        })
+        .await?
+    }
+
+    #[tokio::test]
+    async fn control_and_close_do_not_block_when_stream_write_queue_is_full() {
+        let (control, mut control_rx) = mpsc::channel(WRITE_QUEUE);
+        let (writes, _pending) = mpsc::channel(WRITE_QUEUE);
+        let (close_sender, closed) = mpsc::unbounded_channel();
+        let mut session = Session {
+            role: Role::Server {
+                padding: PaddingScheme::default(),
+                incoming: Box::new(|_| Ok(())),
+                settings: true,
+                stopping: CancellationToken::new(),
+            },
+            entries: HashMap::new(),
+            receive_credit: Arc::new(Semaphore::new(RECEIVE_BYTES)),
+            blocked: None,
+            unacknowledged: None,
+            last_sid: 0,
+            closed,
+            close_sender,
+            control,
+            writes,
+            pending_writes: VecDeque::new(),
+        };
+        let sid = Sid::new(1).unwrap();
+        let mut stream = session.stream(sid, None);
+        for _ in 0..WRITE_QUEUE {
+            stream.write_all(b"full").await.unwrap();
+        }
+        // Control responses still enqueue without blocking on `writes`.
+        session.received(Frame::HeartRequest).await.unwrap();
+        assert!(control_rx.try_recv().is_ok());
+        // Local close queues FIN in `pending_writes` instead of blocking `Session::run`.
+        session.close(sid, None, None).unwrap();
+        assert_eq!(session.pending_writes.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn continuous_control_traffic_does_not_starve_stream_data_or_fin() -> Result<()> {
+        let (control_tx, control_rx) = mpsc::channel(CONTROL_QUEUE);
+        let (pending_tx, pending_rx) = mpsc::channel(WRITE_QUEUE);
+        let (transport, peer) = tokio::io::duplex(64 * 1024);
+
+        let writer = tokio::spawn(write(transport, control_rx, pending_rx, None));
+        let sid = Sid::new(1).unwrap();
+        pending_tx
+            .send(Write::Push {
+                sid,
+                data: Bytes::from_static(b"payload"),
+            })
+            .await?;
+        pending_tx
+            .send(Write::Control(Session::encode_control(&[Frame::Fin(sid)])))
+            .await?;
+        for _ in 0..CONTROL_QUEUE {
+            control_tx
+                .send(Write::Control(Session::encode_control(&[
+                    Frame::HeartResponse,
+                ])))
+                .await?;
+        }
+        let flood = tokio::spawn(async move {
+            for _ in 0..32 {
+                if control_tx
+                    .send(Write::Control(Session::encode_control(&[
+                        Frame::HeartResponse,
+                    ])))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        drop(pending_tx);
+
+        let mut frames = FrameReader::new(peer);
+        let mut saw_push = false;
+        let mut saw_fin = false;
+        let mut control_before_push = 0;
+        while let Some(frame) = frames.next().await? {
+            match frame {
+                Frame::HeartResponse if !saw_push => control_before_push += 1,
+                Frame::Push(id, data) => {
+                    assert_eq!(id, sid);
+                    assert_eq!(data, Bytes::from_static(b"payload"));
+                    saw_push = true;
+                }
+                Frame::Fin(id) => {
+                    assert_eq!(id, sid);
+                    saw_fin = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_push && saw_fin);
+        assert!(control_before_push <= CONTROL_QUEUE);
+        flood.await?;
+        writer.await??;
+        Ok(())
     }
 }

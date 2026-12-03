@@ -1,7 +1,6 @@
 use blake2::{Blake2b, Digest, digest::consts::U32};
-use bytes::Bytes;
 use fearless_simd::{Level, Simd, dispatch, prelude::*};
-use kotoconn_protocol::{Datagram, Endpoint, Packet, from_server, queue};
+use kotoconn_protocol::{Datagram, Endpoint, Packet, Scope, from_server, pool::Pool, queue};
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
@@ -19,7 +18,10 @@ use std::{
 /// A full carrier queue drops a datagram, just like a full kernel UDP send queue;
 /// Quinn remains responsible for congestion feedback and reliable retransmission.
 pub struct CarrierSocket {
+    tx: queue::Sender<Packet>,
     transport: Mutex<Datagram>,
+    scope: Scope,
+    pool: Pool,
     server: Endpoint,
     peer: SocketAddr,
 }
@@ -36,8 +38,13 @@ impl CarrierSocket {
             }
         };
 
+        let tx = transport.tx.clone();
+        let scope = transport.scope.clone();
         Self {
+            tx,
             transport: Mutex::new(transport),
+            scope,
+            pool: Pool::shared(),
             server,
             peer,
         }
@@ -78,16 +85,12 @@ impl AsyncUdpSocket for CarrierSocket {
                 "unsupported virtual UDP destination or segmentation",
             ));
         }
-        let transport = self
-            .transport
-            .lock()
-            .map_err(|_| io::Error::other("carrier socket poisoned"))?;
-        if transport.scope.is_closed() {
+        if self.scope.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        match transport.tx.try_send(Packet {
+        match self.tx.try_send(Packet {
             target: self.server.clone(),
-            payload: Bytes::copy_from_slice(transmit.contents),
+            payload: self.pool.copy(transmit.contents),
         }) {
             Ok(()) | Err(queue::Error::Full) => Ok(()),
             Err(queue::Error::Closed) => Err(io::ErrorKind::BrokenPipe.into()),
@@ -104,26 +107,44 @@ impl AsyncUdpSocket for CarrierSocket {
             .transport
             .lock()
             .map_err(|_| io::Error::other("carrier socket poisoned"))?;
-        if bufs.is_empty() || meta.is_empty() {
+        let limit = bufs.len().min(meta.len());
+        if limit == 0 {
             return Poll::Ready(Ok(0));
         }
+        let mut filled = 0;
         for _ in 0..32 {
-            let Some(packet) = ready!(transport.rx.poll_recv(cx)) else {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            let packet = if filled == 0 {
+                match ready!(transport.rx.poll_recv(cx)) {
+                    Some(packet) => packet,
+                    None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                }
+            } else {
+                match transport.rx.try_recv() {
+                    Ok(packet) => packet,
+                    Err(_) => return Poll::Ready(Ok(filled)),
+                }
             };
-            if !from_server(&self.server, &packet.target) || packet.payload.len() > bufs[0].len() {
+            if !from_server(&self.server, &packet.target)
+                || packet.payload.len() > bufs[filled].len()
+            {
                 continue;
             }
             let length = packet.payload.len();
-            bufs[0][..length].copy_from_slice(&packet.payload);
-            meta[0] = RecvMeta {
+            bufs[filled][..length].copy_from_slice(&packet.payload);
+            meta[filled] = RecvMeta {
                 addr: self.peer,
                 len: length,
                 stride: length,
                 ecn: None,
                 dst_ip: None,
             };
-            return Poll::Ready(Ok(1));
+            filled += 1;
+            if filled == limit {
+                return Poll::Ready(Ok(filled));
+            }
+        }
+        if filled > 0 {
+            return Poll::Ready(Ok(filled));
         }
         cx.waker().wake_by_ref();
         Poll::Pending

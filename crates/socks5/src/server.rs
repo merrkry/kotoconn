@@ -14,17 +14,35 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 async fn receive_packet(
     socket: &UdpSocket,
     buffer: &mut [u8],
+    pool: &pool::Pool,
     peer: SocketAddr,
     expected: Option<SocketAddr>,
 ) -> Result<(SocketAddr, Packet)> {
     loop {
-        let (n, source) = socket.recv_from(buffer).await?;
+        let (n, source) = match socket.recv_from(buffer).await {
+            Ok(received) => received,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        };
         if source.ip() != peer.ip() || expected.is_some_and(|client| client != source) {
             continue;
         }
 
-        if let Ok(packet) = decode(&buffer[..n]).await {
-            return Ok((source, packet));
+        if let Ok((target, offset)) = decode_header(&buffer[..n]) {
+            return Ok((
+                source,
+                Packet {
+                    target,
+                    payload: pool.copy(&buffer[offset..n]),
+                },
+            ));
         }
     }
 }
@@ -78,6 +96,7 @@ impl p::Server for Server {
                                             .await??;
 
                                     let mut buffer = vec![0; 65536];
+                                    let pool = pool::Pool::shared();
                                     let mut byte = [0];
 
                                     // The advertised client endpoint can be unknown. Pin the first
@@ -95,7 +114,7 @@ impl p::Server for Server {
                                         biased;
                                         _ = stopping.cancelled() => return Ok(()),
                                         _ = control.read(&mut byte) => return Ok(()),
-                                        received = receive_packet(&socket, &mut buffer, peer, advertised) => received?,
+                                        received = receive_packet(&socket, &mut buffer, &pool, peer, advertised) => received?,
                                     };
 
                                     let (association, mut driver) = packet_pair(scope.child());
@@ -110,7 +129,7 @@ impl p::Server for Server {
                                             _ = stopping.cancelled() => return Ok(()),
                                             _ = control.read(&mut byte) => return Ok(()),
                                             result = &mut work => return result,
-                                            received = receive_packet(&socket, &mut buffer, peer, Some(client)) => {
+                                            received = receive_packet(&socket, &mut buffer, &pool, peer, Some(client)) => {
                                                 let (_, packet) = received?;
                                                 let _ = driver.tx.try_send(packet);
                                             }

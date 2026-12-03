@@ -27,7 +27,7 @@ enum Command {
         #[arg(short, long)]
         config: PathBuf,
         /// Seconds to dispose policy resources and drain accepted work.
-        #[arg(long, default_value_t = 30)]
+        #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u64).range(1..))]
         shutdown_timeout: u64,
     },
 }
@@ -140,14 +140,20 @@ mod signals {
     }
 
     impl Blocked {
-        /// Completes on the first SIGINT or SIGTERM.
+        /// Completes on the first SIGINT or SIGTERM; a second signal exits
+        /// immediately so an operator can terminate a hung shutdown.
         pub fn shutdown(self) -> Result<impl Future<Output = ()>> {
             let (received, signal) = tokio::sync::oneshot::channel();
             std::thread::Builder::new()
                 .name("kotoconn-signals".into())
                 .spawn(move || {
-                    if self.0.wait().is_ok() {
-                        let _ = received.send(());
+                    let mut received = Some(received);
+                    while let Ok(sig) = self.0.wait() {
+                        if let Some(tx) = received.take() {
+                            let _ = tx.send(());
+                        } else {
+                            std::process::exit(128 + sig as i32);
+                        }
                     }
                 })
                 .context("listen for shutdown signals")?;
@@ -174,9 +180,20 @@ mod signals {
 
     impl Blocked {
         pub fn shutdown(self) -> Result<impl Future<Output = ()>> {
-            let mut interrupt = tokio::signal::windows::ctrl_c().context("listen for Ctrl-C")?;
+            let mut ctrl_c = tokio::signal::windows::ctrl_c().context("listen for Ctrl-C")?;
+            let mut ctrl_break =
+                tokio::signal::windows::ctrl_break().context("listen for Ctrl-Break")?;
+            let mut ctrl_close =
+                tokio::signal::windows::ctrl_close().context("listen for console close")?;
+            let mut ctrl_shutdown =
+                tokio::signal::windows::ctrl_shutdown().context("listen for shutdown")?;
             Ok(async move {
-                interrupt.recv().await;
+                tokio::select! {
+                    _ = ctrl_c.recv() => {}
+                    _ = ctrl_break.recv() => {}
+                    _ = ctrl_close.recv() => {}
+                    _ = ctrl_shutdown.recv() => {}
+                }
             })
         }
     }

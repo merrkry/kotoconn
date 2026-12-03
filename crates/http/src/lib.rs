@@ -4,7 +4,7 @@ use futures_util::future::BoxFuture;
 use kotoconn_protocol::{self as p, *};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
     time::timeout,
 };
@@ -136,20 +136,20 @@ fn authority(target: &Endpoint) -> Result<String> {
     Ok(text)
 }
 
-fn parse_authority(value: &str) -> Result<Endpoint> {
-    if let Ok(address) = value.parse::<SocketAddr>() {
+fn parse_authority(raw: &str) -> Result<Endpoint> {
+    ensure!(!raw.contains('@'), "invalid authority");
+    if let Ok(address) = raw.parse::<SocketAddr>() {
+        ensure!(address.port() != 0, "CONNECT requires a nonzero port");
         return Ok(p::target(address));
     }
-    let value = value.parse::<http::uri::Authority>()?;
-    ensure!(
-        !value.host().is_empty() && !value.host().contains('@'),
-        "invalid authority"
-    );
+    let value = raw.parse::<http::uri::Authority>()?;
+    ensure!(!value.host().is_empty(), "invalid authority");
     Ok(Endpoint::Domain {
         name: value.host().into(),
         port: value
             .port_u16()
-            .ok_or_else(|| anyhow::anyhow!("CONNECT requires a port"))?,
+            .filter(|port| *port != 0)
+            .ok_or_else(|| anyhow::anyhow!("CONNECT requires a nonzero port"))?,
     })
 }
 
@@ -172,13 +172,75 @@ fn destination(header: &[u8]) -> Result<Endpoint> {
     )
 }
 
-async fn header(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<Vec<u8>> {
+async fn header(stream: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
+    const MAX_HEADER: usize = 16 * 1024;
     let mut result = Vec::new();
-    while result.len() < 16 * 1024 {
-        result.push(stream.read_u8().await?);
-        if result.ends_with(b"\r\n\r\n") {
+    while result.len() < MAX_HEADER {
+        let available = stream.fill_buf().await?;
+        if available.is_empty() {
+            bail!("unexpected EOF while reading HTTP header");
+        }
+        let prev_len = result.len();
+        let take = available.len().min(MAX_HEADER - prev_len);
+        result.extend_from_slice(&available[..take]);
+        let search_start = prev_len.saturating_sub(3);
+        if let Some(pos) = result[search_start..]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let end = search_start + pos + 4;
+            let consumed = end - prev_len;
+            result.truncate(end);
+            stream.consume(consumed);
             return Ok(result);
         }
+        stream.consume(take);
     }
     bail!("HTTP header exceeds 16 KiB")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_authority_rejects_userinfo_and_zero_port() {
+        assert!(parse_authority("user@example.com:443").is_err());
+        assert!(parse_authority("user:pass@example.com:443").is_err());
+        assert!(parse_authority("example.com:0").is_err());
+        assert!(parse_authority("127.0.0.1:0").is_err());
+        assert!(parse_authority("[::1]:0").is_err());
+        assert_eq!(
+            parse_authority("example.com:443").unwrap(),
+            Endpoint::Domain {
+                name: "example.com".into(),
+                port: 443,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn header_scans_across_chunks_and_preserves_trailing_body() {
+        let (mut writer, reader) = tokio::io::duplex(7);
+        let send = tokio::spawn(async move {
+            writer
+                .write_all(
+                    b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\ntrailing",
+                )
+                .await
+                .unwrap();
+        });
+        let mut reader = BufReader::with_capacity(5, reader);
+        let head = header(&mut reader).await.unwrap();
+        assert_eq!(
+            head,
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+        );
+        let mut rest = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut reader, &mut rest)
+            .await
+            .unwrap();
+        assert_eq!(rest, b"trailing");
+        send.await.unwrap();
+    }
 }

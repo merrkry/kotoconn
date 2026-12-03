@@ -2,16 +2,20 @@
 //! immediately; policy resolution and carrier I/O run on the Tokio executor.
 use anyhow::{Result, ensure};
 use cronet::{NetworkHooks, UdpDialResult};
-use kotoconn_protocol::{Connector, Packet, Scope, ServerEndpoint, from_server};
+use kotoconn_protocol::{
+    Connector, Packet, Scope, ServerEndpoint, UdpSession, from_server, pool::Pool,
+};
 use std::{
     io,
     net::{TcpListener, TcpStream, UdpSocket},
     os::fd::IntoRawFd,
     sync::Arc,
+    time::Duration,
 };
 use tokio::runtime::Handle;
 
 const ADDRESS: &str = "192.0.2.1";
+const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) fn resolver_rules(host: &str) -> String {
     format!("MAP {host} {ADDRESS}, MAP * ~NOTFOUND")
@@ -91,26 +95,41 @@ pub(crate) fn hooks(
             let work_scope = connection.clone();
 
             connection.spawn(async move {
-                let target = endpoint.target(carrier.capabilities()).await?;
-                let mut remote = carrier.udp_scoped(target.clone(), work_scope).await?;
-                let mut buffer = vec![0; 65536];
-                loop {
-                    tokio::select! {
-                        result = local.recv(&mut buffer) => {
-                            let n = result?;
-                            remote.tx.send(Packet { target: target.clone(), payload: buffer[..n].to_vec().into() }).await?;
-                        }
-                        packet = remote.rx.recv() => {
-                            let Some(packet) = packet else { return Ok(()); };
-                            if from_server(&target, &packet.target) {
-                                let n = local.send(&packet.payload).await?;
-                                if n != packet.payload.len() {
-                                    return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                let lifetime = UdpSession::new(work_scope.clone(), UDP_IDLE_TIMEOUT);
+                let activity = lifetime.activity();
+                lifetime
+                    .run(async move {
+                        let target = endpoint.target(carrier.capabilities()).await?;
+                        let mut remote = carrier.udp_scoped(target.clone(), work_scope).await?;
+                        let mut buffer = vec![0; 65536];
+                        let pool = Pool::shared();
+                        loop {
+                            tokio::select! {
+                                result = local.recv(&mut buffer) => {
+                                    let n = result?;
+                                    activity.record();
+                                    remote
+                                        .tx
+                                        .send(Packet {
+                                            target: target.clone(),
+                                            payload: pool.copy(&buffer[..n]),
+                                        })
+                                        .await?;
+                                }
+                                packet = remote.rx.recv() => {
+                                    let Some(packet) = packet else { return Ok(()); };
+                                    if from_server(&target, &packet.target) {
+                                        activity.record();
+                                        let n = local.send(&packet.payload).await?;
+                                        if n != packet.payload.len() {
+                                            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
+                    })
+                    .await
             })?;
             Ok(UdpDialResult {
                 fd: native.into_raw_fd(),

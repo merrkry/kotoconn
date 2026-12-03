@@ -1,26 +1,53 @@
 use super::{MAX_BYTES, Outcome, tls};
-use rustls::{Side, crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256, quic::Version};
+use rustls::{
+    Side,
+    crypto::aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256,
+    quic::{DirectionalKeys, Version},
+};
+
+struct ConnectionKeys {
+    version: u32,
+    dcid: Vec<u8>,
+    keys: DirectionalKeys,
+}
 
 #[derive(Default)]
 pub(super) struct Inspector {
-    connection: Option<(u32, Vec<u8>)>,
+    connection: Option<ConnectionKeys>,
     largest_packet: Option<u64>,
     crypto: Vec<u8>,
     received: Vec<bool>,
     contiguous: usize,
 }
 
+enum PacketStep<'a> {
+    Initial(&'a [u8]),
+    Skipped(&'a [u8]),
+}
+
 impl Inspector {
     pub(super) fn inspect(&mut self, mut datagram: &[u8]) -> Outcome {
+        let mut saw_initial = false;
         while !datagram.is_empty() {
-            let Some(rest) = self.initial(datagram) else {
-                return Outcome::Unknown;
-            };
-            datagram = rest;
-
-            let outcome = tls::handshake(&self.crypto[..self.contiguous]);
-            if !matches!(outcome, Outcome::NeedMore) {
-                return outcome;
+            match self.step(datagram, saw_initial) {
+                Some(PacketStep::Initial(rest)) => {
+                    saw_initial = true;
+                    datagram = rest;
+                    let outcome = tls::handshake(&self.crypto[..self.contiguous]);
+                    if !matches!(outcome, Outcome::NeedMore) {
+                        return outcome;
+                    }
+                }
+                Some(PacketStep::Skipped(rest)) => {
+                    datagram = rest;
+                }
+                None => {
+                    return if saw_initial {
+                        Outcome::NeedMore
+                    } else {
+                        Outcome::Unknown
+                    };
+                }
             }
             // A short-header packet cannot carry Initial CRYPTO data.
             if datagram.first().is_some_and(|first| first & 0x80 == 0) {
@@ -30,7 +57,7 @@ impl Inspector {
         Outcome::NeedMore
     }
 
-    fn initial<'a>(&mut self, datagram: &'a [u8]) -> Option<&'a [u8]> {
+    fn step<'a>(&mut self, datagram: &'a [u8], saw_initial: bool) -> Option<PacketStep<'a>> {
         let mut cursor = Cursor(datagram);
         let first = cursor.byte()?;
         if first & 0xc0 != 0xc0 {
@@ -38,16 +65,13 @@ impl Inspector {
         }
         let version_bytes = cursor.take(4)?;
         let version = u32::from_be_bytes(version_bytes.try_into().ok()?);
-        let (tls_version, initial_type) = match version {
-            1 => (Version::V1, 0),
-            0x6b3343cf => (Version::V2, 1),
-            0xff00001d..=0xff000020 => (Version::V1Draft, 0),
+        let (tls_version, initial_type, skippable_types) = match version {
+            1 => (Version::V1, 0, (1, 2)),
+            0x6b3343cf => (Version::V2, 1, (2, 3)),
+            0xff00001d..=0xff000020 => (Version::V1Draft, 0, (1, 2)),
             _ => return None,
         };
-        if (first >> 4) & 3 != initial_type {
-            return None;
-        }
-
+        let packet_type = (first >> 4) & 3;
         let dcid_len = cursor.byte()? as usize;
         if dcid_len > 20 {
             return None;
@@ -58,6 +82,20 @@ impl Inspector {
             return None;
         }
         cursor.take(scid_len)?;
+
+        if packet_type != initial_type {
+            // Coalesced 0-RTT or Handshake packets can follow an Initial packet in the
+            // same UDP datagram. Skip them once this connection is recognized as QUIC.
+            if (saw_initial || self.connection.is_some())
+                && (packet_type == skippable_types.0 || packet_type == skippable_types.1)
+            {
+                let payload_len = cursor.size()?;
+                cursor.take(payload_len)?;
+                return Some(PacketStep::Skipped(cursor.0));
+            }
+            return None;
+        }
+
         let token_len = cursor.size()?;
         cursor.take(token_len)?;
         let payload_len = cursor.size()?;
@@ -65,14 +103,20 @@ impl Inspector {
         cursor.take(payload_len)?;
         let packet_len = pn_offset + payload_len;
 
-        if let Some((previous_version, previous_dcid)) = &self.connection
-            && (*previous_version != version || previous_dcid != dcid)
+        if let Some(previous) = &self.connection
+            && (previous.version != version || previous.dcid != dcid)
         {
             return None;
         }
 
-        let suite = TLS13_AES_128_GCM_SHA256.tls13()?.quic_suite()?;
-        let keys = suite.keys(dcid, Side::Server, tls_version).remote;
+        let mut derived = None;
+        let keys = match &self.connection {
+            Some(existing) => &existing.keys,
+            None => {
+                let suite = TLS13_AES_128_GCM_SHA256.tls13()?.quic_suite()?;
+                derived.insert(suite.keys(dcid, Side::Server, tls_version).remote)
+            }
+        };
         let mut packet = datagram[..packet_len].to_vec();
         let sample_start = pn_offset.checked_add(4)?;
         let sample = packet
@@ -93,13 +137,19 @@ impl Inspector {
         let (header, payload) = packet.split_at_mut(pn_offset + pn_len);
         let plaintext = keys.packet.decrypt_in_place(number, header, payload).ok()?;
 
-        self.connection = Some((version, dcid.to_vec()));
+        if let Some(keys) = derived {
+            self.connection = Some(ConnectionKeys {
+                version,
+                dcid: dcid.to_vec(),
+                keys,
+            });
+        }
         self.largest_packet = Some(
             self.largest_packet
                 .map_or(number, |previous| previous.max(number)),
         );
         self.frames(plaintext)?;
-        Some(cursor.0)
+        Some(PacketStep::Initial(cursor.0))
     }
 
     fn frames(&mut self, bytes: &[u8]) -> Option<()> {

@@ -138,41 +138,41 @@ impl p::OutboundAdapter for Client {
     fn tcp(&self, target: Endpoint, scope: Scope) -> BoxFuture<'_, Result<BoxStream>> {
         Box::pin(async move {
             let lease = self.session(&scope).await?;
-            let session = &lease.session;
-            let mut stream = tokio::time::timeout(tls::IO_TIMEOUT, async {
-                let mut stream = stream::open(&session.connection).await?;
-                wire::request(&mut stream, &target).await?;
-                wire::read_response(&mut stream).await?;
-                Ok::<_, anyhow::Error>(stream)
-            })
-            .await??;
-            // Keep the session alive until the stream is handed to its caller.
-            tokio::io::AsyncWriteExt::flush(&mut stream).await?;
-            stream.retain(Box::new(lease));
-            Ok(Box::pin(stream) as BoxStream)
+            let stream = scope
+                .run(async {
+                    let session = &lease.session;
+                    let mut stream = tokio::time::timeout(tls::IO_TIMEOUT, async {
+                        let mut stream = stream::open(&session.connection).await?;
+                        wire::request(&mut stream, &target).await?;
+                        wire::read_response(&mut stream).await?;
+                        // Keep the session alive until the stream is handed to its caller.
+                        tokio::io::AsyncWriteExt::flush(&mut stream).await?;
+                        Ok::<_, anyhow::Error>(stream)
+                    })
+                    .await??;
+                    stream.retain(Box::new(lease));
+                    Ok::<_, anyhow::Error>(Box::pin(stream) as BoxStream)
+                })
+                .await?;
+            p::stream_task(scope, async move { Ok(stream) })
         })
     }
 
     fn udp(&self, _: Endpoint, scope: Scope) -> BoxFuture<'_, Result<Datagram>> {
         Box::pin(async move {
             let lease = self.session(&scope).await?;
-            let session = &lease.session;
-            let registrations = session
+            let registrations = lease
+                .session
                 .udp
-                .as_ref()
+                .clone()
                 .ok_or_else(|| anyhow::anyhow!("Hysteria server disabled UDP"))?;
-            let datagram = scope
-                .run(udp::register(registrations, scope.clone()))
-                .await?;
-            // Keep the shared connection while this independently closable UDP
-            // entry is alive. Cancellation drops the lease before completion.
-            let lifetime = scope.clone();
-            scope.spawn(async move {
-                let _lease = lease;
-                lifetime.cancelled().await;
-                Ok(())
-            })?;
-            Ok(datagram)
+            scope
+                .run(udp::register(
+                    &registrations,
+                    scope.clone(),
+                    Box::new(lease),
+                ))
+                .await
         })
     }
 }

@@ -41,17 +41,32 @@ impl p::Server for Server {
         context: ServerContext,
     ) -> BoxFuture<'_, Result<BoundServer>> {
         Box::pin(async move {
-            let socket = Arc::new(tokio::net::UdpSocket::bind(address).await?);
-            let local_addr = socket.local_addr()?;
-            let socket = Salamander::wrap(Arc::new(NativeSocket(socket)), self.obfs.as_deref());
             let endpoint_scope = context.scope.child();
             let lifetime = Arc::new(endpoint_scope.clone().close_on_drop());
-            let endpoint = quinn::Endpoint::new_with_abstract_socket(
-                Default::default(),
-                Some(self.tls.clone()),
-                socket,
-                Arc::new(ScopedRuntime(endpoint_scope)),
-            )?;
+            let (local_addr, endpoint) = if let Some(obfs) = self.obfs.as_deref() {
+                let socket = Arc::new(tokio::net::UdpSocket::bind(address).await?);
+                let local_addr = socket.local_addr()?;
+                let socket = Salamander::wrap(Arc::new(NativeSocket(socket)), Some(obfs));
+                let endpoint = quinn::Endpoint::new_with_abstract_socket(
+                    Default::default(),
+                    Some(self.tls.clone()),
+                    socket,
+                    Arc::new(ScopedRuntime(endpoint_scope)),
+                )?;
+                (local_addr, endpoint)
+            } else {
+                // Without Salamander, let Quinn wrap the OS socket directly so
+                // quinn-udp enables recvmmsg, sendmmsg, GSO, GRO, and ECN.
+                let socket = std::net::UdpSocket::bind(address)?;
+                let local_addr = socket.local_addr()?;
+                let endpoint = quinn::Endpoint::new(
+                    Default::default(),
+                    Some(self.tls.clone()),
+                    socket,
+                    Arc::new(ScopedRuntime(endpoint_scope)),
+                )?;
+                (local_addr, endpoint)
+            };
             let password = self.password.clone();
 
             Ok(BoundServer {

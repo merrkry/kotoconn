@@ -162,20 +162,62 @@ impl Fragment {
 }
 
 pub fn fragments(session: u32, packet: u16, value: &Packet, mtu: usize) -> Result<Vec<Bytes>> {
+    use std::io::Write as _;
+
     ensure!(value.payload.len() <= MAX_PAYLOAD, "oversized UDP payload");
-    let mut header = Vec::new();
-    header.put_u32(session);
-    header.put_u16(packet);
-    header.extend_from_slice(&[0, 1]);
-    put_field(&mut header, address(&value.target)?.as_bytes())?;
+    let mut addr_stack = [0u8; 64];
+    let addr_owned;
+    let addr_bytes: &[u8] = match &value.target {
+        Endpoint::Ip { address, port } => {
+            let mut cursor = std::io::Cursor::new(&mut addr_stack[..]);
+            write!(cursor, "{}", SocketAddr::new(*address, *port))?;
+            let len = cursor.position() as usize;
+            &addr_stack[..len]
+        }
+        Endpoint::Domain { name, port } => {
+            ensure!(
+                !name.is_empty() && !name.contains([':', '[', ']', '\0']),
+                "invalid Hysteria domain"
+            );
+            addr_owned = format!("{name}:{port}");
+            addr_owned.as_bytes()
+        }
+    };
+    ensure!(addr_bytes.len() <= MAX_ADDRESS, "Hysteria address too long");
+
+    let addr_varint = VarInt::from_u64(addr_bytes.len() as u64)?;
+    let varint_size = match addr_bytes.len() {
+        0..=63 => 1,
+        64..=16383 => 2,
+        _ => 4,
+    };
+    let header_len = 8 + varint_size + addr_bytes.len();
     ensure!(
-        mtu > header.len(),
+        mtu > header_len,
         "QUIC datagram cannot fit Hysteria address"
     );
-    let capacity = mtu - header.len();
+    let capacity = mtu - header_len;
     let count = value.payload.len().div_ceil(capacity).max(1);
     ensure!(count <= u8::MAX as usize, "too many Hysteria fragments");
-    header[7] = count as u8;
+
+    if count == 1 {
+        let mut bytes = BytesMut::with_capacity(header_len + value.payload.len());
+        bytes.put_u32(session);
+        bytes.put_u16(packet);
+        bytes.put_slice(&[0, 1]);
+        addr_varint.encode(&mut bytes);
+        bytes.put_slice(addr_bytes);
+        bytes.put_slice(&value.payload);
+        debug_assert!(bytes.len() <= mtu);
+        return Ok(vec![bytes.freeze()]);
+    }
+
+    let mut header = Vec::with_capacity(header_len);
+    header.put_u32(session);
+    header.put_u16(packet);
+    header.extend_from_slice(&[0, count as u8]);
+    addr_varint.encode(&mut header);
+    header.extend_from_slice(addr_bytes);
 
     let mut result = Vec::with_capacity(count);
     for index in 0..count {

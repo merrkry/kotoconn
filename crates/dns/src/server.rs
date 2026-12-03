@@ -1,12 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
 use hickory_server::{
-    net::xfer::Protocol,
-    proto::op::{DnsRequest, Header, Message, MessageType, OpCode, ResponseCode},
-    proto::rr::{Record, RecordType},
-    proto::serialize::binary::{BinDecodable, BinDecoder, BinEncoder},
-    server::Request,
-    zone_handler::{MessageResponse, MessageResponseBuilder},
+    proto::op::{DnsRequest, Edns, Header, Message, MessageType, OpCode, ResponseCode},
+    proto::rr::RecordType,
+    proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder},
 };
 use kotoconn_config::{
     DnsHandlerResult, DnsListenerConfig, DnsRequestInfo, InboundId, TransportProtocol,
@@ -16,11 +13,14 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
+    sync::Semaphore,
 };
 use tokio_util::sync::CancellationToken;
 
 /// A TCP client that sends no complete message for this long is disconnected.
 const TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_UDP_CONCURRENCY: usize = 1024;
+const MAX_TCP_CONCURRENCY: usize = 512;
 
 pub trait Handler: Send + Sync + 'static {
     fn handle(
@@ -83,6 +83,7 @@ async fn serve_udp(
     scope: &Scope,
 ) -> Result<()> {
     let mut buffer = vec![0; usize::from(u16::MAX)];
+    let concurrency = Arc::new(Semaphore::new(MAX_UDP_CONCURRENCY));
 
     loop {
         let received = tokio::select! {
@@ -108,21 +109,30 @@ async fn serve_udp(
         if source.port() == 0 {
             continue;
         }
+        let Ok(permit) = concurrency.clone().try_acquire_owned() else {
+            continue;
+        };
 
         let request = buffer[..length].to_vec();
         let (responder, socket) = (responder.clone(), socket.clone());
-        scope.spawn(async move {
-            let Some(response) = responder
-                .respond(request, source, TransportProtocol::Udp)
-                .await
-            else {
-                return Ok(());
-            };
-            if let Err(error) = socket.send_to(&response, source).await {
-                tracing::debug!(%source, %error, "DNS client response failed");
-            }
-            Ok(())
-        })?;
+        if scope
+            .spawn(async move {
+                let _permit = permit;
+                let Some(response) = responder
+                    .respond(request, source, TransportProtocol::Udp)
+                    .await
+                else {
+                    return Ok(());
+                };
+                if let Err(error) = socket.send_to(&response, source).await {
+                    tracing::debug!(%source, %error, "DNS client response failed");
+                }
+                Ok(())
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
     }
 }
 
@@ -132,16 +142,35 @@ async fn serve_tcp(
     stopping: &CancellationToken,
     scope: &Scope,
 ) -> Result<()> {
-    while let Some((stream, source)) =
-        kotoconn_protocol::accept(&listener, stopping.cancelled()).await
-    {
+    let concurrency = Arc::new(Semaphore::new(MAX_TCP_CONCURRENCY));
+    loop {
+        let permit = tokio::select! {
+            biased;
+            _ = stopping.cancelled() => break,
+            permit = concurrency.clone().acquire_owned() => match permit {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+        let Some((stream, source)) =
+            kotoconn_protocol::accept(&listener, stopping.cancelled()).await
+        else {
+            break;
+        };
+        let _ = stream.set_nodelay(true);
         let (responder, stopping) = (responder.clone(), stopping.clone());
-        scope.spawn(async move {
-            if let Err(error) = serve_stream(stream, source, &responder, &stopping).await {
-                tracing::debug!(%source, error = %format_args!("{error:#}"), "DNS TCP connection failed");
-            }
-            Ok(())
-        })?;
+        if scope
+            .spawn(async move {
+                let _permit = permit;
+                if let Err(error) = serve_stream(stream, source, &responder, &stopping).await {
+                    tracing::debug!(%source, error = %format_args!("{error:#}"), "DNS TCP connection failed");
+                }
+                Ok(())
+            })
+            .is_err()
+        {
+            return Ok(());
+        }
     }
     Ok(())
 }
@@ -178,8 +207,10 @@ pub async fn serve_stream(
             .await
         {
             let length = u16::try_from(response.len()).context("DNS response too long")?;
-            stream.write_all(&length.to_be_bytes()).await?;
-            stream.write_all(&response).await?;
+            let mut framed = Vec::with_capacity(2 + response.len());
+            framed.extend_from_slice(&length.to_be_bytes());
+            framed.extend_from_slice(&response);
+            stream.write_all(&framed).await?;
             // Buffering streams would hold the answer while the client waits for it.
             stream.flush().await?;
         }
@@ -251,18 +282,14 @@ impl Responder {
         source: SocketAddr,
         protocol: TransportProtocol,
     ) -> Option<Vec<u8>> {
-        let protocol = match protocol {
-            TransportProtocol::Udp => Protocol::Udp,
-            TransportProtocol::Tcp => Protocol::Tcp,
-        };
         // A message without a complete header is not a DNS query and gets no response.
         let header = Header::read(&mut BinDecoder::new(&bytes)).ok()?;
         // Answering a response could start a loop between two listeners.
         if header.metadata.message_type != MessageType::Query {
             return None;
         }
-        let request = match Request::from_bytes(bytes, source, protocol) {
-            Ok(request) => request,
+        let message = match Message::from_vec(&bytes) {
+            Ok(message) => message,
             Err(_) => {
                 let metadata = header.metadata;
                 return Message::error_msg(metadata.id, metadata.op_code, ResponseCode::FormErr)
@@ -270,43 +297,48 @@ impl Responder {
                     .ok();
             }
         };
-        // RFC 1035 limits UDP responses to 512 bytes unless EDNS raises the limit.
+        // RFC 6891 section 6.2.3: values lower than 512 MUST be treated as 512.
+        let client_edns_max = message
+            .edns
+            .as_ref()
+            .map(|edns| edns.max_payload().max(512));
         let limit = match protocol {
-            Protocol::Udp => request.edns.as_ref().map_or(512, |edns| edns.max_payload()),
-            _ => u16::MAX,
+            TransportProtocol::Udp => client_edns_max.unwrap_or(512),
+            TransportProtocol::Tcp => u16::MAX,
         };
 
-        let error_code = if request.metadata.op_code != OpCode::Query || request.signature.is_some()
+        let request_metadata = message.metadata;
+        let request_queries = message.queries.clone();
+        let request_edns = message.edns.clone();
+        let id = request_metadata.id;
+
+        // RFC 6891 section 6.1.3: respond with BADVERS for unsupported EDNS versions.
+        let error_code = if request_edns
+            .as_ref()
+            .is_some_and(|edns| edns.version() != 0)
         {
+            Some(ResponseCode::BADVERS)
+        } else if request_metadata.op_code != OpCode::Query || message.signature.is_some() {
+            Some(ResponseCode::NotImp)
+        } else if request_queries.len() != 1 {
+            Some(ResponseCode::FormErr)
+        } else if matches!(
+            request_queries[0].query_type,
+            RecordType::AXFR | RecordType::IXFR
+        ) {
             Some(ResponseCode::NotImp)
         } else {
-            match request.request_info() {
-                Err(_) => Some(ResponseCode::FormErr),
-                Ok(info)
-                    if matches!(info.query.query_type(), RecordType::AXFR | RecordType::IXFR) =>
-                {
-                    Some(ResponseCode::NotImp)
-                }
-                Ok(_) => None,
-            }
+            None
         };
         let result = if let Some(code) = error_code {
             Err(code)
         } else {
-            let result = async {
-                let message = Message::from_vec(request.as_slice())?;
-                let info = DnsRequestInfo {
-                    inbound: self.inbound,
-                    source,
-                    protocol: match protocol {
-                        Protocol::Udp => TransportProtocol::Udp,
-                        _ => TransportProtocol::Tcp,
-                    },
-                };
-                self.handler.handle(DnsRequest::from(message), info).await
-            }
-            .await;
-            match result {
+            let info = DnsRequestInfo {
+                inbound: self.inbound,
+                source,
+                protocol,
+            };
+            match self.handler.handle(DnsRequest::from(message), info).await {
                 Ok(DnsHandlerResult::Drop) => return None,
                 Ok(DnsHandlerResult::Response(response)) => Ok(response),
                 Err(error) => {
@@ -316,57 +348,81 @@ impl Responder {
             }
         };
 
-        let id = request.metadata.id;
         match result {
             Ok(response) => {
                 let mut message = response.into_message();
                 message.metadata.id = id;
                 message.metadata.message_type = MessageType::Response;
-                // Honor the client's UDP limit even when the upstream used TCP.
-                if let Some(edns) = &mut message.edns {
-                    let maximum = request.edns.as_ref().map_or(512, |edns| edns.max_payload());
-                    edns.set_max_payload(edns.max_payload().min(maximum));
+                message.queries = request_queries;
+                // RFC 6891 section 7: include OPT if and only if the client sent EDNS,
+                // normalized to version 0 and capped to the client's UDP payload limit.
+                if let (Some(req_edns), Some(maximum)) = (&request_edns, client_edns_max) {
+                    if let Some(edns) = &mut message.edns {
+                        edns.set_version(0);
+                        edns.set_max_payload(edns.max_payload().max(512).min(maximum));
+                        if !req_edns.flags().dnssec_ok {
+                            edns.set_dnssec_ok(false);
+                        }
+                    } else {
+                        message.edns = Some(response_edns(maximum));
+                    }
+                } else {
+                    message.edns = None;
                 }
-                let response = MessageResponseBuilder::new(&request.queries, message.edns.as_ref())
-                    .build(
-                        message.metadata,
-                        message.answers.iter(),
-                        message.authorities.iter(),
-                        std::iter::empty(),
-                        message.additionals.iter(),
-                    );
-                encode(response, id, limit)
+                encode(&message, id, limit)
             }
-            Err(code) => encode(
-                MessageResponseBuilder::from_message_request(&request)
-                    .error_msg(&request.metadata, code),
-                id,
-                limit,
-            ),
+            Err(code) => {
+                let mut error = Message::error_msg(id, request_metadata.op_code, code);
+                error.metadata.recursion_desired = request_metadata.recursion_desired;
+                error.metadata.checking_disabled = request_metadata.checking_disabled;
+                error.queries = request_queries;
+                error.edns = client_edns_max.map(response_edns);
+                encode(&error, id, limit)
+            }
         }
     }
 }
 
+fn response_edns(max_payload: u16) -> Edns {
+    let mut edns = Edns::new();
+    edns.set_version(0);
+    edns.set_max_payload(max_payload.max(512));
+    edns
+}
+
 /// Emitting truncates a response that exceeds `limit`; a response that still
-/// cannot be encoded becomes SERVFAIL.
-fn encode<'a>(
-    response: MessageResponse<
-        '_,
-        'a,
-        impl Iterator<Item = &'a Record> + Send + 'a,
-        impl Iterator<Item = &'a Record> + Send + 'a,
-        impl Iterator<Item = &'a Record> + Send + 'a,
-        impl Iterator<Item = &'a Record> + Send + 'a,
-    >,
-    id: u16,
-    limit: u16,
-) -> Option<Vec<u8>> {
+/// cannot be encoded becomes SERVFAIL. Truncated EDNS replies retain OPT per
+/// RFC 6891 section 7.
+fn encode(message: &Message, id: u16, limit: u16) -> Option<Vec<u8>> {
     let mut bytes = Vec::with_capacity(512);
     let mut encoder = BinEncoder::new(&mut bytes);
     encoder.set_max_size(limit);
 
-    match response.destructive_emit(&mut encoder) {
-        Ok(_) => Some(bytes),
+    match message.emit(&mut encoder) {
+        Ok(()) => {
+            // Hickory emits OPT after the answer/authority/additional sections,
+            // so truncation can drop OPT when those records fill `limit`.
+            if let Some(edns) = &message.edns
+                && bytes.get(2).is_some_and(|flags| flags & 0x02 != 0)
+                && Message::from_vec(&bytes)
+                    .ok()
+                    .and_then(|m| m.edns)
+                    .is_none()
+            {
+                let mut minimal = Message::response(id, message.metadata.op_code);
+                minimal.metadata = message.metadata;
+                minimal.metadata.truncation = true;
+                minimal.queries = message.queries.clone();
+                minimal.edns = Some(response_edns(edns.max_payload()));
+                let mut retry = Vec::with_capacity(512);
+                let mut retry_encoder = BinEncoder::new(&mut retry);
+                retry_encoder.set_max_size(limit);
+                if minimal.emit(&mut retry_encoder).is_ok() {
+                    return Some(retry);
+                }
+            }
+            Some(bytes)
+        }
         Err(error) => {
             tracing::error!(%error, "encoding a DNS response failed");
             Message::error_msg(id, OpCode::Query, ResponseCode::ServFail)
@@ -575,5 +631,193 @@ mod tests {
             )
             .await;
         assert!(reply.is_none(), "listener replied to a response: {reply:?}");
+    }
+
+    struct WithEdns;
+
+    impl Handler for WithEdns {
+        fn handle(
+            &self,
+            request: DnsRequest,
+            _: DnsRequestInfo,
+        ) -> BoxFuture<'_, Result<DnsHandlerResult>> {
+            Box::pin(async move {
+                let (mut message, _) = request.into_parts();
+                message.metadata.message_type = MessageType::Response;
+                let mut edns = hickory_server::proto::op::Edns::new();
+                edns.set_max_payload(4096);
+                message.edns = Some(edns);
+                Ok(DnsHandlerResult::Response(
+                    hickory_server::proto::op::DnsResponse::from_message(message)?,
+                ))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn edns_is_stripped_for_non_edns_clients_and_clamped_to_at_least_512() {
+        let responder = Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(WithEdns));
+        let mut plain = Message::query();
+        plain.metadata.id = 11;
+        plain.queries.push(hickory_server::proto::op::Query::query(
+            "example.".parse().unwrap(),
+            RecordType::A,
+        ));
+        let reply = responder
+            .respond(
+                plain.to_vec().unwrap(),
+                "127.0.0.1:53".parse().unwrap(),
+                TransportProtocol::Udp,
+            )
+            .await
+            .unwrap();
+        let parsed = Message::from_vec(&reply).unwrap();
+        assert!(parsed.edns.is_none());
+
+        let mut tiny_edns = plain.clone();
+        let mut edns = hickory_server::proto::op::Edns::new();
+        edns.set_max_payload(128);
+        tiny_edns.edns = Some(edns);
+        let reply = responder
+            .respond(
+                tiny_edns.to_vec().unwrap(),
+                "127.0.0.1:53".parse().unwrap(),
+                TransportProtocol::Udp,
+            )
+            .await
+            .unwrap();
+        let parsed = Message::from_vec(&reply).unwrap();
+        assert_eq!(parsed.edns.unwrap().max_payload(), 512);
+
+        // A plain policy answer to an EDNS query still emits a version-0 OPT record.
+        struct PlainAnswer;
+        impl Handler for PlainAnswer {
+            fn handle(
+                &self,
+                request: DnsRequest,
+                _: DnsRequestInfo,
+            ) -> BoxFuture<'_, Result<DnsHandlerResult>> {
+                Box::pin(async move {
+                    let (mut message, _) = request.into_parts();
+                    message.metadata.message_type = MessageType::Response;
+                    message.edns = None;
+                    Ok(DnsHandlerResult::Response(
+                        hickory_server::proto::op::DnsResponse::from_message(message)?,
+                    ))
+                })
+            }
+        }
+        let plain_responder =
+            Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(PlainAnswer));
+        let mut edns_query = plain.clone();
+        let mut edns = Edns::new();
+        edns.set_max_payload(1232);
+        edns_query.edns = Some(edns);
+        let reply = plain_responder
+            .respond(
+                edns_query.to_vec().unwrap(),
+                "127.0.0.1:53".parse().unwrap(),
+                TransportProtocol::Udp,
+            )
+            .await
+            .unwrap();
+        let parsed = Message::from_vec(&reply).unwrap();
+        let out_edns = parsed.edns.unwrap();
+        assert_eq!(out_edns.version(), 0);
+        assert_eq!(out_edns.max_payload(), 1232);
+
+        // EDNS version 1 must be rejected with BADVERS before invoking policy,
+        // and local error responses must not copy client OPT options.
+        let unused_responder =
+            Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(Unused));
+        let mut bad_ver = plain.clone();
+        let mut v1 = Edns::new();
+        v1.set_version(1);
+        v1.set_max_payload(1232);
+        v1.options_mut()
+            .insert(hickory_server::proto::rr::rdata::opt::EdnsOption::Subnet(
+                "192.0.2.0/24".parse().unwrap(),
+            ));
+        bad_ver.edns = Some(v1);
+        let reply = unused_responder
+            .respond(
+                bad_ver.to_vec().unwrap(),
+                "127.0.0.1:53".parse().unwrap(),
+                TransportProtocol::Udp,
+            )
+            .await
+            .unwrap();
+        let parsed = Message::from_vec(&reply).unwrap();
+        // RFC 6891 / RFC 2845 share extended RCODE 16 for BADVERS and BADSIG;
+        // hickory decodes wire code 16 as BADSIG without TSIG context.
+        assert_eq!(
+            u16::from(parsed.metadata.response_code),
+            u16::from(ResponseCode::BADVERS)
+        );
+        let out_edns = parsed.edns.unwrap();
+        assert_eq!(out_edns.version(), 0);
+        assert!(out_edns.options().as_ref().is_empty());
+    }
+
+    #[tokio::test]
+    async fn truncated_edns_reply_retains_opt() {
+        // With a 512-byte UDP limit, header (12) + question for "example." (13)
+        // take 25 bytes. Two 226-byte TXT records take 2 * 239 = 478 bytes
+        // (503 total), leaving 9 bytes, which is too small for the 11-byte OPT
+        // record so Hickory's first pass drops OPT and the `encode` fallback runs.
+        struct LargeAnswer;
+        impl Handler for LargeAnswer {
+            fn handle(
+                &self,
+                request: DnsRequest,
+                _: DnsRequestInfo,
+            ) -> BoxFuture<'_, Result<DnsHandlerResult>> {
+                Box::pin(async move {
+                    let (mut message, _) = request.into_parts();
+                    message.metadata.message_type = MessageType::Response;
+                    let qname = message.queries[0].name.clone();
+                    for _ in 0..4 {
+                        message
+                            .answers
+                            .push(hickory_server::proto::rr::Record::from_rdata(
+                                qname.clone(),
+                                60,
+                                hickory_server::proto::rr::RData::TXT(
+                                    hickory_server::proto::rr::rdata::TXT::new(vec![
+                                        "x".repeat(226),
+                                    ]),
+                                ),
+                            ));
+                    }
+                    Ok(DnsHandlerResult::Response(
+                        hickory_server::proto::op::DnsResponse::from_message(message)?,
+                    ))
+                })
+            }
+        }
+        let responder = Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(LargeAnswer));
+        let mut query = Message::query();
+        query.metadata.id = 19;
+        query.queries.push(hickory_server::proto::op::Query::query(
+            "example.".parse().unwrap(),
+            RecordType::TXT,
+        ));
+        let mut edns = Edns::new();
+        edns.set_max_payload(512);
+        query.edns = Some(edns);
+        let reply = responder
+            .respond(
+                query.to_vec().unwrap(),
+                "127.0.0.1:53".parse().unwrap(),
+                TransportProtocol::Udp,
+            )
+            .await
+            .unwrap();
+        assert!(reply.len() <= 512);
+        let parsed = Message::from_vec(&reply).unwrap();
+        assert!(parsed.metadata.truncation);
+        let out_edns = parsed.edns.expect("truncated EDNS reply retains OPT");
+        assert_eq!(out_edns.version(), 0);
+        assert_eq!(out_edns.max_payload(), 512);
     }
 }

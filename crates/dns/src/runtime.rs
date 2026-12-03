@@ -1,9 +1,12 @@
 use anyhow::Result;
-use bytes::Bytes;
 use futures_util::io::{AsyncRead, AsyncWrite};
 use hickory_net::runtime::iocompat::AsyncIoTokioAsStd;
 use hickory_net::runtime::{DnsTcpStream, DnsUdpSocket, RuntimeProvider, Spawn, TokioTime};
-use kotoconn_protocol::{BoxStream, Connector, Datagram, Endpoint, Packet, Scope};
+use kotoconn_protocol::{
+    BoxStream, Connector, Datagram, Endpoint, Packet, Scope,
+    pool::Pool,
+    queue::{self, Sender},
+};
 use parking_lot::Mutex;
 use std::{
     future::Future,
@@ -107,10 +110,15 @@ impl RuntimeProvider for Runtime {
                 .udp_scoped(target(server), runtime.scope.clone())
                 .await
                 .map_err(io::Error::other)?;
-            Ok(Udp(Mutex::new(UdpState {
-                datagram,
-                sending: None,
-            })))
+            let tx = datagram.tx.clone();
+            let scope = datagram.scope.clone();
+            Ok(Udp {
+                datagram: Mutex::new(datagram),
+                tx,
+                scope,
+                pool: Pool::shared(),
+                sending: Mutex::new(None),
+            })
         })
     }
 }
@@ -188,12 +196,13 @@ impl AsyncWrite for Tcp {
 
 type SendPacket = Pin<Box<dyn Future<Output = Result<usize>> + Send>>;
 
-struct UdpState {
-    datagram: Datagram,
-    sending: Option<SendPacket>,
+pub(crate) struct Udp {
+    datagram: Mutex<Datagram>,
+    tx: Sender<Packet>,
+    scope: Scope,
+    pool: Pool,
+    sending: Mutex<Option<SendPacket>>,
 }
-
-pub(crate) struct Udp(Mutex<UdpState>);
 
 impl DnsUdpSocket for Udp {
     type Time = TokioTime;
@@ -203,8 +212,8 @@ impl DnsUdpSocket for Udp {
         cx: &mut Context<'_>,
         buffer: &mut [u8],
     ) -> Poll<io::Result<(usize, SocketAddr)>> {
-        let mut state = self.0.lock();
-        let packet = ready!(state.datagram.rx.poll_recv(cx))
+        let mut datagram = self.datagram.lock();
+        let packet = ready!(datagram.rx.poll_recv(cx))
             .ok_or_else(|| io::Error::from(io::ErrorKind::BrokenPipe))?;
         let Endpoint::Ip { address, port } = packet.target else {
             return Poll::Ready(Err(io::Error::new(
@@ -225,28 +234,43 @@ impl DnsUdpSocket for Udp {
         buffer: &[u8],
         address: SocketAddr,
     ) -> Poll<io::Result<usize>> {
-        let mut state = self.0.lock();
-        if state.sending.is_none() {
-            let sender = state.datagram.tx.clone();
-            let scope = state.datagram.scope.clone();
+        let mut sending = self.sending.lock();
+        if sending.is_none() {
+            if self.scope.is_closed() {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
             let packet = Packet {
                 target: target(address),
-                payload: Bytes::copy_from_slice(buffer),
+                payload: self.pool.copy(buffer),
             };
             let length = buffer.len();
-            state.sending = Some(Box::pin(async move {
-                scope
-                    .run(async move {
-                        sender.send(packet).await?;
-                        Ok(length)
-                    })
-                    .await
-            }));
+            match self.tx.try_send(packet) {
+                Ok(()) => return Poll::Ready(Ok(length)),
+                Err(queue::Error::Closed) => {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                }
+                Err(queue::Error::Full) => {
+                    let sender = self.tx.clone();
+                    let scope = self.scope.clone();
+                    let packet = Packet {
+                        target: target(address),
+                        payload: self.pool.copy(buffer),
+                    };
+                    *sending = Some(Box::pin(async move {
+                        scope
+                            .run(async move {
+                                sender.send(packet).await?;
+                                Ok(length)
+                            })
+                            .await
+                    }));
+                }
+            }
         }
         // SAFETY: the branch above installs the pending send before it is polled.
-        let pending = state.sending.as_mut().expect("UDP send initialized");
+        let pending = sending.as_mut().expect("UDP send initialized");
         let result = ready!(pending.as_mut().poll(cx));
-        state.sending = None;
+        *sending = None;
         Poll::Ready(result.map_err(io::Error::other))
     }
 }

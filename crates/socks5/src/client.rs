@@ -84,9 +84,15 @@ impl p::OutboundAdapter for Client {
                         count = transport.rx.recv_many(&mut received_batch, 32) => {
                             if count == 0 { bail!("SOCKS UDP carrier closed"); };
                             for received in received_batch.drain(..) {
-                            if let Ok(packet) = decode(&received.payload).await {
-                                let _ = driver.tx.try_send(packet);
-                            }
+                                if !from_server(&relay, &received.target) {
+                                    continue;
+                                }
+                                if let Ok((target, offset)) = decode_header(&received.payload) {
+                                    let _ = driver.tx.try_send(Packet {
+                                        target,
+                                        payload: received.payload.slice(offset..),
+                                    });
+                                }
                             }
                         }
                         count = driver.rx.recv_many(&mut outgoing_batch, 32) => {
