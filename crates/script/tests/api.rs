@@ -1035,7 +1035,7 @@ async fn auto_route_validates_drain_up_front_and_removes_rules_when_drain_throws
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn checked_group_uses_outbound_id_and_stops_after_close() {
+async fn checked_group_keeps_tolerance_across_equal_wrappers_and_stops_after_close() {
     load(
         r#"
         import { fastest } from '@kotoconn/api';

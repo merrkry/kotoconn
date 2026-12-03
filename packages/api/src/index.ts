@@ -476,14 +476,14 @@ export function fastest(options: FastestOptions): CheckedGroup {
   return checked(options, (members, latencies, current) => {
     let best: { member: Outbound; latency: number } | undefined;
     for (const member of members) {
-      const latency = latencies.get(member.id);
+      const latency = latencies.get(member);
       if (latency !== undefined && (best === undefined || latency < best.latency)) {
         best = { member, latency };
       }
     }
     if (best === undefined) return current;
 
-    const kept = latencies.get(current.id);
+    const kept = latencies.get(current);
     return kept !== undefined && kept - best.latency <= tolerance ? current : best.member;
   });
 }
@@ -492,14 +492,14 @@ export function fastest(options: FastestOptions): CheckedGroup {
 export function fallback(options: CheckedGroupOptions): CheckedGroup {
   return checked(
     options,
-    (members, latencies) => members.find((member) => latencies.has(member.id)) ?? members[0],
+    (members, latencies) => members.find((member) => latencies.has(member)) ?? members[0],
   );
 }
 
 /** Runs check rounds and picks the current member from the latencies of healthy members. */
 function checked(
   options: CheckedGroupOptions,
-  pick: (members: Members, latencies: Map<number, number>, current: Outbound) => Outbound,
+  pick: (members: Members, latencies: Map<Outbound, number>, current: Outbound) => Outbound,
 ): CheckedGroup {
   let members = nonEmpty(options.outbounds);
   const intervalMs = durationMilliseconds(options.interval);
@@ -519,11 +519,11 @@ function checked(
     // A later round, an update, or closing makes these measurements stale.
     if (signal.aborted || round !== rounds || checked !== members) return;
 
-    const latencies = new Map<number, number>();
+    const latencies = new Map<Outbound, number>();
     checked.forEach((member, index) => {
       const result = results[index];
       if (result?.status === "fulfilled") {
-        latencies.set(member.id, durationMilliseconds(result.value));
+        latencies.set(member, durationMilliseconds(result.value));
       }
     });
     current = pick(members, latencies, current);
