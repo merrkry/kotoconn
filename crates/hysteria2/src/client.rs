@@ -11,8 +11,17 @@ use kotoconn_protocol::{
     self as p, BoxStream, Capabilities, CloseScope, Connector, Datagram, Endpoint, Scope,
     ServerEndpoint,
 };
-use std::sync::{Arc, Mutex};
-use tokio::sync::{mpsc, oneshot};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    time::Instant,
+};
+use tokio_util::sync::CancellationToken;
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 type Request = oneshot::Sender<Result<Lease>>;
 
@@ -20,6 +29,8 @@ pub struct Client {
     scope: Scope,
     settings: Arc<Settings>,
     requests: Mutex<Option<mpsc::Sender<Request>>>,
+    draining: CancellationToken,
+    idle_timeout: Duration,
 }
 
 struct Lease {
@@ -74,6 +85,8 @@ impl Client {
         Ok(Self {
             scope,
             requests: Mutex::new(None),
+            draining: CancellationToken::new(),
+            idle_timeout: IDLE_TIMEOUT,
             settings: Arc::new(Settings {
                 endpoint,
                 carrier,
@@ -83,6 +96,11 @@ impl Client {
                 obfs: options.obfs_password.clone(),
             }),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_idle_timeout(&mut self, timeout: Duration) {
+        self.idle_timeout = timeout;
     }
 
     async fn session(&self, caller: &Scope) -> Result<Lease> {
@@ -98,8 +116,11 @@ impl Client {
                             let (sender, receive) = mpsc::channel(64);
                             let settings = self.settings.clone();
                             let scope = self.scope.clone();
-                            self.scope
-                                .spawn(async move { manage(settings, receive, scope).await })?;
+                            let draining = self.draining.clone();
+                            let idle_timeout = self.idle_timeout;
+                            self.scope.spawn(async move {
+                                manage(settings, receive, scope, draining, idle_timeout).await
+                            })?;
                             *slot = Some(sender);
                         }
                         // SAFETY: The slot was initialized above under this same lock.
@@ -129,6 +150,10 @@ impl Drop for Client {
 }
 
 impl p::OutboundAdapter for Client {
+    fn drain(&self) {
+        self.draining.cancel();
+    }
+
     fn capabilities(&self) -> Capabilities {
         Capabilities {
             domain_targets: true,
@@ -177,39 +202,89 @@ impl p::OutboundAdapter for Client {
     }
 }
 
+async fn session_closed(session: &Option<Arc<Session>>) {
+    match session {
+        Some(session) => {
+            let _ = session.connection.closed().await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+fn check_idle(
+    session: &Option<Arc<Session>>,
+    draining: &CancellationToken,
+    idle: &mut bool,
+    mut idle_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
+    idle_timeout: Duration,
+) -> bool {
+    if session
+        .as_ref()
+        .is_some_and(|value| Arc::strong_count(value) > 1)
+    {
+        return false;
+    }
+    if draining.is_cancelled()
+        || session
+            .as_ref()
+            .is_none_or(|value| value.connection.close_reason().is_some())
+    {
+        return true;
+    }
+    if !*idle {
+        debug_assert!(
+            session
+                .as_ref()
+                .is_some_and(|value| Arc::strong_count(value) == 1)
+        );
+        *idle = true;
+        idle_sleep.as_mut().reset(Instant::now() + idle_timeout);
+    }
+    false
+}
+
 async fn manage(
     settings: Arc<Settings>,
     mut requests: mpsc::Receiver<Request>,
     scope: Scope,
+    draining: CancellationToken,
+    idle_timeout: Duration,
 ) -> Result<()> {
     let mut session: Option<Arc<Session>> = None;
     let (released, mut releases) = mpsc::channel(1);
+    let mut idle = false;
+    let idle_sleep = tokio::time::sleep_until(Instant::now());
+    tokio::pin!(idle_sleep);
     loop {
         let mut reply = tokio::select! {
             biased;
+            _ = draining.cancelled(), if idle => return Ok(()),
             reply = requests.recv() => {
                 let Some(reply) = reply else { return Ok(()); };
                 reply
             }
             _ = releases.recv() => {
-                if session.as_ref().is_none_or(|value| Arc::strong_count(value) == 1) {
-                    // No active stream or UDP entry needs the shared connection.
-                    // Retiring immediately lets daemon shutdown drain without a
-                    // timer or a permanently registered pool worker.
+                if check_idle(&session, &draining, &mut idle, idle_sleep.as_mut(), idle_timeout) {
                     return Ok(());
                 }
                 continue;
             }
+            _ = session_closed(&session), if idle => return Ok(()),
+            () = &mut idle_sleep, if idle => return Ok(()),
         };
         if reply.is_closed() {
-            if session
-                .as_ref()
-                .is_none_or(|value| Arc::strong_count(value) == 1)
-            {
+            if check_idle(
+                &session,
+                &draining,
+                &mut idle,
+                idle_sleep.as_mut(),
+                idle_timeout,
+            ) {
                 return Ok(());
             }
             continue;
         }
+        idle = false;
         if session
             .as_ref()
             .is_some_and(|value| value.connection.close_reason().is_some())
