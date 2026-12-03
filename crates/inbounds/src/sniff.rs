@@ -116,20 +116,24 @@ fn http(bytes: &[u8]) -> Outcome {
         match request.parse(bytes)? {
             httparse::Status::Partial => Ok(Outcome::NeedMore),
             httparse::Status::Complete(_) => {
-                let host = request
-                    .headers
-                    .iter()
-                    .find(|header| header.name.eq_ignore_ascii_case("host"))
-                    .and_then(|header| std::str::from_utf8(header.value).ok())
-                    .and_then(|value| domain_from_authority(value.trim()));
-                let domain = host.or_else(|| {
-                    let path = request.path?;
-                    if request.method == Some("CONNECT") {
-                        return domain_from_authority(path.trim());
+                // RFC 9112 sections 3.2.2-3.2.3: authority-form (CONNECT) and
+                // absolute-form targets identify the destination; origin-form
+                // and asterisk-form requests use Host.
+                let domain = match (request.method, request.path.map(str::trim)) {
+                    (Some("CONNECT"), Some(path)) => domain_from_authority(path),
+                    (_, Some(path)) if !path.starts_with('/') && path != "*" => {
+                        path.parse::<::http::Uri>().ok().and_then(|uri| {
+                            uri.authority()
+                                .and_then(|authority| domain_from_authority(authority.as_str()))
+                        })
                     }
-                    let uri = path.parse::<::http::Uri>().ok()?;
-                    domain_from_authority(uri.authority()?.as_str())
-                });
+                    _ => request
+                        .headers
+                        .iter()
+                        .find(|header| header.name.eq_ignore_ascii_case("host"))
+                        .and_then(|header| std::str::from_utf8(header.value).ok())
+                        .and_then(|value| domain_from_authority(value.trim())),
+                };
 
                 Ok(Outcome::Found(SniffResult {
                     protocol: SniffProtocol::Http,

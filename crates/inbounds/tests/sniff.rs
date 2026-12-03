@@ -47,17 +47,32 @@ async fn tcp_inspects_fragmented_headers_and_replays_every_byte() {
             }),
         ),
         (
-            b"GET http://Proxy.Example:8080/path HTTP/1.1\r\n\r\n".to_vec(),
+            b"GET http://Proxy.Example:8080/path HTTP/1.1\r\nHost: spoofed.example\r\n\r\n"
+                .to_vec(),
             Some(SniffResult {
                 protocol: SniffProtocol::Http,
                 domain: Some("proxy.example".into()),
             }),
         ),
         (
-            b"CONNECT Tunnel.Example:443 HTTP/1.1\r\n\r\n".to_vec(),
+            b"GET http://127.0.0.1:8080/path HTTP/1.1\r\nHost: spoofed.example\r\n\r\n".to_vec(),
+            Some(SniffResult {
+                protocol: SniffProtocol::Http,
+                domain: None,
+            }),
+        ),
+        (
+            b"CONNECT Tunnel.Example:443 HTTP/1.1\r\nHost: spoofed.example:443\r\n\r\n".to_vec(),
             Some(SniffResult {
                 protocol: SniffProtocol::Http,
                 domain: Some("tunnel.example".into()),
+            }),
+        ),
+        (
+            b"CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: spoofed.example:443\r\n\r\n".to_vec(),
+            Some(SniffResult {
+                protocol: SniffProtocol::Http,
+                domain: None,
             }),
         ),
         (
