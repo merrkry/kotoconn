@@ -195,13 +195,12 @@ impl Native {
 async fn drive(mut native: BoxPacketIo, mut driver: Datagram) -> anyhow::Result<()> {
     let mut pending = Vec::with_capacity(32);
     let mut received = Vec::with_capacity(32);
-    loop {
-        poll_fn(|cx| {
+    poll_fn(|cx| {
+        for _ in 0..32 {
+            let coop = ready!(tokio::task::coop::poll_proceed(cx));
             if pending.is_empty() {
                 match driver.rx.poll_recv_many(cx, &mut pending, 32) {
-                    Poll::Ready(0) => {
-                        return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-                    }
+                    Poll::Ready(0) => return Poll::Ready(Ok(())),
                     Poll::Ready(_) => {}
                     Poll::Pending => {}
                 }
@@ -223,30 +222,33 @@ async fn drive(mut native: BoxPacketIo, mut driver: Datagram) -> anyhow::Result<
                 }
             }
             match native.poll_recv(cx, &mut received) {
-                Poll::Ready(Ok(0)) => {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-                }
+                Poll::Ready(Ok(0)) => return Poll::Ready(Ok(())),
                 Poll::Ready(Ok(_)) => {
                     for packet in received.drain(..) {
                         let _ = driver.tx.try_send(packet);
                     }
                     progress = true;
                 }
-                Poll::Ready(Err(error)) => {
-                    tracing::warn!(%error, "UDP receive");
+                Poll::Ready(Err(error)) if is_transient_udp_recv_error(&error) => {
+                    tracing::debug!(%error, "transient UDP receive error");
                     progress = true;
+                }
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(error));
                 }
                 Poll::Pending => {}
             }
             if progress {
-                Poll::Ready(Ok(()))
+                coop.made_progress();
             } else {
-                Poll::Pending
+                return Poll::Pending;
             }
-        })
-        .await?;
-        tokio::task::yield_now().await;
-    }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    })
+    .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -330,5 +332,51 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn drive_ignores_transient_recv_errors_and_returns_fatal_ones() {
+        struct ScriptedIo {
+            events: std::collections::VecDeque<io::Result<Option<Packet>>>,
+        }
+
+        impl PacketIo for ScriptedIo {
+            fn poll_send(&mut self, _: &mut Context<'_>, _: &[Packet]) -> Poll<io::Result<usize>> {
+                Poll::Pending
+            }
+
+            fn poll_recv(
+                &mut self,
+                _: &mut Context<'_>,
+                out: &mut Vec<Packet>,
+            ) -> Poll<io::Result<usize>> {
+                match self.events.pop_front() {
+                    Some(Ok(Some(packet))) => {
+                        out.push(packet);
+                        Poll::Ready(Ok(1))
+                    }
+                    Some(Ok(None)) => Poll::Ready(Ok(0)),
+                    Some(Err(error)) => Poll::Ready(Err(error)),
+                    None => Poll::Pending,
+                }
+            }
+        }
+
+        let scope = Scope::new();
+        let (mut user, driver) = packet_pair(scope);
+        let io = Box::new(ScriptedIo {
+            events: std::collections::VecDeque::from([
+                Err(io::Error::from(io::ErrorKind::ConnectionReset)),
+                Ok(Some(Packet {
+                    target: target("127.0.0.1:53".parse().unwrap()),
+                    payload: b"ok".as_slice().into(),
+                })),
+                Err(io::Error::from(io::ErrorKind::NetworkDown)),
+            ]),
+        });
+        let result = drive(io, driver).await;
+        assert!(result.is_err());
+        let received = user.rx.try_recv().unwrap();
+        assert_eq!(received.payload.as_ref(), b"ok");
     }
 }

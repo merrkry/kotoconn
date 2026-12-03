@@ -169,17 +169,18 @@ fn http(bytes: &[u8]) -> Outcome {
     }
 }
 
-fn domain_from_authority(authority: &str) -> Option<String> {
-    if authority.contains('@') {
-        return None;
+fn domain_from_authority(raw: &str) -> Option<String> {
+    if let Ok(endpoint) = kotoconn_protocol::authority::parse(raw) {
+        return match endpoint {
+            kotoconn_protocol::Endpoint::Domain { name, .. } => Some(name.to_ascii_lowercase()),
+            kotoconn_protocol::Endpoint::Ip { .. } => None,
+        };
     }
-    let authority = authority.parse::<::http::uri::Authority>().ok()?;
-    let host = authority
-        .host()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    if host.parse::<std::net::IpAddr>().is_ok() || host.is_empty() {
-        return None;
+    // Host headers and absolute-form URIs may omit the port.
+    if raw.parse::<std::net::IpAddr>().is_err()
+        && kotoconn_protocol::authority::is_valid_hostname(raw)
+    {
+        return Some(raw.to_ascii_lowercase());
     }
-    Some(host.to_ascii_lowercase())
+    None
 }

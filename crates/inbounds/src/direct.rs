@@ -76,13 +76,33 @@ async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Res
     let (completed, mut completions) = mpsc::unbounded_channel();
     let mut generation = 0u64;
     let mut buffer = vec![0; 65536];
+    let mut reply_batch = Vec::with_capacity(32);
     let pool = pool::Pool::shared();
 
     loop {
         tokio::select! {
             biased;
+            // Connectionless UDP has no peer close signal; waiting for udp_idle_timeout
+            // would stall graceful shutdown past the daemon deadline (matching TUN UDP).
             _ = context.stopping.cancelled() => return Ok(()),
             _ = context.scope.cancelled() => return Ok(()),
+            count = replies.recv_many(&mut reply_batch, 32) => {
+                if count == 0 {
+                    return Ok(());
+                }
+                for (peer, generation, packet) in reply_batch.drain(..) {
+                    let Some(association) = peers.get(&peer)
+                        .filter(|entry| entry.generation == generation)
+                    else { continue; };
+
+                    match socket.send_to(&packet.payload, peer).await {
+                        Ok(_) => association.activity.record(),
+                        Err(error) => {
+                            tracing::warn!(error = %format_args!("{error:#}"), "direct UDP reply");
+                        }
+                    }
+                }
+            }
             Some((peer, generation)) = completions.recv() => {
                 if peers.get(&peer).is_some_and(|entry| entry.generation == generation) {
                     peers.remove(&peer);
@@ -91,15 +111,7 @@ async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Res
             received = socket.recv_from(&mut buffer) => {
                 let (n, peer) = match received {
                     Ok(received) => received,
-                    Err(error)
-                        if matches!(
-                            error.kind(),
-                            std::io::ErrorKind::ConnectionReset
-                                | std::io::ErrorKind::ConnectionRefused
-                        ) =>
-                    {
-                        continue;
-                    }
+                    Err(error) if is_transient_udp_recv_error(&error) => continue,
                     Err(error) => return Err(error.into()),
                 };
                 if peers.get(&peer).is_some_and(|entry| entry.scope.is_closed()) {
@@ -134,7 +146,12 @@ async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Res
 
                                     loop {
                                         tokio::select! {
-                                            result = &mut work => return result,
+                                            result = &mut work => {
+                                                while let Ok(reply) = driver.rx.try_recv() {
+                                                    let _ = responses.try_send((peer, generation, reply));
+                                                }
+                                                return result;
+                                            }
                                             reply = driver.rx.recv() => {
                                                 let Some(reply) = reply else { return Ok(()); };
                                                 let _ = responses.try_send((peer, generation, reply));
@@ -160,19 +177,87 @@ async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Res
                     payload: pool.copy(&buffer[..n]),
                 });
             }
-            reply = replies.recv() => {
-                let Some((peer, generation, packet)) = reply else { return Ok(()); };
-                let Some(association) = peers.get(&peer)
-                    .filter(|entry| entry.generation == generation && !entry.scope.is_closed())
-                else { continue; };
+        }
+    }
+}
 
-                match socket.send_to(&packet.payload, peer).await {
-                    Ok(_) => association.activity.record(),
-                    Err(error) => {
-                        tracing::warn!(error = %format_args!("{error:#}"), "direct UDP reply");
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Arc, time::Duration};
+    use tokio_util::sync::CancellationToken;
+
+    struct EchoUdp {
+        admitted: mpsc::UnboundedSender<SocketAddr>,
+    }
+
+    impl InboundHandler for EchoUdp {
+        fn tcp(
+            &self,
+            _: SocketAddr,
+            _: Endpoint,
+            _: BoxStream,
+            _: Scope,
+        ) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn udp(&self, source: SocketAddr, mut packets: Datagram) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                let _ = self.admitted.send(source);
+                while let Some(packet) = packets.rx.recv().await {
+                    let done = packet.payload.as_ref() == b"bye";
+                    packets.tx.send(packet).await?;
+                    if done {
+                        break;
                     }
                 }
-            }
+                Ok(())
+            })
         }
+    }
+
+    #[tokio::test]
+    async fn connectionless_udp_stops_promptly_on_drain() {
+        let (admitted_tx, mut admitted_rx) = mpsc::unbounded_channel();
+        let scope = Scope::new();
+        let stopping = CancellationToken::new();
+        let context = ServerContext {
+            handler: Arc::new(EchoUdp {
+                admitted: admitted_tx,
+            }),
+            scope: scope.clone(),
+            stopping: stopping.clone(),
+            udp_idle_timeout: Duration::from_secs(30),
+        };
+
+        let target_ep = Endpoint::Domain {
+            name: "example.com".into(),
+            port: 53,
+        };
+        let bound = p::Server::bind(&Server(target_ep), "127.0.0.1:0".parse().unwrap(), context)
+            .await
+            .unwrap();
+        let addr = bound.local_addr;
+        let server_task = tokio::spawn(bound.run);
+
+        let peer_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        peer_a.send_to(b"hello", addr).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), peer_a.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"hello");
+        assert_eq!(admitted_rx.recv().await, Some(peer_a.local_addr().unwrap()));
+
+        // Connectionless UDP must exit promptly on stopping rather than waiting out the 30s idle timeout.
+        stopping.cancel();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            server_task.await.unwrap().unwrap();
+            scope.wait().await;
+        })
+        .await
+        .expect("direct UDP inbound should stop promptly on drain");
     }
 }

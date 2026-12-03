@@ -2,11 +2,10 @@
 use anyhow::{Result, bail, ensure};
 use futures_util::future::BoxFuture;
 use kotoconn_protocol::{self as p, *};
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     net::TcpListener,
-    time::timeout,
 };
 
 pub struct Client {
@@ -27,32 +26,28 @@ impl p::OutboundAdapter for Client {
         Box::pin(async move {
             let carrier = self.carrier.capabilities();
             carrier.require(Capabilities::TCP)?;
-            let authority = authority(&target)?;
+            let authority = p::authority::format(&target)?;
 
             let mut stream = BufReader::new(
                 self.carrier
                     .tcp_scoped(self.endpoint.target(carrier).await?, scope.clone())
                     .await?,
             );
-            stream
-                .write_all(
-                    format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n").as_bytes(),
-                )
-                .await?;
-            stream.flush().await?;
+            with_handshake_timeout(async {
+                stream
+                    .write_all(
+                        format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n")
+                            .as_bytes(),
+                    )
+                    .await?;
+                stream.flush().await?;
 
-            let header = header(&mut stream).await?;
-            let mut headers = [httparse::EMPTY_HEADER; 64];
-            let mut response = httparse::Response::new(&mut headers);
-            ensure!(
-                response.parse(&header)?.is_complete(),
-                "incomplete CONNECT response"
-            );
-            ensure!(
-                response.code.is_some_and(|code| (200..300).contains(&code)),
-                "CONNECT rejected: {:?}",
-                response.code
-            );
+                let header = header(&mut stream).await?;
+                let code = response_code(&header)?;
+                ensure!((200..300).contains(&code), "CONNECT rejected: {code}");
+                Ok(())
+            })
+            .await?;
             Ok(p::prefix(
                 stream.buffer().to_vec().into(),
                 stream.into_inner(),
@@ -66,8 +61,6 @@ impl p::OutboundAdapter for Client {
 }
 
 pub struct Server;
-
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl p::Server for Server {
     fn bind(
@@ -83,13 +76,18 @@ impl p::Server for Server {
                 local_addr,
                 run: Box::pin(async move {
                     let handler = context.handler.clone();
+                    let stopping = context.stopping.clone();
 
                     accept_loop(listener, context, move |stream, peer, _, scope| {
                         let handler = handler.clone();
+                        let stopping = stopping.clone();
 
                         async move {
-                            let (destination, stream) =
-                                timeout(HANDSHAKE_TIMEOUT, handshake(stream)).await??;
+                            let Some((destination, stream)) =
+                                accept_handshake(&stopping, handshake(stream)).await?
+                            else {
+                                return Ok(());
+                            };
 
                             handler.tcp(peer, destination, stream, scope).await
                         }
@@ -127,49 +125,50 @@ async fn handshake(stream: BoxStream) -> Result<(Endpoint, BoxStream)> {
     Ok((destination, stream))
 }
 
-fn authority(target: &Endpoint) -> Result<String> {
-    let text = match target {
-        Endpoint::Ip { address, port } => SocketAddr::new(*address, *port).to_string(),
-        Endpoint::Domain { name, port } => format!("{name}:{port}"),
-    };
-    parse_authority(&text)?;
-    Ok(text)
-}
-
-fn parse_authority(raw: &str) -> Result<Endpoint> {
-    ensure!(!raw.contains('@'), "invalid authority");
-    if let Ok(address) = raw.parse::<SocketAddr>() {
-        ensure!(address.port() != 0, "CONNECT requires a nonzero port");
-        return Ok(p::target(address));
+fn response_code(header: &[u8]) -> Result<u16> {
+    fn parse_with<const N: usize>(
+        header: &[u8],
+    ) -> std::result::Result<Result<u16>, httparse::Error> {
+        let mut headers = [httparse::EMPTY_HEADER; N];
+        let mut response = httparse::Response::new(&mut headers);
+        if !response.parse(header)?.is_complete() {
+            return Ok(Err(anyhow::anyhow!("incomplete CONNECT response")));
+        }
+        Ok(response
+            .code
+            .ok_or_else(|| anyhow::anyhow!("missing CONNECT response status")))
     }
-    let value = raw.parse::<http::uri::Authority>()?;
-    ensure!(!value.host().is_empty(), "invalid authority");
-    Ok(Endpoint::Domain {
-        name: value.host().into(),
-        port: value
-            .port_u16()
-            .filter(|port| *port != 0)
-            .ok_or_else(|| anyhow::anyhow!("CONNECT requires a nonzero port"))?,
-    })
+
+    match parse_with::<64>(header) {
+        Ok(result) => result,
+        Err(httparse::Error::TooManyHeaders) => parse_with::<256>(header)?,
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn destination(header: &[u8]) -> Result<Endpoint> {
-    let mut headers = [httparse::EMPTY_HEADER; 64];
-    let mut request = httparse::Request::new(&mut headers);
-    ensure!(
-        request.parse(header)?.is_complete(),
-        "incomplete HTTP request"
-    );
-
-    ensure!(
-        request.method == Some("CONNECT"),
-        "only HTTP CONNECT is supported"
-    );
-    parse_authority(
-        request
+    fn parse_with<const N: usize>(
+        header: &[u8],
+    ) -> std::result::Result<Result<Endpoint>, httparse::Error> {
+        let mut headers = [httparse::EMPTY_HEADER; N];
+        let mut request = httparse::Request::new(&mut headers);
+        if !request.parse(header)?.is_complete() {
+            return Ok(Err(anyhow::anyhow!("incomplete HTTP request")));
+        }
+        if request.method != Some("CONNECT") {
+            return Ok(Err(anyhow::anyhow!("only HTTP CONNECT is supported")));
+        }
+        Ok(request
             .path
-            .ok_or_else(|| anyhow::anyhow!("missing authority"))?,
-    )
+            .ok_or_else(|| anyhow::anyhow!("missing authority"))
+            .and_then(p::authority::parse))
+    }
+
+    match parse_with::<64>(header) {
+        Ok(result) => result,
+        Err(httparse::Error::TooManyHeaders) => parse_with::<256>(header)?,
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn header(stream: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
@@ -202,21 +201,28 @@ async fn header(stream: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tokio::net::TcpStream;
+    use tokio_util::sync::CancellationToken;
 
     #[test]
-    fn parse_authority_rejects_userinfo_and_zero_port() {
-        assert!(parse_authority("user@example.com:443").is_err());
-        assert!(parse_authority("user:pass@example.com:443").is_err());
-        assert!(parse_authority("example.com:0").is_err());
-        assert!(parse_authority("127.0.0.1:0").is_err());
-        assert!(parse_authority("[::1]:0").is_err());
+    fn parses_requests_and_responses_with_more_than_64_headers() {
+        let mut req = String::from("CONNECT example.com:443 HTTP/1.1\r\n");
+        let mut resp = String::from("HTTP/1.1 200 Connection Established\r\n");
+        for i in 0..80 {
+            req.push_str(&format!("X-H-{i}: v\r\n"));
+            resp.push_str(&format!("X-H-{i}: v\r\n"));
+        }
+        req.push_str("\r\n");
+        resp.push_str("\r\n");
         assert_eq!(
-            parse_authority("example.com:443").unwrap(),
+            destination(req.as_bytes()).unwrap(),
             Endpoint::Domain {
                 name: "example.com".into(),
                 port: 443,
             }
         );
+        assert_eq!(response_code(resp.as_bytes()).unwrap(), 200);
     }
 
     #[tokio::test]
@@ -242,5 +248,52 @@ mod tests {
             .unwrap();
         assert_eq!(rest, b"trailing");
         send.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_handshake_aborts_immediately_on_drain() {
+        struct NoopHandler;
+        impl InboundHandler for NoopHandler {
+            fn tcp(
+                &self,
+                _: SocketAddr,
+                _: Endpoint,
+                _: BoxStream,
+                _: Scope,
+            ) -> BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn udp(&self, _: SocketAddr, _: Datagram) -> BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let scope = Scope::new();
+        let stopping = CancellationToken::new();
+        let bound = p::Server::bind(
+            &Server,
+            "127.0.0.1:0".parse().unwrap(),
+            ServerContext {
+                handler: Arc::new(NoopHandler),
+                scope: scope.clone(),
+                stopping: stopping.clone(),
+                udp_idle_timeout: Duration::from_secs(30),
+            },
+        )
+        .await
+        .unwrap();
+        let addr = bound.local_addr;
+        let run = tokio::spawn(bound.run);
+
+        let _idle = TcpStream::connect(addr).await.unwrap();
+        tokio::task::yield_now().await;
+        stopping.cancel();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            run.await.unwrap().unwrap();
+            scope.wait().await;
+        })
+        .await
+        .expect("idle pre-handshake connection should abort promptly on drain");
     }
 }

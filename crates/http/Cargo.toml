@@ -7,7 +7,6 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 futures-util.workspace = true
-http.workspace = true
 httparse.workspace = true
 kotoconn-config.workspace = true
 kotoconn-protocol.workspace = true

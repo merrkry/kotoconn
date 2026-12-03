@@ -2,14 +2,10 @@ use super::*;
 use fast_socks5::{ReplyError, Socks5Command, server::Socks5ServerProtocol};
 use futures_util::future::BoxFuture;
 use kotoconn_protocol::{self as p, *};
-use std::time::Duration;
 use tokio::{
     io::AsyncReadExt,
     net::{TcpListener, UdpSocket},
-    time::{Instant, timeout_at},
 };
-
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 async fn receive_packet(
     socket: &UdpSocket,
@@ -21,14 +17,7 @@ async fn receive_packet(
     loop {
         let (n, source) = match socket.recv_from(buffer).await {
             Ok(received) => received,
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionRefused
-                ) =>
-            {
-                continue;
-            }
+            Err(error) if is_transient_udp_recv_error(&error) => continue,
             Err(error) => return Err(error.into()),
         };
         if source.ip() != peer.ip() || expected.is_some_and(|client| client != source) {
@@ -43,6 +32,59 @@ async fn receive_packet(
                     payload: pool.copy(&buffer[offset..n]),
                 },
             ));
+        }
+    }
+}
+
+enum Handshake {
+    Tcp {
+        destination: Endpoint,
+        stream: BoxStream,
+    },
+    Udp {
+        socket: UdpSocket,
+        control: BoxStream,
+        advertised: Option<SocketAddr>,
+    },
+    Unsupported,
+}
+
+async fn handshake(stream: BoxStream, peer: SocketAddr, local: SocketAddr) -> Result<Handshake> {
+    let (protocol, command, destination) = Socks5ServerProtocol::accept_no_auth(stream)
+        .await?
+        .read_command()
+        .await?;
+
+    match command {
+        Socks5Command::TCPConnect => {
+            let stream = protocol.reply_success(local).await?;
+            Ok(Handshake::Tcp {
+                destination: from_address(destination),
+                stream,
+            })
+        }
+        Socks5Command::UDPAssociate => {
+            let socket = UdpSocket::bind(SocketAddr::new(local.ip(), 0)).await?;
+            let control = protocol.reply_success(socket.local_addr()?).await?;
+            // The advertised client endpoint can be unknown. Pin the first
+            // valid packet's port, while always requiring the TCP peer IP.
+            let advertised = match destination {
+                TargetAddr::Ip(addr) if addr.port() != 0 => {
+                    Some(SocketAddr::new(peer.ip(), addr.port()))
+                }
+                _ => None,
+            };
+            Ok(Handshake::Udp {
+                socket,
+                control,
+                advertised,
+            })
+        }
+        _ => {
+            protocol
+                .reply_error(&ReplyError::CommandNotSupported)
+                .await?;
+            Ok(Handshake::Unsupported)
         }
     }
 }
@@ -69,46 +111,26 @@ impl p::Server for Server {
                         let stopping = stopping.clone();
 
                         async move {
-                            let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
-                            let (protocol, command, destination) = timeout_at(deadline, async {
-                                Socks5ServerProtocol::accept_no_auth(stream)
-                                    .await?
-                                    .read_command()
-                                    .await
-                            })
-                            .await??;
+                            let Some(outcome) =
+                                accept_handshake(&stopping, handshake(stream, peer, local)).await?
+                            else {
+                                return Ok(());
+                            };
 
-                            match command {
-                                Socks5Command::TCPConnect => {
-                                    let stream =
-                                        timeout_at(deadline, protocol.reply_success(local)).await??;
-
-                                    handler.tcp(peer, from_address(destination), stream, scope).await
-                                }
-                                Socks5Command::UDPAssociate => {
-                                    let socket = timeout_at(
-                                        deadline,
-                                        UdpSocket::bind(SocketAddr::new(local.ip(), 0)),
-                                    )
-                                    .await??;
-                                    let mut control =
-                                        timeout_at(deadline, protocol.reply_success(socket.local_addr()?))
-                                            .await??;
-
+                            match outcome {
+                                Handshake::Tcp {
+                                    destination,
+                                    stream,
+                                } => handler.tcp(peer, destination, stream, scope).await,
+                                Handshake::Udp {
+                                    socket,
+                                    mut control,
+                                    advertised,
+                                } => {
                                     let mut buffer = vec![0; 65536];
+                                    let mut scratch = Vec::new();
                                     let pool = pool::Pool::shared();
                                     let mut byte = [0];
-
-                                    // The advertised client endpoint can be unknown. Pin the first
-                                    // valid packet's port, while always requiring the TCP peer IP.
-                                    let advertised = match destination {
-                                        fast_socks5::util::target_addr::TargetAddr::Ip(addr)
-                                            if addr.port() != 0 =>
-                                        {
-                                            Some(SocketAddr::new(peer.ip(), addr.port()))
-                                        }
-                                        _ => None,
-                                    };
 
                                     let (client, packet) = tokio::select! {
                                         biased;
@@ -126,7 +148,6 @@ impl p::Server for Server {
                                     loop {
                                         tokio::select! {
                                             biased;
-                                            _ = stopping.cancelled() => return Ok(()),
                                             _ = control.read(&mut byte) => return Ok(()),
                                             result = &mut work => return result,
                                             received = receive_packet(&socket, &mut buffer, &pool, peer, Some(client)) => {
@@ -139,8 +160,8 @@ impl p::Server for Server {
                                                 }
 
                                                 for response in batch.drain(..) {
-                                                    if let Ok(wire) = encode(response)
-                                                        && let Err(error) = socket.send_to(&wire, client).await
+                                                    if encode_into(&response, &mut scratch).is_ok()
+                                                        && let Err(error) = socket.send_to(&scratch, client).await
                                                     {
                                                         tracing::warn!(error = %format_args!("{error:#}"), "SOCKS UDP reply");
                                                     }
@@ -149,14 +170,7 @@ impl p::Server for Server {
                                         }
                                     }
                                 }
-                                _ => {
-                                    timeout_at(
-                                        deadline,
-                                        protocol.reply_error(&ReplyError::CommandNotSupported),
-                                    )
-                                    .await??;
-                                    Ok(())
-                                }
+                                Handshake::Unsupported => Ok(()),
                             }
                         }
                     })
@@ -164,5 +178,124 @@ impl p::Server for Server {
                 }),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fast_socks5::client::Socks5Stream;
+    use std::{sync::Arc, time::Duration};
+    use tokio::net::TcpStream;
+    use tokio_util::sync::CancellationToken;
+
+    struct EchoUdp;
+
+    impl InboundHandler for EchoUdp {
+        fn tcp(
+            &self,
+            _: SocketAddr,
+            _: Endpoint,
+            _: BoxStream,
+            _: Scope,
+        ) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn udp(&self, _: SocketAddr, mut packets: Datagram) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                while let Some(packet) = packets.rx.recv().await {
+                    packets.tx.send(packet).await?;
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn admitted_udp_drains_while_idle_handshake_aborts_on_stopping() {
+        let scope = Scope::new();
+        let stopping = CancellationToken::new();
+        let bound = p::Server::bind(
+            &Server,
+            "127.0.0.1:0".parse().unwrap(),
+            ServerContext {
+                handler: Arc::new(EchoUdp),
+                scope: scope.clone(),
+                stopping: stopping.clone(),
+                udp_idle_timeout: Duration::from_secs(30),
+            },
+        )
+        .await
+        .unwrap();
+        let addr = bound.local_addr;
+        let run = tokio::spawn(bound.run);
+
+        // Open an idle pre-handshake connection and an active UDP association.
+        let _idle = TcpStream::connect(addr).await.unwrap();
+        let control_tcp = TcpStream::connect(addr).await.unwrap();
+        let mut client = Socks5Stream::use_stream(control_tcp, None, Default::default())
+            .await
+            .unwrap();
+        let relay = match client
+            .request(
+                Socks5Command::UDPAssociate,
+                address(p::target(SocketAddr::from(([0, 0, 0, 0], 0)))),
+            )
+            .await
+            .unwrap()
+        {
+            TargetAddr::Ip(addr) => addr,
+            TargetAddr::Domain(_, _) => unreachable!(),
+        };
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = Endpoint::Domain {
+            name: "example.com".into(),
+            port: 53,
+        };
+        let mut wire = Vec::new();
+        encode_into(
+            &Packet {
+                target: dest.clone(),
+                payload: b"first".as_slice().into(),
+            },
+            &mut wire,
+        )
+        .unwrap();
+        udp.send_to(&wire, relay).await.unwrap();
+        let mut buf = [0u8; 128];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, offset) = decode_header(&buf[..n]).unwrap();
+        assert_eq!(&buf[offset..n], b"first");
+
+        // Trigger drain: active UDP association must keep working.
+        stopping.cancel();
+        encode_into(
+            &Packet {
+                target: dest,
+                payload: b"after-drain".as_slice().into(),
+            },
+            &mut wire,
+        )
+        .unwrap();
+        udp.send_to(&wire, relay).await.unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(5), udp.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, offset) = decode_header(&buf[..n]).unwrap();
+        assert_eq!(&buf[offset..n], b"after-drain");
+
+        // Closing the control TCP socket finishes the draining UDP association and idle handshake is already gone.
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            run.await.unwrap().unwrap();
+            scope.wait().await;
+        })
+        .await
+        .expect("server should finish draining promptly after control socket closes");
     }
 }
