@@ -171,3 +171,77 @@ extern "C" fn collect(message: *const c_char, data: *mut c_void) {
     let (message, errors) = unsafe { (CStr::from_ptr(message), &mut *data.cast::<Vec<String>>()) };
     errors.push(message.to_string_lossy().into_owned());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    unsafe extern "C" fn noop_binding(_env: *mut c_void, exports: *mut c_void) -> *mut c_void {
+        exports
+    }
+
+    fn test_binding() -> Binding {
+        Binding {
+            name: c"kotoconn_test",
+            register: noop_binding,
+            napi_version: 9,
+        }
+    }
+
+    #[test]
+    fn bootstrap_exceptions_and_sync_process_exit_are_reported() {
+        let args = vec!["kotoconn".to_owned()];
+
+        let thrown = run(
+            &args,
+            "throw new Error('bootstrap boom');",
+            test_binding(),
+            &Stop::new(),
+            |_| {},
+        )
+        .expect_err("throwing bootstrap should fail");
+        assert!(thrown.to_string().contains("bootstrap boom"), "{thrown}");
+
+        let syntax = run(&args, "const x = ;", test_binding(), &Stop::new(), |_| {})
+            .expect_err("syntax error in bootstrap should fail");
+        assert!(syntax.to_string().contains("SyntaxError"), "{syntax}");
+
+        let unprintable = run(
+            &args,
+            "throw { toString() { throw new Error('inner'); } };",
+            test_binding(),
+            &Stop::new(),
+            |_| {},
+        )
+        .expect_err("unprintable thrown value should fail");
+        assert!(!unprintable.to_string().is_empty(), "{unprintable}");
+
+        let mut exit_code = None;
+        let exited = run(
+            &args,
+            "process.exit(7);",
+            test_binding(),
+            &Stop::new(),
+            |code| exit_code = Some(code),
+        );
+        assert!(
+            exited.is_ok(),
+            "process.exit should not be an error: {exited:?}"
+        );
+        assert_eq!(exit_code, Some(7));
+
+        let stop = Stop::new();
+        stop.request();
+        let stopped = run(
+            &args,
+            "throw new Error('should not run');",
+            test_binding(),
+            &stop,
+            |_| panic!("unexpected process.exit"),
+        );
+        assert!(
+            stopped.is_ok(),
+            "pre-stopped run should not report error: {stopped:?}"
+        );
+    }
+}
