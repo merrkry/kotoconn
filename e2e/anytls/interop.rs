@@ -112,7 +112,7 @@ async fn rust_client_interoperates_with_official_go_server() -> Result<()> {
         .await?;
         assert!(refused.read(&mut [0]).await.is_err());
         assert!(fixture.network.connections.load(Ordering::Relaxed) >= 2);
-        drop(active);
+        drop((active, refused));
         drop(client);
         server.kill().await?;
         server.wait().await?;
