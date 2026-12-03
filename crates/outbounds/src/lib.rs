@@ -169,25 +169,19 @@ impl Connector for Outbound {
             self.capabilities()
                 .require_for(TransportProtocol::Tcp, &target)?;
             let scope = self.tcp.child_tracked_by(&caller);
-            match &self.target {
+            let stream = match &self.target {
                 Target::Direct(carrier) => {
-                    let stream = scope.run(carrier.tcp_scoped(target, scope.clone())).await?;
-                    if stream.scope().is_some_and(|lower| {
-                        scope.same_scope(lower) || scope.is_strict_ancestor_of(lower)
-                    }) {
-                        Ok(stream)
-                    } else {
-                        stream_task(scope, async move { Ok(stream) })
-                    }
+                    scope.run(carrier.tcp_scoped(target, scope.clone())).await?
                 }
-                Target::Adapter(adapter) => {
-                    let adapter = adapter.clone();
-                    let connection_scope = scope.clone();
-                    stream_task(
-                        scope,
-                        async move { adapter.tcp(target, connection_scope).await },
-                    )
-                }
+                Target::Adapter(adapter) => scope.run(adapter.tcp(target, scope.clone())).await?,
+            };
+            if stream
+                .scope()
+                .is_some_and(|lower| scope.same_scope(lower) || scope.is_strict_ancestor_of(lower))
+            {
+                Ok(stream)
+            } else {
+                stream_task(scope, async move { Ok(stream) })
             }
         })
     }

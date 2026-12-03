@@ -77,13 +77,36 @@ impl<K: Copy + Eq + Hash + Ord, V> ExpiringTable<K, V> {
 
     /// Remove all entries whose last activity is older than or equal to `now - retention`.
     pub fn expire(&mut self, retention: Duration, now: Instant) -> usize {
+        self.expire_with_activity(retention, now, |_| {
+            now.checked_sub(retention).unwrap_or(now)
+        })
+    }
+
+    /// Remove entries older than `retention`, consulting `last_activity` before
+    /// evicting so entries with out-of-band activity advance their timestamp.
+    pub fn expire_with_activity(
+        &mut self,
+        retention: Duration,
+        now: Instant,
+        mut last_activity: impl FnMut(&V) -> Instant,
+    ) -> usize {
         let mut expired = 0;
         while let Some(&(active, key)) = self.activity.first() {
             if active > now || now.saturating_duration_since(active) < retention {
                 break;
             }
-            self.remove(&key);
-            expired += 1;
+            if let Some(latest) = self
+                .entries
+                .get(&key)
+                .map(|(value, _)| last_activity(value))
+                && latest > active
+                && now.saturating_duration_since(latest) < retention
+            {
+                self.touch(&key, latest);
+            } else {
+                self.remove(&key);
+                expired += 1;
+            }
         }
         debug_assert_eq!(self.entries.len(), self.activity.len());
         expired

@@ -153,7 +153,9 @@ async fn udp(socket: UdpSocket, target: Endpoint, context: ServerContext) -> Res
                                                 return result;
                                             }
                                             reply = driver.rx.recv() => {
-                                                let Some(reply) = reply else { return Ok(()); };
+                                                let Some(reply) = reply else {
+                                                    return work.await;
+                                                };
                                                 let _ = responses.try_send((peer, generation, reply));
                                             }
                                         }

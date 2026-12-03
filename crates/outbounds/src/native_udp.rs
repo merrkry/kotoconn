@@ -213,6 +213,9 @@ async fn drive(mut native: BoxPacketIo, mut driver: Datagram) -> anyhow::Result<
                         pending.drain(..count);
                         progress = true;
                     }
+                    Poll::Ready(Err(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
+                        return Poll::Ready(Ok(()));
+                    }
                     Poll::Ready(Err(error)) => {
                         tracing::warn!(%error, "UDP send");
                         pending.remove(0);

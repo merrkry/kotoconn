@@ -92,7 +92,8 @@ impl p::InboundHandler for SessionHandler {
                     .run(async {
                         let sniff = if let Some(config) = &self.sniff {
                             let (inspected, result) =
-                                kotoconn_inbounds::sniff::tcp(stream, config, &scope).await?;
+                                Box::pin(kotoconn_inbounds::sniff::tcp(stream, config, &scope))
+                                    .await?;
                             stream = inspected;
                             result
                         } else {

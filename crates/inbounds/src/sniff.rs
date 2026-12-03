@@ -2,7 +2,7 @@
 mod quic;
 mod tls;
 
-use bytes::Bytes;
+use bytes::BytesMut;
 use kotoconn_config::{SniffConfig, SniffProtocol, SniffResult};
 use kotoconn_protocol::{BoxStream, Packet, Scope, prefix, queue};
 use std::io;
@@ -30,12 +30,11 @@ pub async fn tcp(
     if !try_tls && !try_http {
         return Ok((stream, None));
     }
-    let mut bytes = Vec::new();
+    let mut bytes = BytesMut::with_capacity(4096);
     let mut acceptor = None;
     let mut fed = 0;
 
     let inspecting = async {
-        let mut buffer = [0; 4096];
         loop {
             if !bytes.is_empty() {
                 let outcome = if bytes[0] == 22 {
@@ -63,12 +62,17 @@ pub async fn tcp(
                 }
             }
 
-            let remaining = (MAX_BYTES - bytes.len()).min(buffer.len());
-            let count = stream.read(&mut buffer[..remaining]).await?;
+            let remaining = MAX_BYTES - bytes.len();
+            if bytes.capacity() == bytes.len() {
+                bytes.reserve(remaining.min(4096));
+            }
+            let count = (&mut stream)
+                .take(remaining as u64)
+                .read_buf(&mut bytes)
+                .await?;
             if count == 0 {
                 return Ok(None);
             }
-            bytes.extend_from_slice(&buffer[..count]);
         }
     };
 
@@ -79,7 +83,7 @@ pub async fn tcp(
         result = inspecting => result,
     };
 
-    Ok((prefix(Bytes::from(bytes), stream), result?))
+    Ok((prefix(bytes.freeze(), stream), result?))
 }
 
 /// Each destination-specific UDP session is inspected once. Buffered datagrams
