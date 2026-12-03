@@ -1,14 +1,13 @@
 use anyhow::{Result, bail, ensure};
 use bytes::{Buf, Bytes, BytesMut};
 use kotoconn_protocol::{Endpoint, Packet, authority, pool::Pool};
-use quinn::VarInt;
-use quinn_proto::coding::Codec;
 use rand::{Rng, distr::Alphanumeric};
 use std::{collections::HashMap, net::SocketAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const TCP_REQUEST: u64 = 0x401;
 pub const MAX_ADDRESS: usize = 2048;
+const MAX_VARINT: u64 = (1 << 62) - 1;
 const MAX_PADDING: usize = 4096;
 const MAX_PAYLOAD: usize = 65507;
 const MAX_PENDING: usize = 64;
@@ -35,8 +34,41 @@ pub fn parse_address(value: &str) -> Result<Endpoint> {
     authority::parse(value)
 }
 
+/// Encode a QUIC variable-length integer (RFC 9000 section 16).
+pub fn encode_varint(value: u64, out: &mut [u8; 8]) -> Result<usize> {
+    if value < (1 << 6) {
+        out[0] = value as u8;
+        Ok(1)
+    } else if value < (1 << 14) {
+        out[..2].copy_from_slice(&(value as u16 | 0x4000).to_be_bytes());
+        Ok(2)
+    } else if value < (1 << 30) {
+        out[..4].copy_from_slice(&(value as u32 | 0x8000_0000).to_be_bytes());
+        Ok(4)
+    } else if value <= MAX_VARINT {
+        out.copy_from_slice(&(value | 0xc000_0000_0000_0000).to_be_bytes());
+        Ok(8)
+    } else {
+        bail!("QUIC varint overflow");
+    }
+}
+
+/// Decode a QUIC variable-length integer (RFC 9000 section 16), accepting non-minimal encodings.
+pub fn decode_varint(input: &mut impl Buf) -> Result<u64> {
+    ensure!(input.has_remaining(), "short QUIC varint");
+    let first = input.chunk()[0];
+    let length = 1usize << (first >> 6);
+    ensure!(input.remaining() >= length, "truncated QUIC varint");
+    let mut raw = [0u8; 8];
+    input.copy_to_slice(&mut raw[8 - length..]);
+    raw[8 - length] &= 0x3f;
+    Ok(u64::from_be_bytes(raw))
+}
+
 pub fn put_varint(out: &mut Vec<u8>, value: u64) -> Result<()> {
-    VarInt::from_u64(value)?.encode(out);
+    let mut buf = [0u8; 8];
+    let len = encode_varint(value, &mut buf)?;
+    out.extend_from_slice(&buf[..len]);
     Ok(())
 }
 
@@ -45,7 +77,7 @@ pub async fn read_varint(input: &mut (impl AsyncRead + Unpin)) -> Result<u64> {
     input.read_exact(&mut buffer[..1]).await?;
     let length = 1 << (buffer[0] >> 6);
     input.read_exact(&mut buffer[1..length]).await?;
-    Ok(VarInt::decode(&mut &buffer[..length])?.into_inner())
+    decode_varint(&mut &buffer[..length])
 }
 
 async fn read_field(input: &mut (impl AsyncRead + Unpin), max: usize) -> Result<Vec<u8>> {
@@ -132,7 +164,7 @@ impl Fragment {
             count > 0 && (count == 1 || index < count),
             "invalid Hysteria fragment index"
         );
-        let length = VarInt::decode(&mut bytes)?.into_inner();
+        let length = decode_varint(&mut bytes)?;
         ensure!(
             length <= MAX_ADDRESS as u64 && length <= bytes.remaining() as u64,
             "invalid Hysteria address length"
@@ -178,13 +210,8 @@ pub fn for_each_fragment(
     };
     ensure!(addr_bytes.len() <= MAX_ADDRESS, "Hysteria address too long");
 
-    let addr_varint = VarInt::from_u64(addr_bytes.len() as u64)?;
     let mut varint_buf = [0u8; 8];
-    let varint_len = {
-        let mut slice = &mut varint_buf[..];
-        addr_varint.encode(&mut slice);
-        8 - slice.len()
-    };
+    let varint_len = encode_varint(addr_bytes.len() as u64, &mut varint_buf)?;
     let header_len = 8 + varint_len + addr_bytes.len();
     ensure!(
         mtu > header_len,
@@ -276,17 +303,36 @@ impl Reassembly {
             )));
         }
         let key = (part.session, part.packet);
-        if let Some(previous) = self.pending.get(&key)
-            && (previous.target != part.target || previous.fragments.len() != part.count as usize)
-        {
-            self.remove(&key);
-            bail!("inconsistent Hysteria fragments");
+        if let Some(previous) = self.pending.get(&key) {
+            if previous.target != part.target || previous.fragments.len() != part.count as usize {
+                self.remove(&key);
+                bail!("inconsistent Hysteria fragments");
+            }
+            // Ignore duplicate fragments before running eviction so duplicates
+            // cannot evict other pending datagrams.
+            if previous
+                .fragments
+                .get(part.index as usize)
+                .is_some_and(Option::is_some)
+            {
+                return Ok(None);
+            }
+            if previous.bytes + part.payload.len() > MAX_PAYLOAD {
+                self.remove(&key);
+                bail!("oversized reassembled Hysteria datagram");
+            }
         }
 
         while self.bytes + part.payload.len() > MAX_BUFFERED
             || (!self.pending.contains_key(&key) && self.pending.len() >= MAX_PENDING)
         {
-            let Some(oldest) = self.order.front().copied() else {
+            // Never evict the entry we are actively adding a fragment to.
+            let Some(oldest) = self
+                .order
+                .iter()
+                .copied()
+                .find(|candidate| *candidate != key)
+            else {
                 break;
             };
             self.remove(&oldest);
@@ -434,5 +480,67 @@ mod tests {
                 .receive(Fragment::decode(invalid.into()).unwrap())
                 .is_err()
         );
+    }
+
+    #[test]
+    fn reassembly_ignores_duplicates_without_evicting_and_never_self_evicts() {
+        let target = parse_address("127.0.0.1:53").unwrap();
+        let big = Packet {
+            target: target.clone(),
+            payload: Bytes::from(vec![0xaa; 60_000]),
+        };
+        let parts = fragments(7, 1, &big, 1200).unwrap();
+        assert!(parts.len() > 2);
+
+        let mut receiver = Reassembly::default();
+        // Seed `key = (7, 1)` as the oldest entry in `order`, then fill buffer near `MAX_BUFFERED`
+        // with other sessions.
+        for part in &parts[..parts.len() - 1] {
+            assert!(
+                receiver
+                    .receive(Fragment::decode(part.clone()).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        let last_len = Fragment::decode(parts.last().unwrap().clone())
+            .unwrap()
+            .payload
+            .len();
+        let filler = Packet {
+            target: target.clone(),
+            payload: Bytes::from(vec![0xbb; 60_000]),
+        };
+        let mut other_id = 2u16;
+        'fill: loop {
+            let other = fragments(7, other_id, &filler, 1200).unwrap();
+            other_id += 1;
+            for part in &other[..other.len() - 1] {
+                let decoded = Fragment::decode(part.clone()).unwrap();
+                if receiver.bytes + decoded.payload.len() > MAX_BUFFERED {
+                    break 'fill;
+                }
+                let _ = receiver.receive(decoded).unwrap();
+            }
+        }
+        assert!(receiver.bytes + last_len > MAX_BUFFERED);
+        assert!(receiver.pending.contains_key(&(7, 1)));
+        let pending_before = receiver.pending.len();
+        // A duplicate of fragment 0 must not evict anything.
+        assert!(
+            receiver
+                .receive(Fragment::decode(parts[0].clone()).unwrap())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(receiver.pending.len(), pending_before);
+
+        // Receiving the final fragment of `(7, 1)` must evict newer entries rather than itself.
+        let (session, completed) = receiver
+            .receive(Fragment::decode(parts.last().unwrap().clone()).unwrap())
+            .unwrap()
+            .expect("oldest packet must reassemble without self-eviction");
+        assert_eq!(session, 7);
+        assert_eq!(completed.payload, big.payload);
     }
 }

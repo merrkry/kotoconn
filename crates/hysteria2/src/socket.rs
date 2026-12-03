@@ -1,6 +1,7 @@
 use blake2::{Blake2b, Digest, digest::consts::U32};
 use fearless_simd::{Level, Simd, dispatch, prelude::*};
 use kotoconn_protocol::{Datagram, Endpoint, Packet, Scope, from_server, pool::Pool, queue};
+use parking_lot::Mutex;
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
@@ -11,8 +12,8 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll, ready},
 };
@@ -23,8 +24,9 @@ use std::{
 pub struct CarrierSocket {
     tx: Mutex<Option<queue::Sender<Packet>>>,
     rx: Mutex<queue::Receiver<Packet>>,
-    _close: Mutex<Option<kotoconn_protocol::CloseScope>>,
+    _close: kotoconn_protocol::CloseScope,
     sent: Arc<tokio::sync::Notify>,
+    retiring: AtomicBool,
     sent_count: AtomicU64,
     scope: Scope,
     pool: Pool,
@@ -48,8 +50,9 @@ impl CarrierSocket {
         Self {
             tx: Mutex::new(Some(parts.tx)),
             rx: Mutex::new(parts.rx),
-            _close: Mutex::new(Some(parts.close)),
+            _close: parts.close,
             sent: Arc::new(tokio::sync::Notify::new()),
+            retiring: AtomicBool::new(false),
             sent_count: AtomicU64::new(0),
             scope: parts.scope,
             pool: Pool::shared(),
@@ -63,7 +66,8 @@ impl CarrierSocket {
         self.peer
     }
 
-    pub fn sent(&self) -> Arc<tokio::sync::Notify> {
+    pub fn begin_retire(&self) -> Arc<tokio::sync::Notify> {
+        self.retiring.store(true, Ordering::Release);
         self.sent.clone()
     }
 
@@ -74,9 +78,7 @@ impl CarrierSocket {
     /// Drop the outbound sender without aborting the carrier scope so queued
     /// packets (such as QUIC CONNECTION_CLOSE) flush before teardown.
     pub fn close_tx(&self) {
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.take();
-        }
+        self.tx.lock().take();
     }
 }
 
@@ -112,11 +114,8 @@ impl AsyncUdpSocket for CarrierSocket {
         if self.scope.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        let result = {
-            let guard = self
-                .tx
-                .lock()
-                .map_err(|_| io::Error::other("carrier socket poisoned"))?;
+        let sent = {
+            let guard = self.tx.lock();
             let Some(tx) = guard.as_ref() else {
                 return Err(io::ErrorKind::BrokenPipe.into());
             };
@@ -124,15 +123,18 @@ impl AsyncUdpSocket for CarrierSocket {
                 target: self.server.clone(),
                 payload: self.pool.copy(transmit.contents),
             }) {
-                Ok(()) | Err(queue::Error::Full) => Ok(()),
-                Err(queue::Error::Closed) => Err(io::ErrorKind::BrokenPipe.into()),
+                Ok(()) => true,
+                Err(queue::Error::Full) => false,
+                Err(queue::Error::Closed) => return Err(io::ErrorKind::BrokenPipe.into()),
             }
         };
-        if result.is_ok() {
+        if sent {
             self.sent_count.fetch_add(1, Ordering::Release);
-            self.sent.notify_waiters();
+            if self.retiring.load(Ordering::Acquire) {
+                self.sent.notify_waiters();
+            }
         }
-        result
+        Ok(())
     }
 
     fn poll_recv(
@@ -141,10 +143,7 @@ impl AsyncUdpSocket for CarrierSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut rx = self
-            .rx
-            .lock()
-            .map_err(|_| io::Error::other("carrier socket poisoned"))?;
+        let mut rx = self.rx.lock();
         let limit = bufs.len().min(meta.len());
         if limit == 0 {
             return Poll::Ready(Ok(0));
@@ -307,10 +306,7 @@ impl AsyncUdpSocket for Salamander {
         debug_assert!(transmit.segment_size.is_none());
         let salt: [u8; 8] = rand::random();
         let mask = self.digest(&salt);
-        let mut bytes = self
-            .send_buffer
-            .lock()
-            .map_err(|_| io::Error::other("Salamander send buffer poisoned"))?;
+        let mut bytes = self.send_buffer.lock();
         let total = transmit.contents.len() + 8;
         if bytes.len() < total {
             bytes.resize(total, 0);
@@ -340,10 +336,7 @@ impl AsyncUdpSocket for Salamander {
         let max_buf = bufs[..limit].iter().map(|buf| buf.len()).max().unwrap_or(0);
         let slot_len = max_buf + 8;
         let needed = slot_len * limit;
-        let mut buffer = self
-            .receive_buffer
-            .lock()
-            .map_err(|_| io::Error::other("Salamander receive buffer poisoned"))?;
+        let mut buffer = self.receive_buffer.lock();
         if buffer.len() < needed {
             buffer.resize(needed, 0);
         }
@@ -464,12 +457,9 @@ mod tests {
             socket.poll_recv(cx, &mut [IoSliceMut::new(&mut output)], &mut meta)
         }));
         assert!(futures_util::poll!(&mut receive).is_pending());
-        let allocation = socket.receive_buffer.lock().unwrap().as_ptr() as usize;
+        let allocation = socket.receive_buffer.lock().as_ptr() as usize;
         assert!(futures_util::poll!(&mut receive).is_pending());
-        assert_eq!(
-            socket.receive_buffer.lock().unwrap().as_ptr() as usize,
-            allocation
-        );
+        assert_eq!(socket.receive_buffer.lock().as_ptr() as usize, allocation);
         drop(receive);
 
         for length in [1200, 0, 64, 1200] {
@@ -495,10 +485,7 @@ mod tests {
             assert_eq!(count, 1);
             assert_eq!(meta[0].len, length);
             assert_eq!(&output[..length], payload);
-            assert_eq!(
-                socket.receive_buffer.lock().unwrap().as_ptr() as usize,
-                allocation
-            );
+            assert_eq!(socket.receive_buffer.lock().as_ptr() as usize, allocation);
         }
     }
 
@@ -586,17 +573,26 @@ impl AsyncUdpSocket for NativeSocket {
         if bufs.is_empty() || meta.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        let mut out = tokio::io::ReadBuf::new(&mut bufs[0]);
-        let addr = ready!(self.0.poll_recv_from(cx, &mut out))?;
-        let len = out.filled().len();
-        meta[0] = RecvMeta {
-            addr,
-            len,
-            stride: len,
-            ecn: None,
-            dst_ip: None,
-        };
-        Poll::Ready(Ok(1))
+        for _ in 0..8 {
+            let mut out = tokio::io::ReadBuf::new(&mut bufs[0]);
+            match ready!(self.0.poll_recv_from(cx, &mut out)) {
+                Ok(addr) => {
+                    let len = out.filled().len();
+                    meta[0] = RecvMeta {
+                        addr,
+                        len,
+                        stride: len,
+                        ecn: None,
+                        dst_ip: None,
+                    };
+                    return Poll::Ready(Ok(1));
+                }
+                Err(error) if kotoconn_protocol::is_transient_udp_recv_error(&error) => continue,
+                Err(error) => return Poll::Ready(Err(error)),
+            }
+        }
+        cx.waker().wake_by_ref();
+        Poll::Pending
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
