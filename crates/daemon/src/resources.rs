@@ -9,13 +9,14 @@ use futures_util::{FutureExt, future::BoxFuture};
 use kotoconn_config::*;
 use kotoconn_inbounds::InboundAddress;
 use kotoconn_outbounds::{Outbound, System};
-use kotoconn_protocol::{Connector, Scope, ServerContext};
+use kotoconn_protocol::{Connector, HANDSHAKE_TIMEOUT, Scope, ServerContext};
+use parking_lot::{Mutex, MutexGuard};
 use std::{
     any::Any,
     collections::HashMap,
     panic::AssertUnwindSafe,
     sync::{
-        Arc, Mutex, MutexGuard, OnceLock, Weak,
+        Arc, OnceLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -162,11 +163,7 @@ impl Manager {
     }
 
     fn registry(&self) -> MutexGuard<'_, Registry> {
-        // Registry updates keep it consistent at every step, so a panic elsewhere
-        // leaves a usable registry.
-        self.registry
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.registry.lock()
     }
 
     pub fn failure(&self) -> Option<String> {
@@ -258,6 +255,11 @@ impl Manager {
             lifetime.scope.close();
             bail!("the daemon is shutting down");
         }
+        // Spawn resource work while holding `registry` so concurrent shutdown/abort
+        // cannot let `supervise` observe an empty scope and close it before `run` starts.
+        if let Some(run) = built.run {
+            self.run(id, &lifetime.scope, run)?;
+        }
         // The reservation becomes the entry's use of the resources it was created on.
         reservation.ids.clear();
         let label = config.label().map(str::to_owned);
@@ -283,9 +285,6 @@ impl Manager {
                 .supervise(id, lifetime.clone(), built.idle, built.on_drain)
                 .in_current_span(),
         );
-        if let Some(run) = built.run {
-            self.run(id, &lifetime.scope, run)?;
-        }
         tracing::debug!(
             resource_id = id.0.get(),
             label = label.as_deref(),
@@ -362,6 +361,7 @@ impl Manager {
                 scope: lifetime.scope.clone(),
                 stopping: lifetime.admission.clone(),
                 udp_idle_timeout: config.udp_idle_timeout,
+                handshake_timeout: HANDSHAKE_TIMEOUT,
             },
         )
         .await?;
@@ -596,7 +596,9 @@ impl Manager {
                     // undo host configuration that depended on this inbound.
                     shutdown.cancel();
                 }
-                result
+                // Fatal errors are already recorded and logged above; avoid a second
+                // warning from `Scope::spawn`.
+                Ok(())
             })
         })
     }

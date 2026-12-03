@@ -73,7 +73,7 @@ impl System {
         if self.scope.is_strict_ancestor_of(&caller) || self.scope.same_scope(&caller) {
             caller.child()
         } else {
-            self.scope.child().tracked_by(&caller)
+            self.scope.child_tracked_by(&caller)
         }
     }
 }

@@ -1,8 +1,9 @@
 use kotoconn_protocol::{Endpoint, Scope, TransportProtocol};
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
+        Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -33,14 +34,6 @@ struct SessionsInner {
     sessions: Mutex<HashMap<SessionId, SessionHandle>>,
 }
 
-impl SessionsInner {
-    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, SessionHandle>> {
-        // Each operation performs a single insert, remove, or snapshot clone, so the
-        // map stays consistent even if a thread panicked elsewhere.
-        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
 #[derive(Clone)]
 pub(crate) struct Sessions {
     inner: Arc<SessionsInner>,
@@ -53,7 +46,7 @@ pub(crate) struct Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.inner.lock().remove(&self.id);
+        self.inner.sessions.lock().remove(&self.id);
     }
 }
 
@@ -80,7 +73,7 @@ impl Sessions {
             protocol,
             control,
         };
-        let previous = self.inner.lock().insert(id, handle);
+        let previous = self.inner.sessions.lock().insert(id, handle);
         debug_assert!(previous.is_none(), "session IDs are unique");
         Registration {
             id,
@@ -89,6 +82,6 @@ impl Sessions {
     }
 
     pub fn list(&self) -> Vec<SessionHandle> {
-        self.inner.lock().values().cloned().collect()
+        self.inner.sessions.lock().values().cloned().collect()
     }
 }

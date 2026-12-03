@@ -79,6 +79,7 @@ pub(super) fn context() -> ServerContext {
         scope: Scope::new(),
         stopping: CancellationToken::new(),
         udp_idle_timeout: Duration::from_secs(30),
+        handshake_timeout: p::HANDSHAKE_TIMEOUT,
     }
 }
 

@@ -460,12 +460,15 @@ async fn policy_errors_drop_and_udp_size_limits_have_distinct_results() -> Resul
     socket
         .send_to(&query("drop.example.", 4).to_vec()?, address)
         .await?;
+    // Send a follow-up normal query on the same socket and assert the first reply
+    // received belongs to it, proving `drop.example.` produced no response without sleeping.
+    socket
+        .send_to(&query("cached.example.", 5).to_vec()?, address)
+        .await?;
     let mut buffer = [0; 512];
-    assert!(
-        tokio::time::timeout(Duration::from_millis(100), socket.recv_from(&mut buffer))
-            .await
-            .is_err()
-    );
+    let (count, _) = tokio::time::timeout(LIMIT, socket.recv_from(&mut buffer)).await??;
+    let reply = Message::from_vec(&buffer[..count])?;
+    assert_eq!(reply.id, 5);
     assert_eq!(daemon.shutdown().await?, Shutdown::Drained);
     gateway.shutdown().await?;
     Ok(())

@@ -1227,34 +1227,10 @@ dependencies = [
  "once_cell",
  "rand 0.10.2",
  "ring",
- "serde",
  "thiserror 2.0.20",
  "tinyvec",
  "tracing",
  "url",
-]
-
-[[package]]
-name = "hickory-server"
-version = "0.26.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "950c2ad9ba2ad35d6890b725baff91305f65b87d7719a6c6071514dc70f13eeb"
-dependencies = [
- "async-trait",
- "bytes",
- "cfg-if",
- "data-encoding",
- "futures-util",
- "hickory-net",
- "hickory-proto",
- "ipnet",
- "prefix-trie",
- "serde",
- "thiserror 2.0.20",
- "time",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -1461,9 +1437,6 @@ name = "ipnet"
 version = "2.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "791930b43c0d5973160d90a8f3894509f2b273430f5c5c73b668636d0287c5c0"
-dependencies = [
- "serde",
-]
 
 [[package]]
 name = "iprange"
@@ -1646,6 +1619,7 @@ dependencies = [
  "kotoconn-outbounds",
  "kotoconn-protocol",
  "kotoconn-script",
+ "parking_lot",
  "rcgen",
  "serde_json",
  "shadowsocks",
@@ -1662,10 +1636,9 @@ name = "kotoconn-dns"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "bytes",
  "futures-util",
  "hickory-net",
- "hickory-server",
+ "hickory-proto",
  "kotoconn-config",
  "kotoconn-protocol",
  "moka",
@@ -2888,17 +2861,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prefix-trie"
-version = "0.8.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cf6e3177f0684016a5c209b00882e15f8bdd3f3bb48f0491df10cd102d0c6e7"
-dependencies = [
- "either",
- "ipnet",
- "num-traits",
-]
-
-[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4040,7 +4002,6 @@ dependencies = [
  "idna",
  "percent-encoding",
  "serde",
- "serde_derive",
 ]
 
 [[package]]

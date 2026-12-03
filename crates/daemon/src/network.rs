@@ -161,7 +161,9 @@ impl p::InboundHandler for SessionHandler {
                     tracing::warn!(error = %format_args!("{error:#}"), "TCP session failed");
                 }
                 tracing::debug!("session finished");
-                result
+                // The failure has already been logged here; returning Ok prevents
+                // `Scope::spawn` from emitting a duplicate connection warning.
+                Ok(())
             }
             .instrument(span),
         )

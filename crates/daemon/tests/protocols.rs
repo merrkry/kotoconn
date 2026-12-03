@@ -6,7 +6,7 @@ use kotoconn_config::*;
 use kotoconn_daemon::Daemon;
 use kotoconn_outbounds::{Outbound, System, SystemResolver};
 use kotoconn_protocol::*;
-use std::{sync::Arc, time::Duration};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
@@ -276,18 +276,102 @@ async fn http_admission_preserves_pipelined_bytes_and_rejects_bad_headers() -> R
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbound_handshake_deadlines_leave_admitted_sessions_open() -> Result<()> {
+    struct DirectForward(Arc<dyn Connector>);
+
+    impl InboundHandler for DirectForward {
+        fn tcp(
+            &self,
+            _source: SocketAddr,
+            destination: Endpoint,
+            mut stream: BoxStream,
+            scope: Scope,
+        ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+            let connector = self.0.clone();
+            Box::pin(async move {
+                let outbound = connector.tcp_scoped(destination, scope).await?;
+                relay(&mut stream, outbound).await?;
+                Ok(())
+            })
+        }
+
+        fn udp(
+            &self,
+            _source: SocketAddr,
+            mut packets: Datagram,
+        ) -> futures_util::future::BoxFuture<'_, Result<()>> {
+            let connector = self.0.clone();
+            Box::pin(async move {
+                let Some(first) = packets.rx.recv().await else {
+                    return Ok(());
+                };
+                let mut outbound = connector
+                    .udp_scoped(first.target.clone(), packets.scope.clone())
+                    .await?;
+                outbound.tx.send(first).await?;
+                let forward = async {
+                    while let Some(packet) = packets.rx.recv().await {
+                        outbound.tx.send(packet).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                let backward = async {
+                    while let Some(packet) = outbound.rx.recv().await {
+                        packets.tx.send(packet).await?;
+                    }
+                    Ok::<_, anyhow::Error>(())
+                };
+                tokio::select! { r = forward => r, r = backward => r }
+            })
+        }
+    }
+
     tokio::time::timeout(LIMIT, async {
-        let daemon = daemon().await?;
         let scope = Scope::new();
         let (tcp, udp) = echoes(&scope).await?;
         let system: Arc<dyn Connector> = Arc::new(System::new(scope.clone(), Default::default())?);
+        let handler: Arc<dyn InboundHandler> = Arc::new(DirectForward(system.clone()));
+        let stopping = tokio_util::sync::CancellationToken::new();
+        let listen: SocketAddr = "127.0.0.1:0".parse()?;
+        let servers = [
+            ("http", InboundImpl::Http(HttpInboundConfig { listen })),
+            (
+                "socks5",
+                InboundImpl::Socks5(Socks5InboundConfig { listen }),
+            ),
+            (
+                "shadowsocks2022",
+                InboundImpl::Shadowsocks2022(Shadowsocks2022InboundConfig {
+                    listen,
+                    password: KEY.into(),
+                }),
+            ),
+        ];
 
-        let kinds = ["http", "socks5", "shadowsocks2022"];
+        let mut addresses = Vec::new();
+        for (kind, implementation) in servers {
+            let bound = kotoconn_inbounds::bind(
+                implementation,
+                ServerContext {
+                    handler: handler.clone(),
+                    scope: scope.clone(),
+                    stopping: stopping.clone(),
+                    udp_idle_timeout: Duration::from_secs(30),
+                    handshake_timeout: Duration::from_millis(80),
+                },
+            )
+            .await?;
+            let kotoconn_inbounds::InboundAddress::Socket(addr) = bound.address else {
+                unreachable!("socket inbound");
+            };
+            scope.spawn(bound.run)?;
+            addresses.push((kind, target(addr)));
+        }
+
         let mut admitted = Vec::new();
         let mut association = None;
-        for kind in kinds {
+        for (kind, endpoint) in &addresses {
             let client = Outbound::new(
-                outbound(kind, address(&daemon, kind)),
+                outbound(kind, endpoint.clone()),
                 system.clone(),
                 Arc::new(SystemResolver),
             )?;
@@ -295,17 +379,18 @@ async fn inbound_handshake_deadlines_leave_admitted_sessions_open() -> Result<()
             let mut greeting = [0; 5];
             stream.read_exact(&mut greeting).await?;
             assert_eq!(&greeting, b"hello", "{kind}");
-            admitted.push((kind, stream));
+            admitted.push((*kind, stream));
 
-            if kind == "socks5" {
+            if *kind == "socks5" {
                 association = Some(client.udp(udp.clone()).await?);
             }
         }
         let mut association = association.unwrap();
 
         // All of these handshakes start after the TCP streams and UDP association above.
-        futures_util::future::try_join_all(kinds.map(|kind| {
-            let endpoint = address(&daemon, kind);
+        futures_util::future::try_join_all(addresses.iter().map(|(kind, endpoint)| {
+            let kind = *kind;
+            let endpoint = endpoint.clone();
             async move {
                 let mut stream = TcpStream::connect(socket_addr(&endpoint)?).await?;
                 if kind == "socks5" {
@@ -340,9 +425,9 @@ async fn inbound_handshake_deadlines_leave_admitted_sessions_open() -> Result<()
         assert_eq!(&response.payload[..], b"first datagram");
 
         drop(association);
+        stopping.cancel();
         scope.close();
         scope.wait().await;
-        daemon.shutdown().await?;
         Ok::<_, anyhow::Error>(())
     })
     .await??;

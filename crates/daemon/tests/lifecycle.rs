@@ -422,3 +422,31 @@ async fn runtime_throw_releases_listeners_before_wait_is_called() {
         "{error}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_ready_reports_timeout_when_startup_stop_exceeds_deadline() {
+    let entry = policy::entry(
+        r#"
+        export default async function () {
+            await new Promise(() => {});
+        }
+        "#,
+    );
+    let daemon = Daemon::launch(&entry, Duration::from_millis(50)).unwrap();
+    daemon.stop();
+    let error = tokio::time::timeout(TIMEOUT, daemon.wait_ready())
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, Error::TimedOut),
+        "expected Error::TimedOut, got {error:?}"
+    );
+    assert_eq!(
+        tokio::time::timeout(TIMEOUT, daemon.wait())
+            .await
+            .unwrap()
+            .unwrap(),
+        Shutdown::TimedOut
+    );
+}

@@ -145,7 +145,7 @@ impl Fixture {
             password: "secret".into(),
             tls: TlsServerConfig {
                 certificate: certificate.clone(),
-                private_key: private_key.clone(),
+                private_key: private_key.clone().into(),
             },
             padding_scheme: padding.map(str::to_owned),
         })?;
@@ -157,6 +157,7 @@ impl Fixture {
                 scope: scope.clone(),
                 stopping: stopping.clone(),
                 udp_idle_timeout: Duration::from_secs(60),
+                handshake_timeout: HANDSHAKE_TIMEOUT,
             },
         )
         .await?;
@@ -432,7 +433,7 @@ fn rejects_invalid_tls_configuration() {
     assert!(
         tls::server(&TlsServerConfig {
             certificate: String::new(),
-            private_key: String::new()
+            private_key: "".into()
         })
         .is_err()
     );

@@ -49,17 +49,22 @@ impl p::Server for Server {
                         let padding = padding.clone();
                         let context = connection_context.clone();
                         async move {
-                            let Some(tls) = accept_handshake(&context.stopping, async {
-                                let mut tls = acceptor.accept(stream).await?;
-                                wire::authenticate(&mut tls, &password).await?;
-                                Ok(tls)
-                            })
+                            let Some(tls) = accept_handshake_with(
+                                &context.stopping,
+                                context.handshake_timeout,
+                                async {
+                                    let mut tls = acceptor.accept(stream).await?;
+                                    wire::authenticate(&mut tls, &password).await?;
+                                    Ok(tls)
+                                },
+                            )
                             .await?
                             else {
                                 return Ok(());
                             };
                             let streams = scope.clone();
                             let stopping = context.stopping.clone();
+                            let handshake_timeout = context.handshake_timeout;
                             let closed = Session::server(
                                 tls,
                                 &scope,
@@ -73,8 +78,9 @@ impl p::Server for Server {
                                     let stopping = context.stopping.clone();
                                     let work_scope = scope.clone();
                                     scope.spawn(async move {
-                                        let Some(destination) = accept_handshake(
+                                        let Some(destination) = accept_handshake_with(
                                             &stopping,
+                                            handshake_timeout,
                                             wire::read_target(&mut stream),
                                         )
                                         .await?
@@ -82,8 +88,9 @@ impl p::Server for Server {
                                             return Ok(());
                                         };
                                         if udp::is_sentinel(&destination) {
-                                            let Some(destination) = accept_handshake(
+                                            let Some(destination) = accept_handshake_with(
                                                 &stopping,
+                                                handshake_timeout,
                                                 udp::read_request(&mut stream),
                                             )
                                             .await?

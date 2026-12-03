@@ -128,8 +128,8 @@ impl Client {
                 carrier,
                 tls,
                 server_name,
-                password: options.password.clone(),
-                obfs: options.obfs_password.clone(),
+                password: options.password.as_str().to_owned(),
+                obfs: options.obfs_password.as_deref().map(str::to_owned),
             }),
         })
     }

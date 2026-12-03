@@ -1,9 +1,9 @@
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
-use hickory_server::{
-    proto::op::{DnsRequest, Edns, Header, Message, MessageType, OpCode, ResponseCode},
-    proto::rr::RecordType,
-    proto::serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder},
+use hickory_proto::{
+    op::{DnsRequest, Edns, Header, Message, MessageType, OpCode, ResponseCode},
+    rr::RecordType,
+    serialize::binary::{BinDecodable, BinDecoder, BinEncodable, BinEncoder},
 };
 use kotoconn_config::{
     DnsHandlerResult, DnsListenerConfig, DnsRequestInfo, InboundId, TransportProtocol,
@@ -211,7 +211,16 @@ pub async fn serve_stream(
         }
     }
 
-    stream.shutdown().await?;
+    if let Err(error) = stream.shutdown().await
+        && !matches!(
+            error.kind(),
+            std::io::ErrorKind::NotConnected
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+        )
+    {
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -534,7 +543,7 @@ mod tests {
 
         let mut query = Message::query();
         query.metadata.id = 7;
-        query.queries.push(hickory_server::proto::op::Query::query(
+        query.queries.push(hickory_proto::op::Query::query(
             "example.".parse().unwrap(),
             RecordType::A,
         ));
@@ -616,7 +625,7 @@ mod tests {
             Box::pin(async move {
                 let (mut message, _) = request.into_parts();
                 message.metadata.message_type = MessageType::Response;
-                let mut edns = hickory_server::proto::op::Edns::new();
+                let mut edns = hickory_proto::op::Edns::new();
                 edns.set_max_payload(4096);
                 message.edns = Some(edns);
                 Ok(DnsHandlerResult::Response(
@@ -631,7 +640,7 @@ mod tests {
         let responder = Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(WithEdns));
         let mut plain = Message::query();
         plain.metadata.id = 11;
-        plain.queries.push(hickory_server::proto::op::Query::query(
+        plain.queries.push(hickory_proto::op::Query::query(
             "example.".parse().unwrap(),
             RecordType::A,
         ));
@@ -647,7 +656,7 @@ mod tests {
         assert!(parsed.edns.is_none());
 
         let mut tiny_edns = plain.clone();
-        let mut edns = hickory_server::proto::op::Edns::new();
+        let mut edns = hickory_proto::op::Edns::new();
         edns.set_max_payload(128);
         tiny_edns.edns = Some(edns);
         let reply = responder
@@ -707,7 +716,7 @@ mod tests {
         v1.set_version(1);
         v1.set_max_payload(1232);
         v1.options_mut()
-            .insert(hickory_server::proto::rr::rdata::opt::EdnsOption::Subnet(
+            .insert(hickory_proto::rr::rdata::opt::EdnsOption::Subnet(
                 "192.0.2.0/24".parse().unwrap(),
             ));
         bad_ver.edns = Some(v1);
@@ -749,17 +758,13 @@ mod tests {
                     message.metadata.message_type = MessageType::Response;
                     let qname = message.queries[0].name.clone();
                     for _ in 0..4 {
-                        message
-                            .answers
-                            .push(hickory_server::proto::rr::Record::from_rdata(
-                                qname.clone(),
-                                60,
-                                hickory_server::proto::rr::RData::TXT(
-                                    hickory_server::proto::rr::rdata::TXT::new(vec![
-                                        "x".repeat(226),
-                                    ]),
-                                ),
-                            ));
+                        message.answers.push(hickory_proto::rr::Record::from_rdata(
+                            qname.clone(),
+                            60,
+                            hickory_proto::rr::RData::TXT(hickory_proto::rr::rdata::TXT::new(
+                                vec!["x".repeat(226)],
+                            )),
+                        ));
                     }
                     Ok(DnsHandlerResult::Response(
                         kotoconn_config::DnsResponse::from_message(message)?,
@@ -770,7 +775,7 @@ mod tests {
         let responder = Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(LargeAnswer));
         let mut query = Message::query();
         query.metadata.id = 19;
-        query.queries.push(hickory_server::proto::op::Query::query(
+        query.queries.push(hickory_proto::op::Query::query(
             "example.".parse().unwrap(),
             RecordType::TXT,
         ));

@@ -66,6 +66,11 @@ impl AsMut<[u8]> for Lease {
 }
 
 impl Lease {
+    /// Backing size class capacity of this lease.
+    pub fn capacity(&self) -> usize {
+        SIZE_CLASSES[self.class]
+    }
+
     /// Publish initialized bytes. Unpublished capacity remains private to the owner.
     pub fn freeze(mut self, length: usize) -> Bytes {
         // SAFETY: ReadBuf and encoders report only initialized bytes in this lease.
@@ -92,6 +97,9 @@ impl Pool {
     }
 
     pub fn copy(&self, src: &[u8]) -> Bytes {
+        if src.is_empty() {
+            return Bytes::new();
+        }
         let Some((index, capacity)) = class_for(src.len()) else {
             return Bytes::copy_from_slice(src);
         };

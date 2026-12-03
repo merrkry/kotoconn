@@ -105,14 +105,19 @@ impl p::Server for Server {
                 run: Box::pin(async move {
                     let handler = context.handler.clone();
                     let stopping = context.stopping.clone();
+                    let handshake_timeout = context.handshake_timeout;
 
                     accept_loop(listener, context, move |stream, peer, local, scope| {
                         let handler = handler.clone();
                         let stopping = stopping.clone();
 
                         async move {
-                            let Some(outcome) =
-                                accept_handshake(&stopping, handshake(stream, peer, local)).await?
+                            let Some(outcome) = accept_handshake_with(
+                                &stopping,
+                                handshake_timeout,
+                                handshake(stream, peer, local),
+                            )
+                            .await?
                             else {
                                 return Ok(());
                             };
@@ -224,6 +229,7 @@ mod tests {
                 scope: scope.clone(),
                 stopping: stopping.clone(),
                 udp_idle_timeout: Duration::from_secs(30),
+                handshake_timeout: HANDSHAKE_TIMEOUT,
             },
         )
         .await

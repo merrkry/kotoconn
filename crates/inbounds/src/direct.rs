@@ -229,6 +229,7 @@ mod tests {
             scope: scope.clone(),
             stopping: stopping.clone(),
             udp_idle_timeout: Duration::from_secs(30),
+            handshake_timeout: kotoconn_protocol::HANDSHAKE_TIMEOUT,
         };
 
         let target_ep = Endpoint::Domain {

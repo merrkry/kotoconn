@@ -68,7 +68,7 @@ async fn http3_authentication_gates_proxying_and_stalled_streams_do_not_block_ad
             password: "secret".into(),
             tls: TlsServerConfig {
                 certificate: certificate.cert.pem(),
-                private_key: certificate.signing_key.serialize_pem(),
+                private_key: certificate.signing_key.serialize_pem().into(),
             },
             obfs_password: None,
         })?;
@@ -82,6 +82,7 @@ async fn http3_authentication_gates_proxying_and_stalled_streams_do_not_block_ad
                     scope: scope.clone(),
                     stopping: Default::default(),
                     udp_idle_timeout: Duration::from_secs(30),
+                    handshake_timeout: kotoconn_protocol::HANDSHAKE_TIMEOUT,
                 },
             )
             .await?;
@@ -176,7 +177,7 @@ async fn early_auth_response_accepts_only_success_with_a_clean_request_stop() ->
                     password: "secret".into(),
                     tls: TlsServerConfig {
                         certificate: certificate.cert.pem(),
-                        private_key: certificate.signing_key.serialize_pem(),
+                        private_key: certificate.signing_key.serialize_pem().into(),
                     },
                     obfs_password: None,
                 })?,
@@ -317,7 +318,7 @@ async fn start_test_server() -> Result<(std::net::SocketAddr, String, Scope, Arc
         password: "secret".into(),
         tls: TlsServerConfig {
             certificate: cert_pem.clone(),
-            private_key: certificate.signing_key.serialize_pem(),
+            private_key: certificate.signing_key.serialize_pem().into(),
         },
         obfs_password: None,
     })?;
@@ -331,6 +332,7 @@ async fn start_test_server() -> Result<(std::net::SocketAddr, String, Scope, Arc
                 scope: scope.clone(),
                 stopping: Default::default(),
                 udp_idle_timeout: Duration::from_secs(30),
+                handshake_timeout: kotoconn_protocol::HANDSHAKE_TIMEOUT,
             },
         )
         .await?;
@@ -650,7 +652,7 @@ async fn server_drain_finishes_active_tcp_and_udp_and_rejects_new_sessions() -> 
             password: "secret".into(),
             tls: TlsServerConfig {
                 certificate: cert_pem.clone(),
-                private_key: certificate.signing_key.serialize_pem(),
+                private_key: certificate.signing_key.serialize_pem().into(),
             },
             obfs_password: None,
         })?;
@@ -669,6 +671,7 @@ async fn server_drain_finishes_active_tcp_and_udp_and_rejects_new_sessions() -> 
                     scope: server_scope.clone(),
                     stopping: stopping.clone(),
                     udp_idle_timeout: Duration::from_secs(30),
+                    handshake_timeout: kotoconn_protocol::HANDSHAKE_TIMEOUT,
                 },
             )
             .await?;

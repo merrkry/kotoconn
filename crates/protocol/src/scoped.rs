@@ -219,8 +219,10 @@ pub fn stream_task(
         let stream = match connect.await {
             Ok(stream) => stream,
             Err(error) => {
+                // Deliver the connect error to the stream consumer without also
+                // emitting a duplicate warning from `Scope::spawn`.
                 owner.0.fail(&error);
-                return Err(error);
+                return Ok(());
             }
         };
         let work = tracking.track()?;

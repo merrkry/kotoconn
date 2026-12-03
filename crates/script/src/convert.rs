@@ -119,6 +119,12 @@ macro_rules! through_napi {
 
 through_napi!(String, bool, f64; String, &str, bool, f64, u8, u16, u32, i32);
 
+impl<'env> FromJs<'env> for config::SecretString {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
+        String::from_js(env, value).map(Self::from)
+    }
+}
+
 // JavaScript numbers are doubles, so validate unsigned integers before narrowing.
 macro_rules! unsigned_int {
     ($($ty:ty),* $(,)?) => {
