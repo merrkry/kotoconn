@@ -3,7 +3,7 @@ FROM docker.io/library/debian:bookworm-slim@sha256:a3bba7dc7dbcc1f37c2856c51fc9a
 # Rust compilation is a moon dependency. This image only packages its outputs.
 FROM runtime AS app
 COPY target/tun/debug/kotoconn /usr/local/bin/kotoconn
-COPY target/tun/debug/libcronet.so target/tun/debug/libnode.so.147 target/tun/debug/libkotoconn_node.so /usr/local/lib/
+COPY target/tun/debug/libcronet.so target/tun/debug/libnode.so.* target/tun/debug/libkotoconn_node.so /usr/local/lib/
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* && ldconfig
 ENTRYPOINT ["kotoconn"]
