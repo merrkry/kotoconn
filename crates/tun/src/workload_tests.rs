@@ -100,7 +100,7 @@ fn offload_metadata_must_match_the_packet_before_checksums_can_be_trusted() {
             bytes
         };
         assert_eq!(
-            offload::normalize(&mut encode(valid)).unwrap(),
+            platform::offload::normalize(&mut encode(valid)).unwrap(),
             (true, Some(1000))
         );
         for header in [
@@ -122,11 +122,11 @@ fn offload_metadata_must_match_the_packet_before_checksums_can_be_trusted() {
                 ..valid
             },
         ] {
-            assert!(offload::normalize(&mut encode(header)).is_err());
+            assert!(platform::offload::normalize(&mut encode(header)).is_err());
         }
         let original = Bytes::from(encode(valid));
         for length in 0..VIRTIO_NET_HDR_LEN + usize::from(valid.csum_start) + 8 {
-            assert!(offload::normalize(&mut original[..length].to_vec()).is_err());
+            assert!(platform::offload::normalize(&mut original[..length].to_vec()).is_err());
         }
     }
 }

@@ -2,22 +2,19 @@
 mod checksum;
 mod endpoint;
 mod fragments;
-mod linux;
-#[cfg(target_os = "linux")]
-mod offload;
 mod packet;
+mod platform;
 mod pool;
 mod reassembly;
 mod storage;
 mod tcp;
-mod tcp_storage;
 mod transmit;
 mod udp;
 mod udp_direct;
 mod worker;
 
 pub use endpoint::{PacketReceive, PacketSend, ReceiveBuffer, Received, run};
-pub use linux::{BoundTun, bind};
+pub use platform::{BoundTun, bind};
 
 #[cfg(test)]
 mod parallel_tests;

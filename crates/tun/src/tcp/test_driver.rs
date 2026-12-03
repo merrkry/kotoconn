@@ -1,5 +1,7 @@
 //! Single-connection packet fixture using the same Connection as worker dispatch.
 use super::*;
+use std::pin::Pin;
+use tokio::sync::oneshot;
 
 pub(crate) struct QueuedPacket {
     pub bytes: Vec<u8>,
@@ -7,7 +9,7 @@ pub(crate) struct QueuedPacket {
 
 pub(crate) struct TestConnection {
     pub packets: queue::Sender<QueuedPacket>,
-    pub accepted: Accept,
+    pub accepted: oneshot::Receiver<Stream>,
     pub driver: Pin<Box<dyn Future<Output = io::Result<()>> + Send>>,
 }
 
@@ -18,23 +20,30 @@ pub(crate) fn connection(
     stopping: tokio_util::sync::CancellationToken,
 ) -> TestConnection {
     let (ready, mut runnable) = mpsc::unbounded_channel();
-    let (mut conn, accepted) =
+    let mut conn =
         Connection::new(flow, Link { mtu, gso: false }, ready, 1, Pool::default()).unwrap();
+    let (accept_tx, accepted) = oneshot::channel();
     let (packets, mut input) = queue::channel(INITIAL, |packet: &QueuedPacket| packet.bytes.len());
     let driver = Box::pin(async move {
+        let mut accept_tx = Some(accept_tx);
         let mut arena = PacketArena::default();
         let mut stopped = stopping.is_cancelled();
-        let mut progress = conn.poll(Instant::now(), stopped, &output, &mut arena);
+        let mut turn = conn.poll(Instant::now(), stopped, &output, &mut arena);
         loop {
-            let deadline = match progress {
+            if let Some(stream) = turn.accepted
+                && let Some(tx) = accept_tx.take()
+            {
+                let _ = tx.send(stream);
+            }
+            let deadline = match turn.progress {
                 Progress::Idle(at) => at,
                 _ => None,
             };
-            let blocked = match progress {
+            let blocked = match turn.progress {
                 Progress::Blocked(n) => Some(n),
                 _ => None,
             };
-            match progress {
+            match turn.progress {
                 Progress::Closed => {
                     return if conn.closed_normally {
                         Ok(())
@@ -60,7 +69,7 @@ pub(crate) fn connection(
             }
             conn.begin_turn();
             stopped |= stopping.is_cancelled();
-            progress = conn.poll(Instant::now(), stopped, &output, &mut arena);
+            turn = conn.poll(Instant::now(), stopped, &output, &mut arena);
         }
     });
     TestConnection {

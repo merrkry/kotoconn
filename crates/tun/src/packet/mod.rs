@@ -1,12 +1,14 @@
 //! Validate and normalize IP before allocating transport state. Reassembly is
 //! shared by TCP and UDP, including fragmented initial SYNs.
-use ahash::AHashMap as HashMap;
+mod decoder;
+
+pub(crate) use crate::reassembly::Limits as ReassemblyLimits;
+pub(crate) use decoder::{Decoder, REASSEMBLY_LIFETIME};
+
 use bytes::Bytes;
 use smoltcp::{phy::ChecksumCapabilities, wire::*};
-use std::{net::SocketAddr, ops::Deref, sync::Arc, time::Duration};
+use std::{net::SocketAddr, ops::Deref, sync::Arc};
 use tokio::time::Instant;
-
-pub(crate) const REASSEMBLY_LIFETIME: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) struct FlowKey {
@@ -169,35 +171,22 @@ pub(crate) struct FragmentKey {
     id: u32,
 }
 
-#[derive(Clone, Copy)]
-struct Fragment {
-    id: u32,
-    offset: usize,
-    more: bool,
-    prefix_len: usize,
-}
-
-struct Assembly {
-    binding: Option<Arc<crate::fragments::Binding>>,
-    lease: crate::reassembly::Lease,
-    expires: Instant,
-    ranges: smoltcp::storage::Assembler,
-    data: Vec<u8>,
-    protocol: IpProtocol,
-    prefix_len: usize,
-    total: Option<usize>,
-    poisoned: bool,
-}
-
-const ASSEMBLY_METADATA: usize = std::mem::size_of::<(FragmentKey, Assembly)>();
-
-impl Assembly {
-    fn poison(&mut self, now: Instant) {
-        self.ranges.clear();
-        self.data = Vec::new();
-        self.lease.resize(ASSEMBLY_METADATA, now);
-        self.poisoned = true;
+impl FragmentKey {
+    pub fn is_ipv4(&self) -> bool {
+        self.ipv4_protocol.is_some()
     }
+
+    pub fn is_ipv6(&self) -> bool {
+        self.ipv4_protocol.is_none()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Fragment {
+    pub id: u32,
+    pub offset: usize,
+    pub more: bool,
+    pub prefix_len: usize,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -222,7 +211,7 @@ impl<'a> Parsed<'a> {
             // IPv4 fragment keys include protocol, so non-TCP/UDP fragments can
             // never collide with a TCP/UDP assembly. IPv6 keys omit protocol, so
             // ICMPv6 fragments still route for conflict checks against live entries.
-            if key.ipv4_protocol.is_some() && !self.is_supported_transport() {
+            if key.is_ipv4() && !self.is_supported_transport() {
                 return None;
             }
             return Some(RouteKey::Fragment(key));
@@ -230,7 +219,7 @@ impl<'a> Parsed<'a> {
         self.first_route()
     }
 
-    fn fragment_key(&self) -> Option<FragmentKey> {
+    pub(super) fn fragment_key(&self) -> Option<FragmentKey> {
         self.fragment.map(|fragment| FragmentKey {
             ipv4_protocol: matches!(self.ip, IpRepr::Ipv4(_)).then_some(self.ip.next_header()),
             source: self.ip.src_addr(),
@@ -267,7 +256,7 @@ impl<'a> Parsed<'a> {
         self.decode_with(decoder, now, None)
     }
 
-    fn decode_with(
+    pub(super) fn decode_with(
         self,
         decoder: &mut Decoder,
         now: Instant,
@@ -376,253 +365,6 @@ pub(crate) fn parse(data: &[u8]) -> Option<Parsed<'_>> {
     })
 }
 
-pub(crate) use crate::reassembly::Limits as ReassemblyLimits;
-
-pub(crate) struct Decoder {
-    fragments: HashMap<FragmentKey, Assembly>,
-    limits: ReassemblyLimits,
-    next_expiry: Option<Instant>,
-}
-
-impl Default for Decoder {
-    fn default() -> Self {
-        Self::new(ReassemblyLimits::default())
-    }
-}
-
-impl Decoder {
-    pub fn new(limits: ReassemblyLimits) -> Self {
-        Self {
-            fragments: HashMap::new(),
-            limits,
-            next_expiry: None,
-        }
-    }
-
-    pub fn deadline(&self) -> Option<Instant> {
-        if self.fragments.is_empty() {
-            None
-        } else {
-            self.next_expiry
-        }
-    }
-
-    /// Reclaim one incomplete datagram under shared pressure. Poisoned IPv6
-    /// identities remain until expiry, so resource pressure cannot bypass RFC 5722.
-    /// A bound datagram returns its route identity for retiring queued deliveries.
-    pub fn discard_oldest(&mut self) -> Option<Arc<crate::fragments::Binding>> {
-        let key = self
-            .fragments
-            .iter()
-            .filter(|(_, assembly)| !assembly.poisoned)
-            .min_by_key(|(_, assembly)| assembly.expires)
-            .map(|(key, _)| *key)?;
-        self.fragments.remove(&key)?.binding
-    }
-
-    pub fn expire(&mut self, now: Instant) {
-        // Ordinary packet processing must not scan an unbounded fragment table.
-        // A completed earliest assembly may cause one early wake, which is safe.
-        if self.next_expiry.is_some_and(|at| at <= now) {
-            self.fragments.retain(|_, a| a.expires > now);
-            self.next_expiry = self.fragments.values().map(|a| a.expires).min();
-        }
-    }
-
-    pub fn decode<'a>(&mut self, data: &'a [u8], now: Instant) -> Option<Packet<'a>> {
-        parse(data)?.decode(self, now)
-    }
-
-    pub fn decode_fragment<'a>(
-        &mut self,
-        data: &'a [u8],
-        now: Instant,
-        binding: &Arc<crate::fragments::Binding>,
-    ) -> Option<Packet<'a>> {
-        if !binding.active(now) {
-            return None;
-        }
-        if binding.is_conflicted() {
-            if self.fragments.get(&binding.key).is_some_and(|assembly| {
-                assembly
-                    .binding
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, binding))
-            }) {
-                self.fragments.remove(&binding.key);
-            }
-            return None;
-        }
-        let parsed = parse(data)?;
-        debug_assert_eq!(parsed.fragment_key(), Some(binding.key));
-        if self.fragments.get(&binding.key).is_some_and(|assembly| {
-            assembly
-                .binding
-                .as_ref()
-                .is_none_or(|old| !Arc::ptr_eq(old, binding))
-        }) {
-            // A reused ID must not inherit an expired or completed assembly.
-            self.fragments.remove(&binding.key);
-        }
-        parsed.decode_with(self, now, Some(binding))
-    }
-
-    pub fn retains(&self, binding: &Arc<crate::fragments::Binding>) -> bool {
-        self.fragments.get(&binding.key).is_some_and(|assembly| {
-            assembly
-                .binding
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, binding))
-        })
-    }
-
-    fn reassemble(
-        &mut self,
-        key: FragmentKey,
-        protocol: IpProtocol,
-        fragment: Fragment,
-        data: &[u8],
-        now: Instant,
-        binding: Option<&Arc<crate::fragments::Binding>>,
-    ) -> Option<Bytes> {
-        let Fragment {
-            offset,
-            more,
-            prefix_len,
-            ..
-        } = fragment;
-        // SAFETY: Parsing validates the IP length and derives the byte offset
-        // from the fragment header's 13-bit field for either address family.
-        debug_assert!(prefix_len <= 65535);
-        debug_assert!(offset <= 0xfff8 && offset.is_multiple_of(8));
-        self.expire(now);
-
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.fragments.entry(key) {
-            if !matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
-                return None;
-            }
-            let lease = self.limits.reserve(ASSEMBLY_METADATA, now)?;
-            let expires = binding
-                .as_ref()
-                .map_or(now + REASSEMBLY_LIFETIME, |binding| binding.expires);
-            self.next_expiry = Some(self.next_expiry.map_or(expires, |at| at.min(expires)));
-            entry.insert(Assembly {
-                binding: binding.cloned(),
-                lease,
-                expires,
-                ranges: smoltcp::storage::Assembler::new(),
-                data: Vec::new(),
-                protocol,
-                prefix_len,
-                total: None,
-                poisoned: false,
-            });
-        }
-        let assembly = self.fragments.get_mut(&key)?;
-        if assembly.poisoned {
-            return None;
-        }
-
-        let end = offset + data.len();
-        let ipv4 = key.ipv4_protocol.is_some();
-        if ipv4 {
-            assembly.prefix_len = assembly.prefix_len.max(prefix_len);
-        }
-        let prefix_len = if ipv4 {
-            assembly.prefix_len
-        } else {
-            prefix_len
-        };
-        if data.is_empty()
-            || end > 65535 - prefix_len
-            || prefix_len != assembly.prefix_len
-            || (!ipv4 && offset == 0 && !complete_transport_header(protocol, data))
-            || protocol != assembly.protocol
-            || (more && !data.len().is_multiple_of(8))
-            || assembly
-                .total
-                .is_some_and(|total| end > total || (!more && end != total))
-            || (!more && assembly.data.len() > end)
-            || (!ipv4
-                && assembly
-                    .ranges
-                    .iter_data()
-                    .any(|(start, stop)| start < end && stop > offset))
-            || assembly.data.len() > 65535 - prefix_len
-        {
-            if ipv4 {
-                self.fragments.remove(&key);
-            } else {
-                // RFC 5722: poison the whole IPv6 datagram until its original expiry.
-                assembly.poison(now);
-            }
-            return None;
-        }
-
-        let length = assembly.data.len().max(end);
-        // Reject growth before allocating or zeroing attacker-selected offsets.
-        let required = assembly.data.capacity().max(length);
-        if !assembly.lease.resize(ASSEMBLY_METADATA + required, now) {
-            self.fragments.remove(&key);
-            return None;
-        }
-
-        // Avoid Vec's geometric growth exceeding the reserved allowance or crowding
-        // out concurrent interleaved datagrams. The allocator may still supply
-        // extra capacity, which must also be charged.
-        assembly.data.reserve_exact(length - assembly.data.len());
-        if !assembly
-            .lease
-            .resize(ASSEMBLY_METADATA + assembly.data.capacity(), now)
-        {
-            self.fragments.remove(&key);
-            return None;
-        }
-
-        if assembly.ranges.add(offset, data.len()).is_err() {
-            if ipv4 {
-                self.fragments.remove(&key);
-            } else {
-                assembly.poison(now);
-            }
-            return None;
-        }
-        if !more {
-            assembly.total = Some(end);
-        }
-
-        // SAFETY: `reserve_exact` and the lease check above already budgeted
-        // `capacity >= length` where `length = max(len, end)` and `end = offset + data.len()`,
-        // so appending or resizing up to `length` cannot reallocate past the lease,
-        // and `offset..end` lies within the initialized slice on the overwrite branch.
-        debug_assert!(assembly.data.capacity() >= length);
-        if offset == assembly.data.len() {
-            assembly.data.extend_from_slice(data);
-        } else if offset > assembly.data.len() {
-            assembly.data.resize(offset, 0);
-            assembly.data.extend_from_slice(data);
-        } else {
-            if length > assembly.data.len() {
-                assembly.data.resize(length, 0);
-            }
-            debug_assert!(offset <= end && end <= assembly.data.len());
-            debug_assert_eq!(end - offset, data.len());
-            assembly.data[offset..end].copy_from_slice(data);
-        }
-        if assembly.total != Some(assembly.ranges.peek_front()) {
-            return None;
-        }
-        let assembly = self.fragments.remove(&key)?;
-        if binding.is_some_and(|binding| binding.is_conflicted()) {
-            return None;
-        }
-        assembly.lease.complete(now);
-        // Drop any spare capacity from allocator rounding so downstream queues
-        // charging `payload.len()` account for actual retained storage.
-        Some(Bytes::from(assembly.data.into_boxed_slice()))
-    }
-}
-
 pub(crate) fn unicast(address: IpAddress) -> bool {
     match address {
         IpAddress::Ipv4(ip) => {
@@ -729,7 +471,7 @@ fn ipv6_extensions(
 
 // RFC 7112: the first IPv6 fragment must contain the complete transport header.
 // TCP options belong to that header; UDP/ICMP need their fixed eight bytes.
-fn complete_transport_header(protocol: IpProtocol, data: &[u8]) -> bool {
+pub(super) fn complete_transport_header(protocol: IpProtocol, data: &[u8]) -> bool {
     match protocol {
         IpProtocol::Tcp => TcpPacket::new_checked(data).is_ok(),
         IpProtocol::Udp | IpProtocol::Icmpv6 => data.len() >= 8,
