@@ -135,19 +135,7 @@ def lifecycle(args: argparse.Namespace):
         echo.close()
     directory = args.output / "startup-failure"
     directory.mkdir()
-    path = directory / "main.ts"
-    policy(path, 1500)
-    duplicate = (
-        "await daemon.inbound({implementation: k.tunInbound({"
-        "name: 'ktest0', mtu: 1500, addresses: []}), "
-        "route: routing, udpIdleTimeout: { seconds: 30 }});\n"
-    )
-    path.write_text(
-        path.read_text().replace(
-            "await daemon.serve();\n",
-            duplicate + "await daemon.serve();\n",
-        )
-    )
+    path = policy(directory, 1500, duplicate_tun=True)
     result = subprocess.run(
         [str(args.binary), "run", "--config", str(path)],
         text=True,

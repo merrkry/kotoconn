@@ -13,6 +13,9 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT))
+from e2e.tun_support.environment import staged_binary_mounts  # noqa: E402
+
 # Allow the launcher's two 5-second client waits and 15-second container removal,
 # plus time for the runner to exit and the parent to observe completion.
 CLEANUP_TIMEOUT = 35
@@ -79,7 +82,6 @@ def snapshot():
 
 
 def check_runtime_access(args: argparse.Namespace, directory: Path):
-    binary = args.binary.resolve(strict=True)
     command = [
         "docker",
         "run",
@@ -91,16 +93,10 @@ def check_runtime_access(args: argparse.Namespace, directory: Path):
         "ALL",
         "--user",
         "65534:65534",
-        "--mount",
-        f"type=bind,source={binary},target=/inputs/kotoconn,readonly",
+        *staged_binary_mounts(args.binary, "/inputs/kotoconn"),
+        "--env",
+        "LD_LIBRARY_PATH=/inputs",
     ]
-    # Shared libraries staged next to the binary.
-    for native in sorted(binary.parent.glob("lib*.so*")):
-        command += [
-            "--mount",
-            f"type=bind,source={native},target=/inputs/{native.name},readonly",
-        ]
-    command += ["--env", "LD_LIBRARY_PATH=/inputs"]
 
     # Rootless containers map their root to the artifact owner and would hide
     # owner-only library permissions. Test loading under another UID explicitly.

@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from e2e.tun_support.spec import TrafficSpec
 
 ROOT = Path(__file__).resolve().parents[2]
+TUN_POLICY = ROOT / "e2e/policy/tun.ts"
 NAME = "ktest0"
 CLIENT = ("192.0.2.2", "fd00::2")
 REMOTE = ("198.18.0.1", "2001:db8::1")
@@ -52,6 +53,22 @@ def command(*argv: str, check: bool = True):
 def ip(*argv: str):
     isolated()
     return command("ip", *argv).stdout
+
+
+def staged_binary_mounts(
+    binary: Path, target: str, *, include_libraries: bool = True
+) -> list[str]:
+    """Build read-only Docker bind-mount flags for a binary and its staged libraries."""
+    resolved = binary.resolve(strict=True)
+    mounts = ["--mount", f"type=bind,source={resolved},target={target},readonly"]
+    if include_libraries:
+        target_path = Path(target)
+        for native in sorted(resolved.parent.glob("lib*.so*")):
+            mounts += [
+                "--mount",
+                f"type=bind,source={native},target={target_path.with_name(native.name)},readonly",
+            ]
+    return mounts
 
 
 def enter(
@@ -147,16 +164,10 @@ def enter(
         binary = getattr(args, option, None)
         if binary is None:
             continue
-        binary = binary.resolve(strict=True)
         target = f"/inputs/{option}"
-        argv += ["--mount", f"type=bind,source={binary},target={target},readonly"]
-        if option == "binary":
-            # Shared libraries staged next to the binary.
-            for native in sorted(binary.parent.glob("lib*.so*")):
-                argv += [
-                    "--mount",
-                    f"type=bind,source={native},target={Path(target).with_name(native.name)},readonly",
-                ]
+        argv += staged_binary_mounts(
+            binary, target, include_libraries=option == "binary"
+        )
         overrides += ["--" + option.replace("_", "-"), target]
     argv += [
         "--entrypoint",
@@ -241,58 +252,37 @@ def configure_routes():
 # Fixed values of the automatic routing preset, as the lifecycle case checks them.
 ROUTE_TABLE = 2022
 ROUTE_PRIORITIES = (9000, 9001, 9002)
+ROUTE_MARK = 0x2022
 
 
 def policy(
-    path: Path,
+    directory: Path,
     mtu: int,
     idle_ms: int = 30000,
     outbound: str = "direct",
     auto_route: bool = False,
-):
-    imports = "import * as k from '@kotoconn/bindings';\n"
+    *,
+    duplicate_tun: bool = False,
+) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    config: dict[str, object] = {
+        "name": NAME,
+        "mtu": mtu,
+        "idleMs": idle_ms,
+        "outbound": outbound,
+    }
     if auto_route:
-        imports += "import { autoRoute } from '@kotoconn/api';\n"
-
-    body = """const direct = await daemon.outbound({
-    via: k.hostNetwork({}),
-    protocol: k.directOutbound()
-});
-const routing = flow => flow.protocol === 'udp'
-    ? k.routeUdp(direct) : k.route(direct, flow.destination);
-"""
-    tun_route = "routing"
-    if outbound == "socks5":
-        body += """await daemon.inbound({
-    implementation: k.socks5Inbound({listen: {
-        address: k.ip('127.0.0.1'), port: 9100
-    }}),
-    route: routing, udpIdleTimeout: { seconds: 30 }
-});
-const proxy = await daemon.outbound({
-    via: k.hostNetwork({}),
-    protocol: k.socks5Outbound({server: k.ipEndpoint(k.ip('127.0.0.1'), 9100)})
-});
-const tunRouting = flow => flow.protocol === 'udp'
-    ? k.routeUdp(proxy) : k.route(proxy, flow.destination);
-"""
-        tun_route = "tunRouting"
-
-    body += f"""const tun = await daemon.inbound({{implementation: k.tunInbound({{
-    name: '{NAME}', mtu: {mtu}, addresses: [
-    {{address: k.ip('192.0.2.1'), prefix: 30}},
-    {{address: k.ip('fd00::1'), prefix: 126}}
-]}}), route: {tun_route}, udpIdleTimeout: {{ milliseconds: {idle_ms} }}}});
-"""
-    if auto_route:
-        body += f"""await using _routes = await autoRoute({{
-    interface: '{NAME}', inbound: tun, mark: 0x2022,
-    table: {ROUTE_TABLE}, priority: {ROUTE_PRIORITIES[0]},
-    signal: daemon.signal,
-}});
-"""
-    body += "await daemon.serve();\n"
-    path.write_text(f"{imports}export default async function (daemon) {{\n{body}}}\n")
+        config["autoRoute"] = {
+            "mark": ROUTE_MARK,
+            "table": ROUTE_TABLE,
+            "priority": ROUTE_PRIORITIES[0],
+        }
+    if duplicate_tun:
+        config["duplicateTun"] = True
+    (directory / "policy.json").write_text(json.dumps(config, indent=2) + "\n")
+    target = directory / "tun.ts"
+    target.write_text(TUN_POLICY.read_text())
+    return target
 
 
 class Process:
@@ -394,14 +384,14 @@ class Daemon(Process):
         auto_route: bool = False,
     ):
         directory.mkdir(parents=True, exist_ok=False)
-        policy(directory / "main.ts", mtu, idle_ms, outbound, auto_route)
+        config_path = policy(directory, mtu, idle_ms, outbound, auto_route)
         argv = [
             str(binary),
             "--log-format",
             "json",
             "run",
             "--config",
-            str(directory / "main.ts"),
+            str(config_path),
             "--shutdown-timeout",
             str(shutdown_timeout),
         ]
