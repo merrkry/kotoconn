@@ -1,5 +1,8 @@
 //! Position-dependent data catches corruption, cross-flow delivery and block reuse.
 use fearless_simd::{Level, Simd, dispatch, prelude::*};
+use std::sync::LazyLock;
+
+static LEVEL: LazyLock<Level> = LazyLock::new(Level::new);
 
 const M1: u64 = 0xbf58476d1ce4e5b9;
 const M2: u64 = 0x94d049bb133111eb;
@@ -48,7 +51,7 @@ pub fn fill(bytes: &mut [u8], seed: u64, flow: u64, sequence: u64, direction: u6
         fill_tail(bytes, base);
         return;
     }
-    dispatch!(Level::new(), simd => fill_simd(simd, bytes, base));
+    dispatch!(*LEVEL, simd => fill_simd(simd, bytes, base));
 }
 
 /// Verify bytes against the position-dependent stream in a single pass without
@@ -66,7 +69,7 @@ pub fn verify(
     if bytes.len() < 32 {
         return verify_tail(bytes, base);
     }
-    dispatch!(Level::new(), simd => verify_simd(simd, bytes, base))
+    dispatch!(*LEVEL, simd => verify_simd(simd, bytes, base))
 }
 
 fn fill_simd<S: Simd>(simd: S, bytes: &mut [u8], base: u64) {

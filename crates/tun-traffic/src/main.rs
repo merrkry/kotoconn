@@ -334,6 +334,20 @@ mod tests {
         }
     }
 
+    async fn free_tcp_udp_port() -> u16 {
+        for _ in 0..128 {
+            let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = tcp.local_addr().unwrap().port();
+            if tokio::net::UdpSocket::bind(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                return port;
+            }
+        }
+        panic!("could not reserve a free TCP+UDP port");
+    }
+
     #[tokio::test]
     async fn expect_positive_control_keeps_udp_server_alive_until_control_arrives() {
         let batches: &[u8] = if cfg!(target_os = "linux") {
@@ -342,9 +356,7 @@ mod tests {
             &[1]
         };
         for &batch in batches {
-            let tcp_probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let port = tcp_probe.local_addr().unwrap().port();
-            drop(tcp_probe);
+            let port = free_tcp_udp_port().await;
 
             let args = Args::try_parse_from([
                 "traffic",

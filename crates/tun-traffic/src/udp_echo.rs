@@ -55,82 +55,84 @@ struct Batch {
     peers: Vec<MaybeUninit<libc::sockaddr_storage>>,
     peer_lengths: Vec<libc::socklen_t>,
     lengths: Vec<usize>,
+    vectors: Vec<libc::iovec>,
+    messages: Vec<libc::mmsghdr>,
 }
+
+// SAFETY: `Batch` is exclusively owned by one echo task. The raw pointers in
+// `vectors` and `messages` are refreshed from `&mut self` before every
+// synchronous `recvmmsg`/`sendmmsg` syscall and are never dereferenced across
+// await points.
+unsafe impl Send for Batch {}
 
 impl Batch {
     fn new(count: usize) -> Self {
+        let vectors = vec![
+            libc::iovec {
+                iov_base: std::ptr::null_mut(),
+                iov_len: 0,
+            };
+            count
+        ];
+        // SAFETY: Every field of `libc::mmsghdr` and `libc::msghdr` (including
+        // private padding fields on musl) is a C integer or pointer for which
+        // all-zero bytes are a valid representation.
+        let messages = (0..count)
+            .map(|_| {
+                let mut message: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
+                message.msg_hdr.msg_iovlen = 1;
+                message
+            })
+            .collect();
         Self {
             buffers: (0..count).map(|_| vec![0; 65536]).collect(),
             peers: (0..count).map(|_| MaybeUninit::uninit()).collect(),
             peer_lengths: vec![0; count],
             lengths: vec![0; count],
+            vectors,
+            messages,
         }
     }
 
-    fn messages(
-        &mut self,
-        offset: usize,
-        count: usize,
-        receive: bool,
-    ) -> ([libc::iovec; 32], [libc::mmsghdr; 32]) {
-        debug_assert!(offset + count <= self.buffers.len() && count <= 32);
-        let vectors = std::array::from_fn(|index| {
-            if index >= count {
-                return libc::iovec {
-                    iov_base: std::ptr::null_mut(),
-                    iov_len: 0,
-                };
-            }
+    fn prepare(&mut self, offset: usize, count: usize, receive: bool) {
+        debug_assert!(offset + count <= self.buffers.len());
+        let vectors_ptr = self.vectors.as_mut_ptr();
+        for index in 0..count {
             let slot = offset + index;
-            libc::iovec {
+            self.vectors[index] = libc::iovec {
                 iov_base: self.buffers[slot].as_mut_ptr().cast(),
                 iov_len: if receive {
                     self.buffers[slot].len()
                 } else {
                     self.lengths[slot]
                 },
-            }
-        });
-        let messages = std::array::from_fn(|index| {
-            let (peer, length) = if index < count {
-                let slot = offset + index;
-                (
-                    self.peers[slot].as_mut_ptr().cast(),
-                    if receive {
-                        size_of::<libc::sockaddr_storage>() as _
-                    } else {
-                        self.peer_lengths[slot]
-                    },
-                )
-            } else {
-                (std::ptr::null_mut(), 0)
             };
-            // SAFETY: Every field of `libc::mmsghdr` and `libc::msghdr`
-            // (including private padding fields on musl) is a C integer or
-            // pointer for which all-zero bytes are a valid representation.
-            let mut message: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
-            message.msg_hdr.msg_name = peer;
-            message.msg_hdr.msg_namelen = length;
-            message.msg_hdr.msg_iovlen = 1;
-            message
-        });
-        (vectors, messages)
+            let msg = &mut self.messages[index];
+            msg.msg_len = 0;
+            msg.msg_hdr.msg_flags = 0;
+            msg.msg_hdr.msg_name = self.peers[slot].as_mut_ptr().cast();
+            msg.msg_hdr.msg_namelen = if receive {
+                size_of::<libc::sockaddr_storage>() as _
+            } else {
+                self.peer_lengths[slot]
+            };
+            // SAFETY: `index < count <= self.vectors.len()` and `self.vectors`
+            // is never resized after construction.
+            msg.msg_hdr.msg_iov = unsafe { vectors_ptr.add(index) };
+            msg.msg_hdr.msg_iovlen = 1;
+        }
     }
 
     fn receive(&mut self, socket: &UdpSocket) -> io::Result<usize> {
         let count = self.buffers.len();
-        let (mut vectors, mut messages) = self.messages(0, count, true);
-        // Set pointers after the returned arrays reach their final stack location.
-        for (message, vector) in messages.iter_mut().zip(&mut vectors).take(count) {
-            message.msg_hdr.msg_iov = vector;
-        }
+        self.prepare(0, count, true);
         // SAFETY: Each message points to a distinct writable payload and peer
         // buffer. All iovecs and messages remain live throughout this synchronous
         // call. MSG_DONTWAIT and a null timeout keep the syscall nonblocking.
         let received = unsafe {
             libc::recvmmsg(
                 socket.as_raw_fd(),
-                messages.as_mut_ptr(),
+                self.messages.as_mut_ptr(),
                 count as u32,
                 libc::MSG_DONTWAIT,
                 std::ptr::null_mut(),
@@ -140,7 +142,7 @@ impl Batch {
             return Err(io::Error::last_os_error());
         }
         debug_assert!(received as usize <= count);
-        for (index, message) in messages.iter().enumerate().take(received as usize) {
+        for (index, message) in self.messages.iter().enumerate().take(received as usize) {
             if message.msg_hdr.msg_flags & libc::MSG_TRUNC != 0 {
                 return Err(io::Error::other("truncated batched UDP echo"));
             }
@@ -155,17 +157,14 @@ impl Batch {
     }
 
     fn send(&mut self, socket: &UdpSocket, offset: usize, count: usize) -> io::Result<usize> {
-        let (mut vectors, mut messages) = self.messages(offset, count, false);
-        for (message, vector) in messages.iter_mut().zip(&mut vectors).take(count) {
-            message.msg_hdr.msg_iov = vector;
-        }
+        self.prepare(offset, count, false);
         // SAFETY: The previous receive initialized each payload and sockaddr
         // prefix to the recorded lengths. No receive can replace them until the
-        // caller finishes sending this batch. All descriptor arrays are local.
+        // caller finishes sending this batch. All descriptor arrays belong to self.
         let sent = unsafe {
             libc::sendmmsg(
                 socket.as_raw_fd(),
-                messages.as_mut_ptr(),
+                self.messages.as_mut_ptr(),
                 count as u32,
                 libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
             )
@@ -177,7 +176,7 @@ impl Batch {
             return Err(io::Error::other("batched UDP echo made no progress"));
         }
         debug_assert!(sent as usize <= count);
-        for (index, message) in messages.iter().enumerate().take(sent as usize) {
+        for (index, message) in self.messages.iter().enumerate().take(sent as usize) {
             debug_assert_eq!(message.msg_len as usize, self.lengths[offset + index]);
         }
         Ok(sent as usize)
@@ -197,6 +196,7 @@ pub fn serve(
         );
         let mut batch = Batch::new(count);
         let mut controls = 0;
+        let mut batches = 0u32;
         loop {
             let received = tokio::select! {
                 _ = &mut stopping => return Ok(controls),
@@ -223,7 +223,10 @@ pub fn serve(
             if controls != previous {
                 positive_controls.send_replace(controls);
             }
-            tokio::task::yield_now().await;
+            batches = batches.wrapping_add(1);
+            if batches.is_multiple_of(16) {
+                tokio::task::yield_now().await;
+            }
         }
     })
 }
