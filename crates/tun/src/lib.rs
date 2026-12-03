@@ -13,7 +13,7 @@ mod udp;
 mod udp_direct;
 mod worker;
 
-pub use endpoint::{PacketReceive, PacketSend, ReceiveBuffer, Received, run};
+pub use endpoint::{PacketReceive, PacketSend, ReceiveBuffer, Received, TcpOffload, run};
 pub use platform::{BoundTun, bind};
 
 #[cfg(test)]

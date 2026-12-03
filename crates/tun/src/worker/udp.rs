@@ -42,16 +42,16 @@ impl Worker {
         Some(entry)
     }
 
-    pub(super) fn drive_udp(&mut self, flow: FlowKey, generation: u64) {
+    pub(super) fn drive_udp(&mut self, flow: FlowKey, generation: u64) -> bool {
         let Some(entry) = self
             .udp
             .get_mut(&flow)
             .filter(|entry| entry.generation == generation)
         else {
-            return;
+            return false;
         };
         let Some(direct) = &mut entry.direct else {
-            return;
+            return false;
         };
         self.blocked.remove(entry.blocked.take());
         let progress = if entry.scope.is_closed() {
@@ -60,12 +60,14 @@ impl Worker {
             direct.poll(&self.output)
         };
         match progress {
-            crate::udp_direct::Progress::Idle => {}
+            crate::udp_direct::Progress::Idle { produced } => produced,
             crate::udp_direct::Progress::Blocked(bytes) => {
                 entry.blocked = Some(self.blocked.insert(FlowId::Udp(flow, generation), bytes));
+                true
             }
             crate::udp_direct::Progress::Closed => {
                 self.udp.remove(&flow);
+                false
             }
         }
     }

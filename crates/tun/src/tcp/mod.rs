@@ -453,7 +453,7 @@ impl Connection {
                 self.shared.writer.wake();
             }
         }
-        if self.socket.state() == State::TimeWait && stopping {
+        if self.socket.state() == State::TimeWait && stopping && self.direct.is_none() {
             self.closed_normally = true;
             return Turn {
                 progress: Progress::Closed,

@@ -1,5 +1,5 @@
 use super::storage::TxStorage;
-use crate::{storage::PacketArena, transmit::Transmit};
+use crate::{TcpOffload, storage::PacketArena, transmit::Transmit};
 use bytes::Bytes;
 use kotoconn_protocol::queue;
 use smoltcp::{phy::ChecksumCapabilities, wire::*};
@@ -55,26 +55,28 @@ pub(super) fn emit_scattered(
     // benefit from skipping the payload copy.
     let scattered = segment_size.is_some() || (ip.buffer_len() > 4096 && count <= 64);
     let offload_checksum = offload.uses_checksum_offload();
-    let cost = crate::storage::charge(ip.buffer_len())
-        + if scattered {
-            count * std::mem::size_of::<Bytes>()
-        } else {
-            0
-        };
+    let ip_header_len = ip.header_len();
+    let tcp_header_len = repr.header_len();
+    let header_len = ip_header_len + tcp_header_len;
+    let cost = if scattered {
+        crate::storage::charge(header_len) + range.len() + count * std::mem::size_of::<Bytes>()
+    } else {
+        crate::storage::charge(ip.buffer_len())
+    };
     let permit = output.try_reserve(cost).map_err(|e| (e, cost))?;
-    let header_len = ip.header_len() + repr.header_len();
     let parts = scattered.then(|| storage.segments(range.clone(), count));
     let len = if scattered {
         header_len
     } else {
         ip.buffer_len()
     };
+    let is_ipv6 = matches!(ip, IpRepr::Ipv6(_));
     let (_, packet) = arena.encode(len, |bytes| {
         ip.emit(
-            &mut bytes[..ip.header_len()],
+            &mut bytes[..ip_header_len],
             &ChecksumCapabilities::default(),
         );
-        let tcp = &mut bytes[ip.header_len()..];
+        let tcp = &mut bytes[ip_header_len..];
         let mut checksums = ChecksumCapabilities::default();
         checksums.tcp = smoltcp::phy::Checksum::Rx;
         // SAFETY: The allocation includes the complete IP and TCP headers.
@@ -85,7 +87,7 @@ pub(super) fn emit_scattered(
             &checksums,
         );
         if parts.is_none() {
-            storage.copy_range(range.clone(), &mut tcp[repr.header_len()..]);
+            storage.copy_range(range.clone(), &mut tcp[tcp_header_len..]);
         }
         if offload_checksum {
             // CHECKSUM_PARTIAL carries the folded pseudo-header sum, without
@@ -113,10 +115,18 @@ pub(super) fn emit_scattered(
         }
     });
     permit.send(if offload_checksum {
+        debug_assert!(
+            ip_header_len <= usize::from(u8::MAX) && tcp_header_len <= usize::from(u8::MAX)
+        );
         Transmit::TcpOffload {
             packet,
             payload: parts.unwrap_or_default(),
-            segment_size,
+            offload: TcpOffload {
+                ip_header_len: ip_header_len as u8,
+                tcp_header_len: tcp_header_len as u8,
+                is_ipv6,
+                segment_size,
+            },
         }
     } else if let Some(payload) = parts {
         Transmit::PacketVectors { packet, payload }

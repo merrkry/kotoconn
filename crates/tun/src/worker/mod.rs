@@ -248,10 +248,15 @@ impl Worker {
         self.pool.trim();
     }
 
-    fn drive(&mut self, id: FlowId, now: Instant) {
+    /// Drive one runnable flow; returns true when a direct UDP flow produced
+    /// TUN output so the loop yields promptly for the transmit worker.
+    fn drive(&mut self, id: FlowId, now: Instant) -> bool {
         match id {
             FlowId::Udp(flow, generation) => self.drive_udp(flow, generation),
-            FlowId::Tcp(flow, generation) => self.drive_tcp(flow, generation, now),
+            FlowId::Tcp(flow, generation) => {
+                self.drive_tcp(flow, generation, now);
+                false
+            }
         }
     }
 
@@ -546,20 +551,18 @@ pub(crate) async fn dispatch<R: PacketReceive>(
             },
             Some(id) = runnable.recv() => {
                 let now = Instant::now();
-                worker.drive(id, now);
-                // One UDP readiness event can consume a full batch. Let the
-                // independent writer drain it before another batch monopolizes
-                // this executor; ordinary TCP readiness drains up to 32 items.
-                if matches!(id, FlowId::Udp(_, _)) {
+                // One UDP receive batch can fill the output queue; yield only
+                // when UDP actually pushed output so outbound-only wakeups stay
+                // batched alongside TCP readiness.
+                if worker.drive(id, now) {
                     tokio::task::yield_now().await;
                 } else {
                     for _ in 0..31 {
                         let Ok(next) = runnable.try_recv() else {
                             break;
                         };
-                        worker.drive(next, now);
                         turns += 1;
-                        if matches!(next, FlowId::Udp(_, _)) {
+                        if worker.drive(next, now) {
                             tokio::task::yield_now().await;
                             break;
                         }
@@ -569,17 +572,43 @@ pub(crate) async fn dispatch<R: PacketReceive>(
             },
             () = &mut tcp_sleep, if armed_tcp.is_some() => {
                 armed_tcp = None;
-                if let Some(((at, generation), flow)) = worker.timers.pop_first() {
-                    let now = Instant::now();
-                    debug_assert!(at <= now);
+                let now = Instant::now();
+                for _ in 0..32 {
+                    let Some((&(at, _), _)) = worker.timers.first_key_value() else {
+                        break;
+                    };
+                    if at > now {
+                        break;
+                    }
+                    // SAFETY: `first_key_value` just confirmed the timer map is non-empty.
+                    let ((_, generation), flow) = worker
+                        .timers
+                        .pop_first()
+                        .expect("expired TCP timer disappeared");
                     worker.drive(FlowId::Tcp(flow, generation), now);
+                    turns += 1;
                 }
                 continue;
             },
             permit = writable.reserve(blocked.unwrap_or(0)), if blocked.is_some() => {
                 drop(permit?);
+                let now = Instant::now();
                 if let Some(id) = worker.pop_blocked() {
-                    worker.drive(id, Instant::now());
+                    worker.drive(id, now);
+                    for _ in 0..31 {
+                        let Some(min_bytes) = worker.blocked.min_bytes() else {
+                            break;
+                        };
+                        let Ok(permit) = worker.output.try_reserve(min_bytes) else {
+                            break;
+                        };
+                        drop(permit);
+                        let Some(next) = worker.pop_blocked() else {
+                            break;
+                        };
+                        worker.drive(next, now);
+                        turns += 1;
+                    }
                 }
                 continue;
             },

@@ -81,14 +81,21 @@ impl Decoder {
         Some(assembly)
     }
 
-    /// Reclaim one incomplete datagram under shared pressure. Rejected IPv6
+    /// Reclaim one incomplete datagram under shared pressure, preferring
+    /// assemblies whose binding was already rejected elsewhere. Rejected IPv6
     /// identities live in `fragments::Routes`, outside this table, so pressure
     /// reclamation never bypasses RFC 5722.
     pub fn discard_oldest(&mut self) -> Option<Arc<crate::fragments::Binding>> {
         let key = self
             .fragments
             .iter()
-            .min_by_key(|(_, assembly)| assembly.expires)
+            .min_by_key(|(_, assembly)| {
+                let rejected = assembly
+                    .binding
+                    .as_ref()
+                    .is_some_and(|binding| binding.is_rejected());
+                (!rejected, assembly.expires)
+            })
             .map(|(key, _)| *key)?;
         self.remove_assembly(&key)?.binding
     }
@@ -97,7 +104,13 @@ impl Decoder {
         // Ordinary packet processing must not scan an unbounded fragment table.
         // A completed earliest assembly may cause one early wake, which is safe.
         if self.next_expiry.is_some_and(|at| at <= now) {
-            self.fragments.retain(|_, a| a.expires > now);
+            self.fragments.retain(|_, a| {
+                a.expires > now
+                    && !a
+                        .binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.is_rejected())
+            });
             self.next_expiry = self.fragments.values().map(|a| a.expires).min();
         }
     }
@@ -212,7 +225,17 @@ impl Decoder {
                 return None;
             }
             if self.fragments.len() >= self.max_assemblies {
-                return None;
+                self.fragments.retain(|_, a| {
+                    !a.binding
+                        .as_ref()
+                        .is_some_and(|binding| binding.is_rejected())
+                });
+                if self.fragments.is_empty() {
+                    self.next_expiry = None;
+                }
+                if self.fragments.len() >= self.max_assemblies {
+                    return None;
+                }
             }
             let lease = self.limits.reserve(ASSEMBLY_METADATA, now)?;
             let expires = binding

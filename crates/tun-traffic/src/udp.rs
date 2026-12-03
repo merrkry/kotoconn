@@ -191,11 +191,14 @@ pub async fn run(args: &Args, flow: u64) -> Result<Stats> {
     Ok(stats)
 }
 
+const PACED_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 async fn receive_paced(
     args: &Args,
     flow: u64,
     socket: &UdpSocket,
     mut finishing: watch::Receiver<Option<u64>>,
+    drain_timeout: Duration,
 ) -> Result<(HashMap<u64, Instant>, Stats)> {
     let mut seen = HashMap::new();
     let mut stats = Stats::new()?;
@@ -210,7 +213,7 @@ async fn receive_paced(
         // Observe completion even when it happened before this receiver was polled.
         // Lost UDP replies must not leave the receiver waiting without a deadline.
         if total.is_some() && deadline.is_none() {
-            deadline = Some(Instant::now() + Duration::from_secs(2));
+            deadline = Some(Instant::now() + drain_timeout);
         }
         tokio::select! {
             changed = finishing.changed(), if total.is_none() => { changed?; }
@@ -246,6 +249,10 @@ async fn receive_paced(
 }
 
 async fn paced(args: &Args, flow: u64) -> Result<Stats> {
+    paced_with_drain(args, flow, PACED_DRAIN_TIMEOUT).await
+}
+
+async fn paced_with_drain(args: &Args, flow: u64, drain_timeout: Duration) -> Result<Stats> {
     let socket = UdpSocket::bind(SocketAddr::new(args.source, 0)).await?;
     socket
         .connect(SocketAddr::new(args.target, args.port))
@@ -272,7 +279,7 @@ async fn paced(args: &Args, flow: u64) -> Result<Stats> {
         finished.send(Some(sequence))?;
         Ok::<_, anyhow::Error>((timestamps, sent_finished))
     };
-    let receive = receive_paced(args, flow, &socket, finishing);
+    let receive = receive_paced(args, flow, &socket, finishing, drain_timeout);
     let ((timestamps, sent_finished), (received, mut stats)) = tokio::try_join!(send, receive)?;
     // Count setup, offered-load sending, and real reply drain up to the last
     // verified packet, but exclude post-loss idle waiting for the drain timeout.
@@ -446,9 +453,10 @@ mod tests {
         // Completion predates the first receive poll. Missing sequences 1 and 3
         // still require a bounded drain despite duplicate and reordered replies.
         let (_finished, finishing) = watch::channel(Some(4));
+        let drain = Duration::from_millis(80);
         let (received, stats) = tokio::time::timeout(
             Duration::from_secs(5),
-            receive_paced(&args, 7, &receiver, finishing),
+            receive_paced(&args, 7, &receiver, finishing, drain),
         )
         .await
         .unwrap()
@@ -461,7 +469,7 @@ mod tests {
         assert_eq!(stats.reordered, 1);
         let completed_at = stats.completed_at.unwrap();
         assert!(completed_at >= *received.values().max().unwrap());
-        assert!(finished.duration_since(completed_at) >= Duration::from_secs(1));
+        assert!(finished.duration_since(completed_at) >= drain / 2);
     }
 
     #[tokio::test]
@@ -495,8 +503,9 @@ mod tests {
             }
         });
 
+        let drain = Duration::from_millis(80);
         let started = Instant::now();
-        let stats = tokio::time::timeout(Duration::from_secs(5), run(&args, 0))
+        let stats = tokio::time::timeout(Duration::from_secs(5), paced_with_drain(&args, 0, drain))
             .await
             .unwrap()
             .unwrap();
@@ -507,6 +516,6 @@ mod tests {
         assert_eq!(stats.received_datagrams, 3);
         let completed_at = stats.completed_at.unwrap();
         assert!(completed_at >= started);
-        assert!(finished.duration_since(completed_at) >= Duration::from_secs(1));
+        assert!(finished.duration_since(completed_at) >= drain / 2);
     }
 }
