@@ -991,7 +991,10 @@ async fn auto_route_validates_drain_up_front_and_removes_rules_when_drain_throws
                     mark: 8226,
                     drain: { seconds: -1 },
                     inbound: { drain() {}, async wait() {} },
-                    exec: async () => { calls++; return { status: 0, stderr: '' }; },
+                    exec: async (argv) => {
+                        calls++;
+                        return { status: argv[3] === 'del' ? 2 : 0, stderr: '' };
+                    },
                 });
             } catch {
                 rejected = true;

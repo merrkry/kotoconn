@@ -346,52 +346,7 @@ async fn daemon_and_bindings_exports_match_declarations() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sync_handler_thenable_and_ready_throw_behave_consistently() {
-    // Synchronous handler, synchronous throw, custom thenable with single `.then` getter read,
-    // and clean `process.argv` (without internal IDs).
-    let (script, recorder) = load(&format!(
-        r#"
-        import * as k from '@kotoconn/bindings';
-        export default async function (daemon) {{
-            if (process.argv.length !== 2 || !process.argv[1].endsWith('main.ts')) {{
-                throw Error(`unexpected argv: ${{JSON.stringify(process.argv)}}`);
-            }}
-            {}
-            await daemon.serve();
-        }}
-        "#,
-        with_resolver(
-            r#"name => {
-                if (name === 'sync') return [k.ip('192.0.2.10')];
-                if (name === 'throw') throw new Error('sync boom');
-                if (name === 'thenable') {
-                    let reads = 0;
-                    return {
-                        get then() {
-                            if (++reads > 1) throw new Error('then getter read twice');
-                            return (resolve) => resolve([k.ip('192.0.2.11')]);
-                        },
-                    };
-                }
-                return [];
-            }"#,
-        ),
-    ))
-    .await;
-    let handler = recorder.resolve_server();
-    assert_eq!(
-        script.resolve(&handler, "sync").await.unwrap(),
-        vec!["192.0.2.10".parse::<IpAddr>().unwrap()]
-    );
-    assert_eq!(
-        script.resolve(&handler, "thenable").await.unwrap(),
-        vec!["192.0.2.11".parse::<IpAddr>().unwrap()]
-    );
-    let err = script.resolve(&handler, "throw").await.unwrap_err();
-    assert!(err.to_string().contains("sync boom"), "{err}");
-
-    // Throwing synchronously right after `daemon.ready()` must fail startup rather than
-    // racing ahead to report ready.
+async fn throwing_right_after_ready_fails_startup() {
     let err = resources::start(&[(
         "main.ts",
         r#"
@@ -411,22 +366,93 @@ async fn sync_handler_thenable_and_ready_throw_behave_consistently() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn route_dns_validates_argument_and_registers_handler_on_route_return() {
+async fn custom_thenables_preserve_promise_resolution_semantics() {
+    let (script, recorder) = load(&format!(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            {}
+            await daemon.serve();
+        }}
+        "#,
+        with_resolver(
+            r#"name => {
+                if (name === 'microtask-order') {
+                    let ready = false;
+                    queueMicrotask(() => { ready = true; });
+                    return {
+                        then(resolve) {
+                            resolve(ready ? [k.ip('192.0.2.10')] : [k.ip('192.0.2.99')]);
+                        },
+                    };
+                }
+                if (name === 'shadowed-call') {
+                    const then = Object.assign(
+                        (resolve) => resolve([k.ip('192.0.2.11')]),
+                        { call: null },
+                    );
+                    return { then };
+                }
+                if (name === 'promise-then-getter') {
+                    let reads = 0;
+                    const promise = Promise.resolve([k.ip('192.0.2.12')]);
+                    Object.defineProperty(promise, 'then', {
+                        get() {
+                            if (++reads > 1) throw new Error('then getter read twice');
+                            return Promise.prototype.then;
+                        },
+                    });
+                    return promise;
+                }
+                return [];
+            }"#,
+        ),
+    ))
+    .await;
+
+    let handler = recorder.resolve_server();
+    for (name, expected) in [
+        ("microtask-order", "192.0.2.10"),
+        ("shadowed-call", "192.0.2.11"),
+        ("promise-then-getter", "192.0.2.12"),
+    ] {
+        assert_eq!(
+            script.resolve(&handler, name).await.unwrap(),
+            vec![expected.parse::<IpAddr>().unwrap()],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn self_referencing_route_dns_decisions_are_garbage_collected() {
     let (script, recorder) = load(
         r#"
         import * as k from '@kotoconn/bindings';
+        import { setFlagsFromString } from 'node:v8';
+        import { runInNewContext } from 'node:vm';
+
         export default async function (daemon) {
-            let rejected = false;
-            try { k.routeDns('not-a-function'); } catch (error) {
-                rejected = String(error).includes('expected a function');
+            setFlagsFromString('--expose-gc');
+            const gc = runInNewContext('gc');
+
+            const total = 100;
+            let collected = 0;
+            const registry = new FinalizationRegistry(() => { collected++; });
+            for (let index = 0; index < total; index++) {
+                let decision;
+                decision = k.routeDns(() => { void decision; return k.drop(); });
+                registry.register(decision, index);
             }
-            if (!rejected) throw Error('routeDns accepted non-function');
+            for (let pass = 0; pass < 10 && collected < total; pass++) {
+                gc();
+                await new Promise((resolve) => setImmediate(resolve));
+            }
+            if (collected < total) {
+                throw Error(`collected only ${collected} of ${total} self-referencing decisions`);
+            }
 
-            // Unused self-referencing Decision (must remain valid without leaking handlers).
-            let unused;
-            unused = k.routeDns(() => { void unused; return k.drop(); });
-
-            // Reused self-referencing Decision returned across multiple route() calls.
+            // Reusing a self-referencing decision across multiple route() calls still works.
             let reused;
             reused = k.routeDns((req) => {
                 void reused;

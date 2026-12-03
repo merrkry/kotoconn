@@ -57,6 +57,8 @@ function makeDuration(seconds, milliseconds, microseconds, nanoseconds) {
 const dnsDecisions = new WeakMap();
 const weakMapSet = WeakMap.prototype.set.bind(dnsDecisions);
 const weakMapGet = WeakMap.prototype.get.bind(dnsDecisions);
+const promiseThen = Promise.prototype.then;
+const reflectApply = Reflect.apply;
 const setDnsAnswer = (decision, answer) => {
   weakMapSet(decision, answer);
 };
@@ -226,14 +228,15 @@ function invoke(fn, input, call) {
     internal.settle(call, true, result);
     return;
   }
-  const promise =
-    result instanceof Promise && then === Promise.prototype.then
-      ? result
-      : new Promise((resolve, reject) => then.call(result, resolve, reject));
-  promise.then(
-    (value) => internal.settle(call, true, value),
-    (error) => internal.settle(call, false, describe(error)),
-  );
+  const onFulfilled = (value) => internal.settle(call, true, value);
+  const onRejected = (error) => internal.settle(call, false, describe(error));
+  if (result instanceof Promise && then === promiseThen) {
+    reflectApply(promiseThen, result, [onFulfilled, onRejected]);
+    return;
+  }
+  Promise.resolve()
+    .then(() => new Promise((resolve, reject) => reflectApply(then, result, [resolve, reject])))
+    .then(onFulfilled, onRejected);
 }
 
 function isShutdownAbort(error) {

@@ -6,7 +6,7 @@ async fn imports_files_packages_and_builtins_and_evaluates_shared_modules_once()
     resources::start(&[
         (
             "lib/value.ts",
-            "export const state: { count: number } = { count: 0 };",
+            "export enum Kind { Value = 1 }\nexport const state: { count: number } = { count: 0 };",
         ),
         ("lib/entry.ts", "export { state } from './value.ts';"),
         (
@@ -28,7 +28,7 @@ async fn imports_files_packages_and_builtins_and_evaluates_shared_modules_once()
                 const withQuery = await import('./lib/value.ts?v=1');
                 state.count++;
                 if (again.state !== state || again.state.count !== 1) throw Error('module cache');
-                if (withQuery.state.count !== 0) throw Error('query-string TS import');
+                if (withQuery.state.count !== 0 || withQuery.Kind.Value !== 1) throw Error('query-string TS import');
                 if (double(21) !== 42 || isIP('::1') !== 6) throw Error('imports');
                 await daemon.serve();
             }
