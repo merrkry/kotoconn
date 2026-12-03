@@ -1,5 +1,6 @@
 //! Native work that crosses into the policy environment's JavaScript thread.
 
+use crate::class::check;
 use crate::convert::{IntoJs, Result};
 use napi::{
     Env, JsValue,
@@ -76,15 +77,5 @@ impl Deferred {
                 Err(_) => sys::Status::napi_generic_failure,
             },
         };
-    }
-}
-
-fn check(status: sys::napi_status) -> Result<()> {
-    match status {
-        sys::Status::napi_ok => Ok(()),
-        status => Err(napi::Error::new(
-            napi::Status::from(status),
-            "Node-API call failed",
-        )),
     }
 }

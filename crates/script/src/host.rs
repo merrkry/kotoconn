@@ -2,17 +2,17 @@
 
 use crate::Resources;
 use crate::api::{Started, Void, api};
-use crate::class::Classes;
+use crate::class::{Classes, wrap};
 use crate::convert::{Bytes, FromJs, IntoJs, Optional, Result, Undefined, invalid};
 use crate::data::{ProbeOptions, ProbeResult};
 use crate::dns::{RecordType, Request, Response};
 use crate::executor::{Deferred, Executor};
 use crate::handler::Callback;
 use crate::log::LogLevel;
-use crate::native::{Cidr, HostNetwork, IpAddr, ResourceHandle};
+use crate::native::{Cidr, Decision, DnsPolicyFn, HostNetwork, IpAddr, JsDecision, ResourceHandle};
 use kotoconn_config as config;
 use napi::{
-    Env, ValueType,
+    Env, JsValue, ValueType,
     bindgen_prelude::{FnArgs, Unknown},
 };
 use std::{
@@ -42,6 +42,10 @@ pub(crate) struct Bootstrap {
     pub parse_duration: Callback,
     /// Builds a `Temporal.Duration` from `(seconds, milliseconds, microseconds, nanoseconds)`.
     pub make_duration: Callback,
+    /// Associates a JS `Decision` instance with its DNS answer function in a private `WeakMap`.
+    pub set_dns_answer: Callback,
+    /// Reads the DNS answer function associated with a JS `Decision` instance.
+    pub get_dns_answer: Callback,
 }
 
 /// Lives on the environment's JavaScript thread for as long as the environment.
@@ -277,6 +281,33 @@ impl Host {
             .call(FnArgs::from((secs as f64, millis, micros, nanos)))
     }
 
+    /// Associates `decision` with `answer` in the environment's private `WeakMap`.
+    pub fn set_dns_decision(
+        &self,
+        env: &Env,
+        decision: Unknown<'_>,
+        answer: Unknown<'_>,
+    ) -> Result<()> {
+        let _ = self
+            .bootstrap
+            .set_dns_answer
+            .function::<FnArgs<(Unknown, Unknown)>, Unknown>(env)?
+            .call(FnArgs::from((decision, answer)))?;
+        Ok(())
+    }
+
+    /// Reads the JS callback associated with a DNS `Decision` instance.
+    pub fn get_dns_decision<'env>(
+        &self,
+        env: &'env Env,
+        decision: Unknown<'_>,
+    ) -> Result<Unknown<'env>> {
+        self.bootstrap
+            .get_dns_answer
+            .function::<Unknown, Unknown>(env)?
+            .call(decision)
+    }
+
     fn create<T: IntoJs + 'static>(
         &self,
         env: &Env,
@@ -338,20 +369,24 @@ api! {
             Ok(config::Endpoint::Ip { address: address.0, port })
         }
 
-        fn route(host, env, outbound: config::OutboundId, to: config::Endpoint) -> config::RouteDecision {
-            Ok(config::RouteDecision::ForwardTcp { outbound, to })
+        fn route(host, env, outbound: config::OutboundId, to: config::Endpoint) -> Decision {
+            Ok(Decision::ForwardTcp { outbound, to })
         }
 
-        fn route_udp(host, env, outbound: config::OutboundId) -> config::RouteDecision {
-            Ok(config::RouteDecision::ForwardUdp { outbound })
+        fn route_udp(host, env, outbound: config::OutboundId) -> Decision {
+            Ok(Decision::ForwardUdp { outbound })
         }
 
-        fn route_dns(host, env, answer: config::DnsPolicy) -> config::RouteDecision {
-            Ok(config::RouteDecision::Dns { answer })
+        fn route_dns(host, env, answer: DnsPolicyFn) -> JsDecision {
+            let decision = wrap(env, Decision::Dns)?;
+            // SAFETY: `answer.0` came from the current Node-API callback's argument scope.
+            let answer = unsafe { Unknown::from_raw_unchecked(env.raw(), answer.0) };
+            host.set_dns_decision(env, decision, answer)?;
+            Ok(JsDecision(decision.raw()))
         }
 
-        fn reject(host, env) -> config::RouteDecision {
-            Ok(config::RouteDecision::Reject)
+        fn reject(host, env) -> Decision {
+            Ok(Decision::Reject)
         }
 
         fn respond(host, env, response: Response) -> config::DnsHandlerResult {

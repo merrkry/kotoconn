@@ -81,6 +81,18 @@ fn view_name(name: &Name) -> String {
     }
 }
 
+/// Known record types sorted by numeric code: every entry is both printed and parsed by hickory.
+static KNOWN_RECORD_TYPES: std::sync::LazyLock<Vec<(u16, &'static str)>> =
+    std::sync::LazyLock::new(|| {
+        (0..=u16::MAX)
+            .filter_map(|code| {
+                let record_type = rr::RecordType::from(code);
+                let name: &'static str = record_type.into();
+                (name.parse::<rr::RecordType>().ok() == Some(record_type)).then_some((code, name))
+            })
+            .collect()
+    });
+
 /// Known types by name, others by number.
 #[derive(Clone, Copy)]
 pub(crate) struct RecordType(pub rr::RecordType);
@@ -88,12 +100,15 @@ pub(crate) struct RecordType(pub rr::RecordType);
 impl RecordType {
     /// Names that hickory both prints and parses, so policy can pass every name it reads.
     fn known_name(self) -> Option<&'static str> {
-        let name: &'static str = self.0.into();
-        (name.parse::<rr::RecordType>().ok() == Some(self.0)).then_some(name)
+        let code = u16::from(self.0);
+        KNOWN_RECORD_TYPES
+            .binary_search_by_key(&code, |&(known, _)| known)
+            .ok()
+            .map(|index| KNOWN_RECORD_TYPES[index].1)
     }
 
     fn names() -> impl Iterator<Item = &'static str> {
-        (0..=u16::MAX).filter_map(|code| Self(code.into()).known_name())
+        KNOWN_RECORD_TYPES.iter().map(|&(_, name)| name)
     }
 }
 

@@ -9,10 +9,11 @@ use napi::{
     sys,
 };
 use std::{
-    any::TypeId,
+    any::{Any, TypeId},
     cell::Cell,
     collections::HashMap,
     ffi::{CString, c_void},
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
 };
 
@@ -213,7 +214,7 @@ pub(crate) unsafe fn invoke<T: NativeClass, const N: usize, R: IntoJs>(
     body: impl FnOnce(&T, &Env, usize, &[sys::napi_value; N]) -> Result<R>,
 ) -> sys::napi_value {
     let env = Env::from_raw(raw_env);
-    let result = (|| {
+    let result = catch_unwind(AssertUnwindSafe(|| {
         let mut argc = N;
         let mut argv = [ptr::null_mut(); N];
         let mut this = ptr::null_mut();
@@ -232,15 +233,24 @@ pub(crate) unsafe fn invoke<T: NativeClass, const N: usize, R: IntoJs>(
                 ptr::null_mut(),
             )
         })?;
+        // Node-API writes the actual passed argument count into `argc`, which may exceed `N`.
+        let argc = argc.min(N);
         // SAFETY: `this` stays rooted for this callback and `T` is never mutated through `&T`.
         let value = unsafe { unwrap_ptr::<T>(&env, this)? };
         body(value, &env, argc, &argv)?
             .into_js(&env)
             .map(|v| v.raw())
-    })();
+    }));
     match result {
-        Ok(raw) => raw,
-        Err(error) => throw(&env, error),
+        Ok(Ok(raw)) => raw,
+        Ok(Err(error)) => throw(&env, error),
+        Err(payload) => throw(
+            &env,
+            napi::Error::new(
+                napi::Status::GenericFailure,
+                format!("native callback panicked: {}", panic_message(&*payload)),
+            ),
+        ),
     }
 }
 
@@ -282,7 +292,12 @@ pub(crate) fn format_jsdoc(lines: &[&str]) -> String {
     }
 }
 
-unsafe fn unwrap_ptr<'a, T: NativeClass>(env: &Env, raw: sys::napi_value) -> Result<&'a T> {
+/// Unwraps the native `T` stored inside a tagged JS object.
+///
+/// # Safety
+/// `raw` must be a valid `napi_value` in `env` that stays rooted for the returned
+/// reference's lifetime, and no mutable reference to the wrapped `T` may exist during it.
+unsafe fn unwrap_ptr<T: NativeClass>(env: &Env, raw: sys::napi_value) -> Result<&T> {
     let expected = || invalid(format!("expected {}", T::NAME));
 
     // SAFETY: `raw` is a valid value in `env`.
@@ -332,43 +347,72 @@ unsafe extern "C" fn construct(
     info: sys::napi_callback_info,
 ) -> sys::napi_value {
     let env = Env::from_raw(raw_env);
-    let mut this = ptr::null_mut();
-    // SAFETY: Node-API invokes `construct` with valid `raw_env` and `info`.
-    let status = unsafe {
-        sys::napi_get_cb_info(
-            raw_env,
-            info,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            &mut this,
-            ptr::null_mut(),
-        )
-    };
-    if status != sys::Status::napi_ok {
-        return throw(&env, invalid("failed to construct native value"));
-    }
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let mut this = ptr::null_mut();
+        // SAFETY: Node-API invokes `construct` with valid `raw_env` and `info`.
+        let status = unsafe {
+            sys::napi_get_cb_info(
+                raw_env,
+                info,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut this,
+                ptr::null_mut(),
+            )
+        };
+        if status != sys::Status::napi_ok {
+            return Err(invalid("failed to construct native value"));
+        }
 
-    match Host::get(&env) {
-        Ok(host) if host.classes.take_constructing() => this,
-        _ => throw(
+        match Host::get(&env) {
+            Ok(host) if host.classes.take_constructing() => Ok(this),
+            _ => Err(invalid("native values cannot be constructed directly")),
+        }
+    }));
+    match result {
+        Ok(Ok(this)) => this,
+        Ok(Err(error)) => throw(&env, error),
+        Err(payload) => throw(
             &env,
-            invalid("native values cannot be constructed directly"),
+            napi::Error::new(
+                napi::Status::GenericFailure,
+                format!("native constructor panicked: {}", panic_message(&*payload)),
+            ),
         ),
     }
 }
 
 unsafe extern "C" fn finalize<T>(_env: sys::napi_env, data: *mut c_void, _hint: *mut c_void) {
-    // SAFETY: `data` came from `Box::into_raw(Box::new(value))` in `wrap::<T>`.
-    drop(unsafe { Box::from_raw(data.cast::<T>()) });
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `data` came from `Box::into_raw(Box::new(value))` in `wrap::<T>`.
+        drop(unsafe { Box::from_raw(data.cast::<T>()) });
+    }));
+    if let Err(payload) = result {
+        tracing::error!(
+            class = std::any::type_name::<T>(),
+            panic = %panic_message(&*payload),
+            "native finalizer panicked"
+        );
+    }
 }
 
-fn check(status: sys::napi_status) -> Result<()> {
+pub(crate) fn check(status: sys::napi_status) -> Result<()> {
     match status {
         sys::Status::napi_ok => Ok(()),
         status => Err(napi::Error::new(
             napi::Status::from(status),
             "Node-API call failed",
         )),
+    }
+}
+
+pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_owned()
     }
 }
 

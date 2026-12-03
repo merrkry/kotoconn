@@ -10,7 +10,7 @@ use crate::dns::{Request, Response};
 use crate::host::Host;
 use kotoconn_config as config;
 use napi::{
-    Env,
+    Env, JsValue, ValueType,
     bindgen_prelude::{Array, Unknown},
     sys,
 };
@@ -44,10 +44,72 @@ impl IntoJs for config::IpAddr {
 #[ts(type = "Cidr")]
 pub(crate) struct Cidr(pub ipnet::IpNet);
 
+/// Native payload wrapped inside a JS `Decision` instance.
+///
+/// DNS decisions keep their JS answer callback in the environment's private `WeakMap`
+/// until the `Decision` is returned from a route handler, avoiding a V8 <-> Rust
+/// reference cycle if the callback closes over the `Decision`.
+#[derive(Clone, TS)]
+#[ts(type = "Decision")]
+pub(crate) enum Decision {
+    ForwardTcp {
+        outbound: config::OutboundId,
+        to: config::Endpoint,
+    },
+    ForwardUdp {
+        outbound: config::OutboundId,
+    },
+    Dns,
+    Reject,
+}
+
+/// A JS function argument validated as a `DnsPolicy` without registering it yet.
+#[derive(TS)]
+#[ts(rename = "DnsPolicy", type = "DnsPolicy")]
+pub(crate) struct DnsPolicyFn(pub sys::napi_value);
+
+impl FromJs for DnsPolicyFn {
+    fn from_js(_: &Env, value: Unknown<'_>) -> Result<Self> {
+        if value.get_type()? != ValueType::Function {
+            return Err(invalid("expected a function"));
+        }
+        Ok(Self(value.raw()))
+    }
+}
+
+/// A freshly wrapped JS `Decision` value in the current handle scope.
+#[derive(TS)]
+#[ts(rename = "Decision", type = "Decision")]
+pub(crate) struct JsDecision(pub sys::napi_value);
+
+impl IntoJs for JsDecision {
+    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        // SAFETY: `self.0` was created in the current handle scope of `env`.
+        Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), self.0) })
+    }
+}
+
+impl FromJs for config::RouteDecision {
+    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        match unwrap_clone::<Decision>(env, value)? {
+            Decision::ForwardTcp { outbound, to } => {
+                Ok(config::RouteDecision::ForwardTcp { outbound, to })
+            }
+            Decision::ForwardUdp { outbound } => Ok(config::RouteDecision::ForwardUdp { outbound }),
+            Decision::Dns => {
+                let answer = Host::get(env)?.get_dns_decision(env, value)?;
+                let answer = config::DnsPolicy::from_js(env, answer)?;
+                Ok(config::RouteDecision::Dns { answer })
+            }
+            Decision::Reject => Ok(config::RouteDecision::Reject),
+        }
+    }
+}
+
 native_class!(InboundImpl(config::InboundImpl));
 native_class!(OutboundProtocol(config::OutboundProtocol));
 native_class!(HostNetwork(HostNetwork));
-native_class!(Decision(config::RouteDecision));
+native_class!(Decision(Decision));
 native_class!(DnsResult(config::DnsHandlerResult));
 
 native_class! {
@@ -345,7 +407,7 @@ native_classes! {
         config::Endpoint,
         Request,
         Response,
-        config::RouteDecision,
+        Decision,
         config::DnsHandlerResult,
         config::InboundImpl,
         config::OutboundProtocol,

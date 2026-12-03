@@ -344,3 +344,134 @@ async fn daemon_and_bindings_exports_match_declarations() {
     ))
     .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_handler_thenable_and_ready_throw_behave_consistently() {
+    // Synchronous handler, synchronous throw, custom thenable with single `.then` getter read,
+    // and clean `process.argv` (without internal IDs).
+    let (script, recorder) = load(&format!(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {{
+            if (process.argv.length !== 2 || !process.argv[1].endsWith('main.ts')) {{
+                throw Error(`unexpected argv: ${{JSON.stringify(process.argv)}}`);
+            }}
+            {}
+            await daemon.serve();
+        }}
+        "#,
+        with_resolver(
+            r#"name => {
+                if (name === 'sync') return [k.ip('192.0.2.10')];
+                if (name === 'throw') throw new Error('sync boom');
+                if (name === 'thenable') {
+                    let reads = 0;
+                    return {
+                        get then() {
+                            if (++reads > 1) throw new Error('then getter read twice');
+                            return (resolve) => resolve([k.ip('192.0.2.11')]);
+                        },
+                    };
+                }
+                return [];
+            }"#,
+        ),
+    ))
+    .await;
+    let handler = recorder.resolve_server();
+    assert_eq!(
+        script.resolve(&handler, "sync").await.unwrap(),
+        vec!["192.0.2.10".parse::<IpAddr>().unwrap()]
+    );
+    assert_eq!(
+        script.resolve(&handler, "thenable").await.unwrap(),
+        vec!["192.0.2.11".parse::<IpAddr>().unwrap()]
+    );
+    let err = script.resolve(&handler, "throw").await.unwrap_err();
+    assert!(err.to_string().contains("sync boom"), "{err}");
+
+    // Throwing synchronously right after `daemon.ready()` must fail startup rather than
+    // racing ahead to report ready.
+    let err = resources::start(&[(
+        "main.ts",
+        r#"
+        export default async function (daemon) {
+            daemon.ready();
+            throw new Error('startup throw after ready');
+        }
+        "#,
+    )])
+    .await
+    .err()
+    .expect("expected startup to fail");
+    assert!(
+        err.to_string().contains("startup throw after ready"),
+        "{err}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn route_dns_validates_argument_and_registers_handler_on_route_return() {
+    let (script, recorder) = load(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        export default async function (daemon) {
+            let rejected = false;
+            try { k.routeDns('not-a-function'); } catch (error) {
+                rejected = String(error).includes('expected a function');
+            }
+            if (!rejected) throw Error('routeDns accepted non-function');
+
+            // Unused self-referencing Decision (must remain valid without leaking handlers).
+            let unused;
+            unused = k.routeDns(() => { void unused; return k.drop(); });
+
+            // Reused self-referencing Decision returned across multiple route() calls.
+            let reused;
+            reused = k.routeDns((req) => {
+                void reused;
+                const wire = k.requestBytes(req);
+                wire[2] |= 0x80;
+                return k.respond(k.dnsResponse(wire));
+            });
+            await daemon.inbound({
+                implementation: k.httpInbound({ listen: { address: k.ip('127.0.0.1'), port: 0 } }),
+                udpIdleTimeout: { seconds: 1 },
+                route: () => reused,
+            });
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
+
+    let created = recorder.created();
+    let [(inbound_id, ResourceConfig::Inbound(inbound))] = created.as_slice() else {
+        panic!("expected one inbound: {created:?}");
+    };
+    let flow = SessionInfo {
+        inbound: InboundId(inbound_id.0),
+        source: "192.0.2.1:5353".parse().unwrap(),
+        protocol: TransportProtocol::Udp,
+        sniff: None,
+        destination: Endpoint::Ip {
+            address: "192.0.2.53".parse().unwrap(),
+            port: 53,
+        },
+    };
+    for _ in 0..2 {
+        let RouteDecision::Dns { answer } =
+            script.route(&inbound.route, flow.clone()).await.unwrap()
+        else {
+            panic!("expected RouteDecision::Dns");
+        };
+        let req = DnsRequest::new(
+            hickory_proto::op::Message::from_vec(&[0; 12]).unwrap(),
+            Default::default(),
+        );
+        let DnsHandlerResult::Response(resp) = script.dns(&answer, req, None).await.unwrap() else {
+            panic!("expected DNS response");
+        };
+        assert_eq!(resp.to_vec().unwrap()[2] & 0x80, 0x80);
+    }
+}

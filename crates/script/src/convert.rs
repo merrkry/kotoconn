@@ -324,11 +324,12 @@ macro_rules! js_object {
                 let object = $crate::convert::object(value)?;
                 Ok(Self {
                     $(
-                        $field: $crate::convert::property(
-                            env,
-                            &object,
-                            &$crate::convert::camel_case(stringify!($field)),
-                        )?
+                        $field: {
+                            static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                            let key =
+                                KEY.get_or_init(|| $crate::convert::camel_case(stringify!($field)));
+                            $crate::convert::property(env, &object, key)?
+                        }
                     ),*
                 })
             }
@@ -344,11 +345,15 @@ macro_rules! js_object {
                 let Self { $($field),* } = self;
                 #[allow(unused_mut)]
                 let mut object = napi::bindgen_prelude::Object::new(env)?;
-                $(napi::bindgen_prelude::JsObjectValue::set_named_property(
-                    &mut object,
-                    &$crate::convert::camel_case(stringify!($field)),
-                    $crate::convert::IntoJs::into_js($field, env)?,
-                )?;)*
+                $({
+                    static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                    let key = KEY.get_or_init(|| $crate::convert::camel_case(stringify!($field)));
+                    napi::bindgen_prelude::JsObjectValue::set_named_property(
+                        &mut object,
+                        key,
+                        $crate::convert::IntoJs::into_js($field, env)?,
+                    )?;
+                })*
                 napi::bindgen_prelude::ToNapiValue::into_unknown(object, env)
             }
         }

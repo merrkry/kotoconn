@@ -206,6 +206,9 @@ impl Script {
     ) -> Result<P::Output, Error> {
         let id = handler.handler_id();
         self.call(move |env, host, reply| {
+            if reply.is_closed() {
+                return;
+            }
             let input = match input.into_js(env) {
                 Ok(input) => input,
                 Err(error) => {
@@ -218,6 +221,9 @@ impl Script {
                 id,
                 input,
                 Box::new(move |env, result| {
+                    if reply.is_closed() {
+                        return;
+                    }
                     let output = result
                         .map_err(Error)
                         .and_then(|value| P::Output::from_js(env, value).map_err(Error::from));
