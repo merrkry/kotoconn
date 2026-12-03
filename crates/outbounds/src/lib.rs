@@ -17,8 +17,28 @@ pub use kotoconn_socks5 as socks5;
 use std::sync::Arc;
 pub use system::{System, SystemResolver};
 
+enum Target {
+    Direct(Arc<dyn Connector>),
+    Adapter(Arc<dyn OutboundAdapter>),
+}
+
+impl Target {
+    fn drain(&self) {
+        if let Self::Adapter(adapter) = self {
+            adapter.drain();
+        }
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        match self {
+            Self::Direct(carrier) => carrier.capabilities(),
+            Self::Adapter(adapter) => adapter.capabilities(),
+        }
+    }
+}
+
 pub struct Outbound {
-    adapter: Arc<dyn OutboundAdapter>,
+    target: Target,
     scope: Scope,
     tcp: Scope,
     udp: Scope,
@@ -26,7 +46,7 @@ pub struct Outbound {
 
 impl Outbound {
     pub fn drain(&self) {
-        self.adapter.drain();
+        self.target.drain();
     }
 
     /// Closing the returned outbound's scope also ends the protocol's own tasks,
@@ -43,17 +63,19 @@ impl Outbound {
         });
         let tcp = scope.child();
 
-        let adapter: Arc<dyn OutboundAdapter> = match config {
-            OutboundProtocol::Hysteria2(options) => Arc::new(hysteria2::Client::new(
-                ServerEndpoint {
-                    address: options.server.clone(),
-                    resolver,
-                },
-                carrier,
-                &options,
-            )?),
+        let target = match config {
+            OutboundProtocol::Hysteria2(options) => {
+                Target::Adapter(Arc::new(hysteria2::Client::new(
+                    ServerEndpoint {
+                        address: options.server.clone(),
+                        resolver,
+                    },
+                    carrier,
+                    &options,
+                )?))
+            }
             OutboundProtocol::AnyTls(options) => {
-                Arc::new(anytls::Client::new(&options, carrier, resolver)?)
+                Target::Adapter(Arc::new(anytls::Client::new(&options, carrier, resolver)?))
             }
             #[cfg(target_os = "linux")]
             OutboundProtocol::Naive(options) => {
@@ -78,42 +100,44 @@ impl Outbound {
                     closing.close();
                     Ok(())
                 })?;
-                Arc::new(client)
+                Target::Adapter(Arc::new(client))
             }
             #[cfg(not(target_os = "linux"))]
             OutboundProtocol::Naive(_) => {
                 anyhow::bail!("Naive outbound requires the Linux SagerNet Cronet runtime")
             }
-            OutboundProtocol::Http(options) => Arc::new(http::Client {
+            OutboundProtocol::Http(options) => Target::Adapter(Arc::new(http::Client {
                 endpoint: ServerEndpoint {
                     address: options.server,
                     resolver,
                 },
                 carrier,
-            }),
-            OutboundProtocol::Socks5(options) => Arc::new(socks5::Client {
+            })),
+            OutboundProtocol::Socks5(options) => Target::Adapter(Arc::new(socks5::Client {
                 endpoint: ServerEndpoint {
                     address: options.server,
                     resolver,
                 },
                 carrier,
-            }),
-            OutboundProtocol::Shadowsocks2022(options) => Arc::new(shadowsocks2022::Client::new(
-                ServerEndpoint {
-                    address: options.server,
-                    resolver,
-                },
-                carrier,
-                &options.password,
-            )?),
-            OutboundProtocol::Direct(_) => Arc::new(Direct(carrier)),
+            })),
+            OutboundProtocol::Shadowsocks2022(options) => {
+                Target::Adapter(Arc::new(shadowsocks2022::Client::new(
+                    ServerEndpoint {
+                        address: options.server,
+                        resolver,
+                    },
+                    carrier,
+                    &options.password,
+                )?))
+            }
+            OutboundProtocol::Direct(_) => Target::Direct(carrier),
         };
 
         Ok(Self {
             tcp,
             udp: scope.child(),
             scope,
-            adapter,
+            target,
         })
     }
 
@@ -133,7 +157,7 @@ impl Outbound {
 
 impl Connector for Outbound {
     fn capabilities(&self) -> Capabilities {
-        self.adapter.capabilities()
+        self.target.capabilities()
     }
 
     fn scope(&self) -> &Scope {
@@ -145,12 +169,24 @@ impl Connector for Outbound {
             self.capabilities()
                 .require_for(TransportProtocol::Tcp, &target)?;
             let scope = self.tcp.child().tracked_by(&caller);
-            let adapter = self.adapter.clone();
-            let connection_scope = scope.clone();
-            stream_task(
-                scope,
-                async move { adapter.tcp(target, connection_scope).await },
-            )
+            match &self.target {
+                Target::Direct(carrier) => {
+                    let stream = scope.run(carrier.tcp_scoped(target, scope.clone())).await?;
+                    if stream.scope().is_some_and(|lower| scope.same_scope(lower)) {
+                        Ok(stream)
+                    } else {
+                        stream_task(scope, async move { Ok(stream) })
+                    }
+                }
+                Target::Adapter(adapter) => {
+                    let adapter = adapter.clone();
+                    let connection_scope = scope.clone();
+                    stream_task(
+                        scope,
+                        async move { adapter.tcp(target, connection_scope).await },
+                    )
+                }
+            }
         })
     }
 
@@ -159,7 +195,12 @@ impl Connector for Outbound {
             self.capabilities()
                 .require_for(TransportProtocol::Udp, &target)?;
             let scope = self.udp.child().tracked_by(&caller);
-            let transport = scope.run(self.adapter.udp(target, scope.clone())).await?;
+            let transport = match &self.target {
+                Target::Direct(carrier) => {
+                    scope.run(carrier.udp_scoped(target, scope.clone())).await?
+                }
+                Target::Adapter(adapter) => scope.run(adapter.udp(target, scope.clone())).await?,
+            };
             follow_datagram(scope, transport.scope.clone())?;
             Ok(transport)
         })
@@ -174,9 +215,16 @@ impl Connector for Outbound {
             self.capabilities()
                 .require_for(TransportProtocol::Udp, &target)?;
             let scope = self.udp.child().tracked_by(&caller);
-            let transport = scope
-                .run(self.adapter.udp_native(target, scope.clone()))
-                .await?;
+            let transport = match &self.target {
+                Target::Direct(carrier) => {
+                    scope
+                        .run(carrier.udp_native_scoped(target, scope.clone()))
+                        .await?
+                }
+                Target::Adapter(adapter) => {
+                    scope.run(adapter.udp_native(target, scope.clone())).await?
+                }
+            };
             if let Some(transport) = &transport {
                 follow_datagram(scope, transport.scope.clone())?;
             }
@@ -186,6 +234,9 @@ impl Connector for Outbound {
 }
 
 fn follow_datagram(scope: Scope, lower: Scope) -> Result<()> {
+    if scope.same_scope(&lower) {
+        return Ok(());
+    }
     let close = lower.clone().close_on_drop();
     let control = scope.clone();
     scope.spawn(async move {
@@ -226,29 +277,5 @@ impl Connector for Owned {
         caller: Scope,
     ) -> BoxFuture<'_, Result<Option<NativeDatagram>>> {
         self.carrier.udp_native_scoped(target, caller)
-    }
-}
-
-struct Direct(Arc<dyn Connector>);
-
-impl OutboundAdapter for Direct {
-    fn capabilities(&self) -> Capabilities {
-        self.0.capabilities()
-    }
-
-    fn tcp(&self, target: Endpoint, scope: Scope) -> BoxFuture<'_, Result<BoxStream>> {
-        self.0.tcp_scoped(target, scope)
-    }
-
-    fn udp(&self, target: Endpoint, scope: Scope) -> BoxFuture<'_, Result<Datagram>> {
-        self.0.udp_scoped(target, scope)
-    }
-
-    fn udp_native(
-        &self,
-        target: Endpoint,
-        scope: Scope,
-    ) -> BoxFuture<'_, Result<Option<NativeDatagram>>> {
-        self.0.udp_native_scoped(target, scope)
     }
 }

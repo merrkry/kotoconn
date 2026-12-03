@@ -1590,7 +1590,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "fast-socks5",
  "futures-util",
  "kotoconn-config",
  "kotoconn-protocol",
@@ -1606,7 +1605,6 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
- "webpki-roots",
 ]
 
 [[package]]
@@ -1714,7 +1712,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "webpki-roots",
 ]
 
 [[package]]
@@ -1800,10 +1797,12 @@ dependencies = [
  "crossbeam-queue",
  "futures-util",
  "kotoconn-config",
+ "rustls",
  "rustls-pki-types",
  "tokio",
  "tokio-util",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]

@@ -181,24 +181,6 @@ impl PacketSend for Sender {
         send_vectors(&self.device, Some(&virtio), header, payload).await
     }
 
-    async fn send_tcp_gso(&mut self, packet: &[u8], segment_size: u16) -> io::Result<()> {
-        let header = tcp_gso_header(packet, segment_size)?;
-        let len = loop {
-            std::future::poll_fn(|cx| self.device.poll_writable(cx)).await?;
-            match self
-                .device
-                .try_send_vectored(&[IoSlice::new(&header), IoSlice::new(packet)])
-            {
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-                result => break result?,
-            }
-        };
-        if len != header.len() + packet.len() {
-            return Err(invalid("partial TUN GSO write"));
-        }
-        Ok(())
-    }
-
     async fn send_tcp_segments(
         &mut self,
         header: &[u8],

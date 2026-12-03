@@ -214,15 +214,20 @@ impl kotoconn_protocol::Stream for Stream {
     fn take_over<'a>(
         mut self: Pin<&'a mut Self>,
         peer: &mut Option<kotoconn_protocol::BoxStream>,
+        prefix: &mut Bytes,
     ) -> Option<futures_util::future::BoxFuture<'a, io::Result<(u64, u64)>>> {
-        if !self.head.is_empty() || self.read_eof || self.write_eof {
+        if self.read_eof || self.write_eof {
             return None;
         }
         let peer = peer.take()?;
+        let head = std::mem::take(&mut self.head);
         let (done, completion) = oneshot::channel();
-        self.shared
-            .attachment
-            .push(direct::Attachment { peer, done });
+        self.shared.attachment.push(direct::Attachment {
+            peer,
+            prefix: std::mem::take(prefix),
+            head,
+            done,
+        });
         self.shared.wake();
         let cancellation = direct::Cancellation {
             shared: self.shared.clone(),

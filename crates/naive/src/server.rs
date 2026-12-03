@@ -9,7 +9,7 @@ use futures_util::future::BoxFuture;
 use h2::{RecvStream, SendStream};
 use http::{Method, Response, StatusCode};
 use kotoconn_config::NaiveInboundConfig;
-use kotoconn_protocol::{self as p, BoundServer, BoxStream, ServerContext, pem};
+use kotoconn_protocol::{self as p, BoundServer, BoxStream, ServerContext, tls};
 use std::{
     io,
     net::SocketAddr,
@@ -22,7 +22,7 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpListener,
 };
-use tokio_rustls::{TlsAcceptor, rustls};
+use tokio_rustls::TlsAcceptor;
 use tokio_util::sync::CancellationToken;
 
 type Connection = h2::server::Connection<tokio_rustls::server::TlsStream<BoxStream>, Bytes>;
@@ -68,16 +68,7 @@ pub struct Server {
 
 impl Server {
     pub fn new(options: &NaiveInboundConfig) -> Result<Self> {
-        let certificates = pem::certificates(&options.certificate)?;
-        let key = pem::private_key(&options.private_key)?;
-
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()?
-        .with_no_client_auth()
-        .with_single_cert(certificates, key)?;
-        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let tls = tls::server_config(&options.certificate, &options.private_key, None, &[b"h2"])?;
 
         Ok(Self {
             tls: TlsAcceptor::from(Arc::new(tls)),
@@ -370,17 +361,7 @@ mod tests {
             private_key: certificate.signing_key.serialize_pem(),
         })
         .unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(certificate.cert.der().clone()).unwrap();
-
-        let mut client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-        client.alpn_protocols = vec![b"h2".to_vec()];
+        let client = tls::client_config(Some(&certificate.cert.pem()), None, &[b"h2"]).unwrap();
 
         (server.tls, TlsConnector::from(Arc::new(client)))
     }

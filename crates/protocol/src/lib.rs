@@ -10,7 +10,9 @@ pub mod queue;
 mod scoped;
 mod server;
 mod session;
-pub mod stream_buffer;
+pub mod socks5_addr;
+pub mod table;
+pub mod tls;
 
 pub use activity::Activity;
 use anyhow::{Result, bail};
@@ -23,7 +25,9 @@ pub use io::{
 };
 pub use kotoconn_config::{Endpoint, TransportProtocol};
 pub use packet_io::{BoxPacketIo, NativeDatagram, PacketIo, packet_io_task};
-pub use server::{BoundServer, InboundHandler, Server, ServerContext, accept, accept_loop};
+pub use server::{
+    BoundServer, InboundHandler, Server, ServerContext, accept, accept_loop, bind_tcp_udp,
+};
 pub use session::UdpSession;
 use std::{net::SocketAddr, sync::Arc};
 

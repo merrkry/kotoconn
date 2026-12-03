@@ -9,21 +9,31 @@ use tracing::Instrument;
 pub struct Scope {
     token: CancellationToken,
     trackers: Arc<Vec<TaskTracker>>,
+    /// Index in `trackers` where this scope's true cancellation ancestry begins.
+    /// Entries before it belong only to `tracked_by` callers.
+    ancestry_start: usize,
 }
 
-/// Owns the request to close a scope when dropped.
+/// Owns the request to close a scope when dropped, unless disarmed.
 #[must_use]
-pub struct CloseScope(Scope);
+pub struct CloseScope(Option<Scope>);
 
 impl CloseScope {
     pub fn is_closed(&self) -> bool {
-        self.0.is_closed()
+        self.0.as_ref().is_some_and(Scope::is_closed)
+    }
+
+    /// Release the guard without closing the scope.
+    pub fn disarm(mut self) {
+        self.0 = None;
     }
 }
 
 impl Drop for CloseScope {
     fn drop(&mut self) {
-        self.0.close();
+        if let Some(scope) = &self.0 {
+            scope.close();
+        }
     }
 }
 
@@ -46,6 +56,7 @@ impl Scope {
         Self {
             token: CancellationToken::new(),
             trackers: Arc::new(vec![tracker]),
+            ancestry_start: 0,
         }
     }
 
@@ -58,8 +69,10 @@ impl Scope {
         Self {
             token: self.token.child_token(),
             trackers: Arc::new(trackers),
+            ancestry_start: self.ancestry_start,
         }
     }
+
     /// Include this connection's work in the caller's completion notification.
     /// This does not change carrier cancellation ancestry or create a new owner.
     pub fn tracked_by(mut self, caller: &Scope) -> Self {
@@ -71,11 +84,33 @@ impl Scope {
                 .any(|existing| TaskTracker::ptr_eq(existing, tracker))
             {
                 trackers.insert(0, tracker.clone());
+                self.ancestry_start += 1;
             }
         }
 
         self.trackers = Arc::new(trackers);
         self
+    }
+
+    fn own_tracker(&self) -> &TaskTracker {
+        // SAFETY: new creates a tracker; child appends one and tracked_by only prepends.
+        debug_assert!(self.ancestry_start < self.trackers.len());
+        self.trackers.last().expect("scope tracker")
+    }
+
+    /// True when both handles belong to the same scope instance.
+    pub fn same_scope(&self, other: &Scope) -> bool {
+        TaskTracker::ptr_eq(self.own_tracker(), other.own_tracker())
+    }
+
+    /// True when `other` is a strict cancellation descendant of `self`, meaning
+    /// closing `self` cancels `other`, while closing `other` does not close `self`.
+    pub fn is_strict_ancestor_of(&self, other: &Scope) -> bool {
+        let own = self.own_tracker();
+        let ancestors = &other.trackers[other.ancestry_start..other.trackers.len() - 1];
+        ancestors
+            .iter()
+            .any(|tracker| TaskTracker::ptr_eq(tracker, own))
     }
 
     /// Request abort of this scope and its descendants; completion is separate.
@@ -84,7 +119,7 @@ impl Scope {
     }
 
     pub fn close_on_drop(self) -> CloseScope {
-        CloseScope(self)
+        CloseScope(Some(self))
     }
 
     pub fn is_closed(&self) -> bool {
@@ -97,9 +132,7 @@ impl Scope {
 
     /// Observe registered work releasing its resources after drain or abort.
     pub async fn wait(&self) {
-        // SAFETY: new creates a tracker; child adds one and tracked_by preserves it.
-        debug_assert!(!self.trackers.is_empty());
-        self.trackers.last().expect("scope tracker").wait().await;
+        self.own_tracker().wait().await;
     }
 
     pub async fn run<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
@@ -139,5 +172,46 @@ impl Scope {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_identity_and_strict_ancestry_exclude_tracked_by_callers() {
+        let root = Scope::new();
+        let child = root.child();
+        let grandchild = child.child();
+        let caller = Scope::new();
+        let tracked = grandchild.clone().tracked_by(&caller);
+
+        assert!(root.same_scope(&root));
+        assert!(grandchild.same_scope(&tracked));
+        assert!(!root.same_scope(&child));
+
+        assert!(!root.is_strict_ancestor_of(&root));
+        assert!(root.is_strict_ancestor_of(&child));
+        assert!(root.is_strict_ancestor_of(&grandchild));
+        assert!(root.is_strict_ancestor_of(&tracked));
+        assert!(child.is_strict_ancestor_of(&tracked));
+        assert!(!child.is_strict_ancestor_of(&root));
+        assert!(!caller.is_strict_ancestor_of(&tracked));
+
+        let unrelated = Scope::new().tracked_by(&root);
+        assert!(!root.is_strict_ancestor_of(&unrelated));
+    }
+
+    #[test]
+    fn close_scope_disarm_leaves_scope_open() {
+        let scope = Scope::new();
+        let guard = scope.clone().close_on_drop();
+        guard.disarm();
+        assert!(!scope.is_closed());
+
+        let guard = scope.clone().close_on_drop();
+        drop(guard);
+        assert!(scope.is_closed());
     }
 }

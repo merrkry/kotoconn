@@ -244,3 +244,75 @@ async fn rejected_options_leave_no_work_on_the_carrier() {
     };
     assert!(released, "rejected options left work on the carrier");
 }
+
+#[tokio::test]
+async fn direct_tcp_respects_single_and_nested_control_cancellation() {
+    use tokio::io::AsyncWriteExt;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = target(listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let mut accepted = Vec::new();
+        for _ in 0..2 {
+            let (socket, _) = listener.accept().await.unwrap();
+            accepted.push(socket);
+        }
+        accepted
+    });
+
+    let root = Scope::new();
+    let system = Arc::new(System::new(root.clone(), Default::default()).unwrap());
+    let middle = Arc::new(
+        Outbound::new(
+            OutboundProtocol::Direct(DirectOutboundConfig {}),
+            system,
+            Arc::new(SystemResolver),
+        )
+        .unwrap(),
+    );
+    let leaf = Outbound::new(
+        OutboundProtocol::Direct(DirectOutboundConfig {}),
+        middle.clone(),
+        Arc::new(SystemResolver),
+    )
+    .unwrap();
+
+    let caller = Scope::new();
+    let mut leaf_stream = leaf
+        .tcp_scoped(destination.clone(), caller.clone())
+        .await
+        .unwrap();
+    let mut sibling_stream = middle
+        .tcp_scoped(destination, caller.clone())
+        .await
+        .unwrap();
+    // Single-hop Direct(System) adopts its own TCP connection scope directly.
+    assert!(sibling_stream.scope().is_some_and(|scope| {
+        middle
+            .control(TransportProtocol::Tcp)
+            .is_strict_ancestor_of(scope)
+    }));
+
+    let mut peers = server.await.unwrap();
+    leaf_stream.write_all(b"leaf").await.unwrap();
+    let mut buf = [0u8; 4];
+    peers[0].read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"leaf");
+
+    // Closing leaf's TCP scope must revoke leaf's stream without affecting middle's sibling.
+    let leaf_tcp = leaf.control(TransportProtocol::Tcp);
+    leaf_tcp.close();
+    leaf_tcp.wait().await;
+    assert_eq!(peers[0].read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(leaf_stream.read(&mut [0]).await.unwrap(), 0);
+
+    sibling_stream.write_all(b"keep").await.unwrap();
+    peers[1].read_exact(&mut buf).await.unwrap();
+    assert_eq!(&buf, b"keep");
+    assert!(!middle.control(TransportProtocol::Tcp).is_closed());
+
+    drop(sibling_stream);
+    caller.wait().await;
+    root.close();
+    root.wait().await;
+}

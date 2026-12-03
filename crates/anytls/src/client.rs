@@ -137,27 +137,18 @@ impl Client {
 
     async fn open(&self, address: Bytes, scope: Scope) -> Result<BoxStream> {
         let work = scope.track()?;
-        let stream = scope
+        scope
             .run(async {
                 tokio::time::timeout(crate::HANDSHAKE_TIMEOUT, self.connect(address, work)).await?
             })
-            .await?;
-        stream_task(scope, async move { Ok(stream) })
+            .await
     }
 
     async fn new_session(&self) -> Result<Arc<Handle>> {
         let session_scope = self.scope.child();
         // Cancel a partially constructed transport if DNS, TLS, auth or the
         // caller fails before the session enters the pool.
-        struct Closing(Option<Scope>);
-        impl Drop for Closing {
-            fn drop(&mut self) {
-                if let Some(scope) = &self.0 {
-                    scope.close();
-                }
-            }
-        }
-        let mut closing = Closing(Some(session_scope.clone()));
+        let closing = session_scope.clone().close_on_drop();
         let transport = self
             .carrier
             .tcp_scoped(
@@ -196,7 +187,7 @@ impl Client {
                 );
             }
         }
-        closing.0 = None;
+        closing.disarm();
         Ok(handle)
     }
 }

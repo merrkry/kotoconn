@@ -114,29 +114,15 @@ pub trait PacketSend: Send {
         async { Err(io::ErrorKind::Unsupported.into()) }
     }
 
-    /// Write one TCP aggregate. Only called when tcp_gso returned true.
-    fn send_tcp_gso(
+    /// Header and payload vectors belong to a single GSO frame.
+    /// Only called when `tcp_gso` returned true.
+    fn send_tcp_segments(
         &mut self,
-        _packet: &[u8],
+        _header: &[u8],
+        _payload: &[Bytes],
         _segment_size: u16,
     ) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(io::ErrorKind::Unsupported.into()) }
-    }
-
-    /// Header and payload vectors belong to a single GSO frame.
-    fn send_tcp_segments(
-        &mut self,
-        header: &[u8],
-        payload: &[Bytes],
-        segment_size: u16,
-    ) -> impl Future<Output = io::Result<()>> + Send {
-        async move {
-            let mut packet = header.to_vec();
-            for part in payload {
-                packet.extend_from_slice(part);
-            }
-            self.send_tcp_gso(&packet, segment_size).await
-        }
     }
 
     /// Write one complete IP packet split across a header and payload slices

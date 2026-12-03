@@ -726,7 +726,7 @@ async fn cancelling_handoff_before_its_first_poll_revokes_the_socket() {
         let (mut peer, _) = listener.accept().await.unwrap();
         let mut socket: Option<kotoconn_protocol::BoxStream> = Some(Box::pin(socket));
         let completion = std::pin::Pin::new(&mut stream)
-            .take_over(&mut socket)
+            .take_over(&mut socket, &mut bytes::Bytes::new())
             .unwrap();
         drop(completion);
         assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
@@ -1287,7 +1287,7 @@ async fn tcp_direct_drains_pre_handoff_outgoing_and_empty_chunk_writes_succeed()
             incoming: Vec::new(),
         }));
         let completion = std::pin::Pin::new(&mut stream)
-            .take_over(&mut peer)
+            .take_over(&mut peer, &mut bytes::Bytes::new())
             .unwrap();
         let mut received = Vec::new();
         while let Some(reply) = replies.recv().await {
@@ -1320,6 +1320,103 @@ async fn tcp_direct_drains_pre_handoff_outgoing_and_empty_chunk_writes_succeed()
         }
         assert_eq!(received, b"before-after");
         assert_eq!(completion.await.unwrap(), (0, 5));
+        driver.abort();
+        let _ = driver.await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn direct_takeover_preserves_sniffed_prefix_and_unread_head_accounting() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut stream, packets, mut replies, driver, server_seq) = accepted(false).await;
+        let first_chunk: Vec<u8> = (0u8..64).collect();
+        packets
+            .send(segment(
+                flow(false),
+                101,
+                Some(server_seq),
+                TcpControl::None,
+                &first_chunk,
+            ))
+            .await
+            .unwrap();
+
+        // Simulate partial sniffing: 16 bytes become Prefix, 48 bytes stay in Stream::head.
+        let mut sniffed = [0u8; 16];
+        stream.read_exact(&mut sniffed).await.unwrap();
+        let mut prefixed =
+            kotoconn_protocol::prefix(bytes::Bytes::copy_from_slice(&sniffed), Box::pin(stream));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client_socket = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut peer_socket, _) = listener.accept().await.unwrap();
+        let mut peer: Option<kotoconn_protocol::BoxStream> = Some(Box::pin(client_socket));
+        let mut extra = bytes::Bytes::new();
+        let completion = prefixed
+            .as_mut()
+            .take_over(&mut peer, &mut extra)
+            .expect("prefixed TUN stream must accept direct takeover");
+        assert!(peer.is_none());
+        assert!(extra.is_empty());
+
+        let trailing: Vec<u8> = (64u8..96).collect();
+        packets
+            .send(segment(
+                flow(false),
+                101 + first_chunk.len() as i32,
+                Some(server_seq),
+                TcpControl::Fin,
+                &trailing,
+            ))
+            .await
+            .unwrap();
+
+        let peer_task = tokio::spawn(async move {
+            let mut uploaded = Vec::new();
+            peer_socket.read_to_end(&mut uploaded).await.unwrap();
+            peer_socket.write_all(b"reply").await.unwrap();
+            peer_socket.shutdown().await.unwrap();
+            uploaded
+        });
+
+        let mut downloaded = Vec::new();
+        let client_end = 101 + first_chunk.len() as i32 + trailing.len() as i32 + 1;
+        while let Some(reply) = replies.recv().await {
+            let bytes = match reply {
+                transmit::Transmit::Packet(bytes) => bytes,
+                _ => panic!("expected TCP packet"),
+            };
+            let decoded = decoded(&bytes);
+            let (_, repr) = decoded.tcp().unwrap();
+            downloaded.extend_from_slice(repr.payload);
+            let fin = repr.control == TcpControl::Fin;
+            let end = repr.seq_number + repr.payload.len() + usize::from(fin);
+            if !repr.payload.is_empty() || fin {
+                packets
+                    .send(segment(
+                        flow(false),
+                        client_end,
+                        Some(end.0),
+                        TcpControl::None,
+                        &[],
+                    ))
+                    .await
+                    .unwrap();
+            }
+            if fin {
+                break;
+            }
+        }
+
+        let uploaded = peer_task.await.unwrap();
+        let expected_upload: Vec<u8> = (0u8..96).collect();
+        assert_eq!(uploaded, expected_upload);
+        assert_eq!(downloaded, b"reply");
+        assert_eq!(completion.await.unwrap(), (96, 5));
         driver.abort();
         let _ = driver.await;
     })

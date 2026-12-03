@@ -1,8 +1,10 @@
 use crate::wire::{self, Fragment, Reassembly};
 use anyhow::{Result, ensure};
-use kotoconn_protocol::{CloseScope, Datagram, Packet, Scope, ServerContext, packet_pair, queue};
+use kotoconn_protocol::{
+    CloseScope, Datagram, Packet, Scope, ServerContext, packet_pair, queue, table::ExpiringTable,
+};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -25,53 +27,6 @@ pub struct Registration {
 struct Association {
     tx: queue::Sender<Packet>,
     close: CloseScope,
-    active: Instant,
-}
-
-/// One activity entry per association avoids scanning every association for each packet.
-#[derive(Default)]
-struct ServerAssociations {
-    entries: HashMap<u32, Association>,
-    activity: BTreeSet<(Instant, u32)>,
-}
-
-impl ServerAssociations {
-    fn insert(&mut self, id: u32, association: Association) {
-        self.remove(id);
-        self.activity.insert((association.active, id));
-        self.entries.insert(id, association);
-    }
-
-    fn remove(&mut self, id: u32) {
-        if let Some(association) = self.entries.remove(&id) {
-            let removed = self.activity.remove(&(association.active, id));
-            debug_assert!(removed);
-        }
-    }
-
-    fn touch(&mut self, id: u32) {
-        // SAFETY: Only the owner task touches an association after finding it in entries.
-        let association = self.entries.get_mut(&id).expect("active UDP association");
-        let removed = self.activity.remove(&(association.active, id));
-        debug_assert!(removed);
-        association.active = Instant::now();
-        self.activity.insert((association.active, id));
-    }
-
-    fn next_expiry(&self, retention: Duration) -> Option<Instant> {
-        self.activity.first().map(|(active, _)| *active + retention)
-    }
-
-    fn expire(&mut self, retention: Duration) {
-        let now = Instant::now();
-        while let Some(&(active, id)) = self.activity.first() {
-            if active + retention > now {
-                break;
-            }
-            self.remove(id);
-        }
-        debug_assert_eq!(self.entries.len(), self.activity.len());
-    }
 }
 
 struct Reply {
@@ -152,7 +107,6 @@ pub async fn client(
                 associations.insert(id, Association {
                     tx,
                     close: scope.close_on_drop(),
-                    active: Instant::now(),
                 });
                 let _ = registration.reply.send(Ok(user));
             }
@@ -216,7 +170,6 @@ fn associate(
     Ok(Association {
         tx,
         close: scope.close_on_drop(),
-        active: Instant::now(),
     })
 }
 
@@ -225,7 +178,7 @@ pub async fn server(
     context: ServerContext,
     authenticated: Arc<AtomicBool>,
 ) -> Result<()> {
-    let mut associations = ServerAssociations::default();
+    let mut associations = ExpiringTable::<u32, Association>::default();
     let (responses, mut replies) = queue::channel(queue::INITIAL_BYTES, |reply: &Reply| {
         reply.packet.payload.len()
     });
@@ -247,7 +200,7 @@ pub async fn server(
         tokio::select! {
             _ = context.stopping.cancelled() => return Ok(()),
             _ = expire => {
-                associations.expire(retention);
+                associations.expire(retention, Instant::now());
             }
             received = connection.read_datagram() => {
                 let bytes = received?;
@@ -260,14 +213,15 @@ pub async fn server(
                 let Ok(Some((id, packet))) = reassembly.receive(part) else {
                     continue;
                 };
+                let now = Instant::now();
 
-                if associations.entries.get(&id).is_some_and(|value| value.close.is_closed()) {
-                    associations.remove(id);
+                if associations.get(&id).is_some_and(|value| value.close.is_closed()) {
+                    associations.remove(&id);
                 }
-                if !associations.entries.contains_key(&id) {
-                    if associations.entries.len() >= MAX_SERVER_ASSOCIATIONS {
-                        associations.expire(retention);
-                        if associations.entries.len() >= MAX_SERVER_ASSOCIATIONS {
+                if !associations.contains_key(&id) {
+                    if associations.len() >= MAX_SERVER_ASSOCIATIONS {
+                        associations.expire(retention, now);
+                        if associations.len() >= MAX_SERVER_ASSOCIATIONS {
                             continue;
                         }
                     }
@@ -276,13 +230,13 @@ pub async fn server(
                     else {
                         return Ok(());
                     };
-                    associations.insert(id, association);
+                    associations.insert(id, association, now);
                 }
 
                 // SAFETY: The single owner inserted or found this ID immediately above.
-                let association = associations.entries.get(&id).expect("UDP association");
+                let association = associations.get(&id).expect("UDP association");
                 if association.tx.try_send(packet).is_ok() {
-                    associations.touch(id);
+                    associations.touch(&id, now);
                 }
             }
             reply = replies.recv() => {
@@ -295,9 +249,9 @@ pub async fn server(
                     continue;
                 }
 
-                if associations.entries.contains_key(&reply.session) {
+                if associations.contains_key(&reply.session) {
                     send(&connection, reply.session, &mut counter, &reply.packet)?;
-                    associations.touch(reply.session);
+                    associations.touch(&reply.session, Instant::now());
                 }
             }
         }
@@ -319,55 +273,4 @@ pub async fn register(
         })
         .await?;
     receive.await?
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn association() -> (Association, Scope) {
-        let scope = Scope::new();
-        let (tx, _) = queue::channel(1024, |packet: &Packet| packet.payload.len());
-        (
-            Association {
-                tx,
-                close: scope.clone().close_on_drop(),
-                active: Instant::now(),
-            },
-            scope,
-        )
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn expiry_tracks_refreshes_replacements_and_equal_deadlines() {
-        let retention = Duration::from_secs(10);
-        let mut associations = ServerAssociations::default();
-        let (first, first_scope) = association();
-        let (second, second_scope) = association();
-        associations.insert(1, first);
-        associations.insert(2, second);
-        let original = associations.next_expiry(retention).unwrap();
-
-        tokio::time::advance(Duration::from_secs(5)).await;
-        associations.touch(1);
-        assert_eq!(associations.next_expiry(retention), Some(original));
-        tokio::time::advance(Duration::from_secs(5)).await;
-        associations.expire(retention);
-        assert!(second_scope.is_closed());
-        assert!(!first_scope.is_closed());
-        assert_eq!(associations.entries.len(), 1);
-
-        let (replacement, replacement_scope) = association();
-        associations.insert(1, replacement);
-        assert!(first_scope.is_closed());
-        assert_eq!(associations.activity.len(), 1);
-        tokio::time::advance(Duration::from_secs(5)).await;
-        associations.expire(retention);
-        assert!(!replacement_scope.is_closed());
-        tokio::time::advance(Duration::from_secs(5)).await;
-        associations.expire(retention);
-        assert!(replacement_scope.is_closed());
-        assert!(associations.next_expiry(retention).is_none());
-        assert!(associations.entries.is_empty());
-    }
 }

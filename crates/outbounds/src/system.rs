@@ -68,6 +68,14 @@ impl System {
         tracing::debug!(%peer, "connected UDP socket");
         Ok(socket)
     }
+
+    fn connection_scope(&self, caller: Scope) -> Scope {
+        if self.scope.is_strict_ancestor_of(&caller) {
+            caller
+        } else {
+            self.scope.child().tracked_by(&caller)
+        }
+    }
 }
 
 impl Connector for System {
@@ -90,7 +98,7 @@ impl Connector for System {
             self.prepare(&socket)?;
             tracing::debug!(%address, "connecting TCP socket");
 
-            stream_task(self.scope.child().tracked_by(&caller), async move {
+            stream_task(self.connection_scope(caller), async move {
                 let stream = socket.connect(address).await?;
                 // Relayed request fragments must not wait for the peer's delayed ACK.
                 stream.set_nodelay(true)?;
@@ -102,7 +110,7 @@ impl Connector for System {
     fn udp_scoped(&self, target: Endpoint, caller: Scope) -> BoxFuture<'_, Result<Datagram>> {
         Box::pin(async move {
             let socket = self.udp_socket(&target).await?;
-            crate::native_udp::start(socket, target, self.scope.child().tracked_by(&caller))
+            crate::native_udp::start(socket, target, self.connection_scope(caller))
         })
     }
 
@@ -113,8 +121,7 @@ impl Connector for System {
     ) -> BoxFuture<'_, Result<Option<NativeDatagram>>> {
         Box::pin(async move {
             let socket = self.udp_socket(&target).await?;
-            crate::native_udp::open(socket, target, self.scope.child().tracked_by(&caller))
-                .map(Some)
+            crate::native_udp::open(socket, target, self.connection_scope(caller)).map(Some)
         })
     }
 }

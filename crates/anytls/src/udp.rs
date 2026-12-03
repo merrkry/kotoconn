@@ -109,17 +109,16 @@ async fn write_packet(
     let length = u16::try_from(packet.payload.len())?;
     buffer.clear();
     if !connected {
-        let addr = wire::address(&packet.target)?;
-        // SAFETY: fast-socks5 serializes every address with an initial family byte.
-        debug_assert!(!addr.is_empty());
-        let family = match addr[0] {
-            1 => 0,
-            4 => 1,
-            3 => 2,
+        let start = buffer.len();
+        kotoconn_protocol::socks5_addr::encode(&packet.target, buffer)?;
+        // SAFETY: socks5_addr::encode always writes the address family byte first.
+        debug_assert!(buffer.len() > start);
+        buffer[start] = match buffer[start] {
+            kotoconn_protocol::socks5_addr::IPV4 => 0,
+            kotoconn_protocol::socks5_addr::IPV6 => 1,
+            kotoconn_protocol::socks5_addr::DOMAIN => 2,
             _ => bail!("invalid SOCKS address family"),
         };
-        buffer.push(family);
-        buffer.extend_from_slice(&addr[1..]);
     }
     buffer.extend_from_slice(&length.to_be_bytes());
     buffer.extend_from_slice(&packet.payload);

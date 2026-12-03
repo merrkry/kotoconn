@@ -23,7 +23,6 @@ subtle.workspace = true
 tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
-webpki-roots.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

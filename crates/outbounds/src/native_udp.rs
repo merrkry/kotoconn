@@ -10,7 +10,7 @@ use std::{
 };
 #[cfg(target_os = "linux")]
 use tokio::io::Interest;
-use tokio::{net::UdpSocket, sync::oneshot};
+use tokio::net::UdpSocket;
 
 thread_local! {
     // Synchronous receive scratch is shared by sockets on this executor thread.
@@ -60,9 +60,8 @@ pub(super) fn open(
 
 pub(super) fn start(socket: UdpSocket, target: Endpoint, scope: Scope) -> anyhow::Result<Datagram> {
     let native = open(socket, target, scope.clone())?;
-    let (mut user, driver) = packet_pair(scope.clone());
-    let requests = user.offer_handoff();
-    scope.spawn(drive(native.io, driver, requests))?;
+    let (user, driver) = packet_pair(scope.clone());
+    scope.spawn(drive(native.io, driver))?;
     Ok(user)
 }
 
@@ -193,32 +192,17 @@ impl Native {
     }
 }
 
-async fn drive(
-    mut native: BoxPacketIo,
-    mut driver: Datagram,
-    mut requests: oneshot::Receiver<oneshot::Sender<Option<BoxPacketIo>>>,
-) -> anyhow::Result<()> {
+async fn drive(mut native: BoxPacketIo, mut driver: Datagram) -> anyhow::Result<()> {
     let mut pending = Vec::with_capacity(32);
     let mut received = Vec::with_capacity(32);
-    let mut used = false;
-    let mut requested = false;
     loop {
-        let handoff = poll_fn(|cx| {
-            if !requested && let Poll::Ready(request) = std::pin::Pin::new(&mut requests).poll(cx) {
-                requested = true;
-                if let Ok(reply) = request {
-                    if !used {
-                        return Poll::Ready(Ok(Some(reply)));
-                    }
-                    let _ = reply.send(None);
-                }
-            }
+        poll_fn(|cx| {
             if pending.is_empty() {
                 match driver.rx.poll_recv_many(cx, &mut pending, 32) {
                     Poll::Ready(0) => {
                         return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
                     }
-                    Poll::Ready(_) => used = true,
+                    Poll::Ready(_) => {}
                     Poll::Pending => {}
                 }
             }
@@ -255,20 +239,12 @@ async fn drive(
                 Poll::Pending => {}
             }
             if progress {
-                Poll::Ready(Ok(None))
+                Poll::Ready(Ok(()))
             } else {
                 Poll::Pending
             }
         })
         .await?;
-        if let Some(reply) = handoff {
-            // No outgoing batch was consumed. Queued inbound replies stay owned
-            // by the user's receiver and are drained before future native reads.
-            driver.disarm();
-            drop(driver);
-            let _ = reply.send(Some(native));
-            return Ok(());
-        }
         tokio::task::yield_now().await;
     }
 }
@@ -321,7 +297,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn transfer_keeps_queued_replies_before_native_replies_and_closes_idle_io() {
+    async fn native_packet_io_handles_empty_datagrams_and_closes_idle_io() {
         for address in ["127.0.0.1:0", "[::1]:0"] {
             tokio::time::timeout(std::time::Duration::from_secs(5), async {
                 let a = UdpSocket::bind(address).await.unwrap();
@@ -329,27 +305,14 @@ mod tests {
                 a.connect(b.local_addr().unwrap()).await.unwrap();
                 b.connect(a.local_addr().unwrap()).await.unwrap();
                 let scope = Scope::new();
-                let mut user = start(a, target(b.local_addr().unwrap()), scope.clone()).unwrap();
-                b.send(b"first").await.unwrap();
-                assert_eq!(user.rx.recv().await.unwrap().payload, b"first"[..]);
-                b.send(b"second").await.unwrap();
-                let mut native = user.take_native().await.unwrap().unwrap();
-                b.send(b"third").await.unwrap();
-                let mut received = Vec::new();
-                while received.len() < 2 {
-                    poll_fn(|cx| native.poll_recv(cx, &mut received))
-                        .await
-                        .unwrap();
-                }
-                assert_eq!(received[0].payload, b"second"[..]);
-                assert_eq!(received[1].payload, b"third"[..]);
-                assert_eq!(poll_fn(|cx| native.poll_send(cx, &[])).await.unwrap(), 0);
+                let mut native = open(a, target(b.local_addr().unwrap()), scope.clone()).unwrap();
+                assert_eq!(poll_fn(|cx| native.io.poll_send(cx, &[])).await.unwrap(), 0);
                 let empty = Packet {
                     target: target(b.local_addr().unwrap()),
                     payload: Vec::new().into(),
                 };
                 assert_eq!(
-                    poll_fn(|cx| native.poll_send(cx, std::slice::from_ref(&empty)))
+                    poll_fn(|cx| native.io.poll_send(cx, std::slice::from_ref(&empty)))
                         .await
                         .unwrap(),
                     1
@@ -358,7 +321,7 @@ mod tests {
                 scope.close();
                 scope.wait().await;
                 assert_eq!(
-                    poll_fn(|cx| native.poll_recv(cx, &mut received))
+                    poll_fn(|cx| native.io.poll_recv(cx, &mut Vec::new()))
                         .await
                         .unwrap(),
                     0
@@ -367,28 +330,5 @@ mod tests {
             .await
             .unwrap();
         }
-    }
-
-    #[tokio::test]
-    async fn transfer_declines_after_driver_consumes_application_data() {
-        let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        a.connect(b.local_addr().unwrap()).await.unwrap();
-        b.connect(a.local_addr().unwrap()).await.unwrap();
-        let scope = Scope::new();
-        let mut user = start(a, target(b.local_addr().unwrap()), scope.clone()).unwrap();
-        user.tx
-            .send(Packet {
-                target: target(b.local_addr().unwrap()),
-                payload: vec![1].into(),
-            })
-            .await
-            .unwrap();
-        b.recv(&mut [0; 16]).await.unwrap();
-        assert!(user.take_native().await.unwrap().is_none());
-        b.send(b"reply").await.unwrap();
-        assert_eq!(user.rx.recv().await.unwrap().payload, b"reply"[..]);
-        drop(user);
-        scope.wait().await;
     }
 }
