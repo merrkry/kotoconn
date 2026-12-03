@@ -16,17 +16,17 @@ SUITES = ("hysteria2", "hysteria2-salamander")
 def policy_options(kind: str, outbound: bool = False, obfuscated: bool = False):
     if kind != "hysteria2":
         return ""
-    values = {"password": PASSWORD}
+    values: dict[str, object] = {"password": PASSWORD}
     if outbound:
-        values.update(
-            serverName="hysteria.test",
-            caCertificate=(FIXTURES / "cert.pem").read_text(),
-        )
+        values["tls"] = {
+            "serverName": "hysteria.test",
+            "certificate": (FIXTURES / "cert.pem").read_text(),
+        }
     else:
-        values.update(
-            certificate=(FIXTURES / "cert.pem").read_text(),
-            privateKey=(FIXTURES / "key.pem").read_text(),
-        )
+        values["tls"] = {
+            "certificate": (FIXTURES / "cert.pem").read_text(),
+            "privateKey": (FIXTURES / "key.pem").read_text(),
+        }
     if obfuscated:
         values["obfsPassword"] = OBFS
     return ", " + ", ".join(

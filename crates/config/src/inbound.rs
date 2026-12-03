@@ -1,3 +1,4 @@
+mod anytls;
 mod direct;
 mod http;
 mod hysteria2;
@@ -10,6 +11,7 @@ use std::{num::NonZeroU64, time::Duration};
 
 use crate::RoutePolicy;
 
+pub use anytls::AnyTlsInboundConfig;
 pub use direct::DirectInboundConfig;
 pub use http::HttpInboundConfig;
 pub use hysteria2::Hysteria2InboundConfig;
@@ -39,7 +41,7 @@ pub struct InboundConfig {
 #[ts(type = "InboundImpl")]
 pub enum InboundImpl {
     Hysteria2(Hysteria2InboundConfig),
-    AnyTls(crate::AnyTlsInboundConfig),
+    AnyTls(AnyTlsInboundConfig),
     Shadowsocks2022(Shadowsocks2022InboundConfig),
     Socks5(Socks5InboundConfig),
     Http(HttpInboundConfig),

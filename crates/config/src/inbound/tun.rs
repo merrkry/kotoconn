@@ -13,5 +13,6 @@ pub struct TunAddress {
 pub struct TunInboundConfig {
     pub name: String,
     pub mtu: u16,
+    #[ts(type = "readonly TunAddress[]")]
     pub addresses: Vec<TunAddress>,
 }

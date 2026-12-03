@@ -6,10 +6,25 @@ use crate::{
 use kotoconn_config as config;
 use ts_rs::TS;
 
+/// Wraps a `type Name = Body;` declaration produced by `ts-rs` in `Readonly<Body>`
+/// so plain data and config types expose read-only top-level properties like native classes.
+fn readonly_type_decl(decl: &str) -> String {
+    let Some((lhs, rhs)) = decl.split_once(" = ") else {
+        return decl.to_owned();
+    };
+    let body = rhs.trim_end().trim_end_matches(';');
+    format!("{lhs} = Readonly<{body}>;")
+}
+
 pub(crate) fn declarations() -> String {
     let cfg = ts_rs::Config::default();
     let mut declarations = native::class_declarations(&cfg);
-    declarations.extend(data::object_declarations(&cfg));
+    declarations.extend(
+        data::object_declarations(&cfg)
+            .into_iter()
+            .map(|decl| readonly_type_decl(&decl)),
+    );
+    declarations.push(readonly_type_decl(&config::DnsUpstreamConfig::decl(&cfg)));
     declarations.extend(handler::policy_declarations(&cfg));
     declarations.extend([
         RecordType::decl(&cfg),
@@ -132,6 +147,11 @@ mod tests {
                 ts_fields, js_fields,
                 "field mismatch for {name} in:\n{decl}"
             );
+            let rendered = readonly_type_decl(&decl);
+            assert!(
+                rendered.contains(" = Readonly<{") && rendered.ends_with("}>;"),
+                "expected Readonly<...> wrapper for {name} in:\n{rendered}"
+            );
             if input_only {
                 assert!(
                     !decl.contains("| null"),
@@ -139,6 +159,14 @@ mod tests {
                 );
             }
         }
+        let generated = declarations();
+        assert!(
+            !generated.contains("Array<"),
+            "generated declarations must use readonly arrays:\n{generated}"
+        );
+        assert!(generated.contains(
+            "export type DnsUpstreamConfig = Readonly<{ \"protocol\": \"udp\", server: SocketAddr, } | { \"protocol\": \"tcp\", server: SocketAddr, }>;"
+        ));
     }
 
     #[test]

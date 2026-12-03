@@ -3,9 +3,8 @@
 pub struct Hysteria2OutboundConfig {
     pub server: crate::Endpoint,
     pub password: String,
-    /// TLS server name; defaults to the configured server's domain or IP.
-    pub server_name: Option<String>,
-    /// Additional trusted PEM CA certificates. Public roots remain enabled.
-    pub ca_certificate: Option<String>,
+    /// Optional TLS client overrides. Defaults to Mozilla roots and the server
+    /// address; `certificate` adds trust anchors alongside Mozilla roots.
+    pub tls: Option<crate::TlsClientConfig>,
     pub obfs_password: Option<String>,
 }

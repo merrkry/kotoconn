@@ -39,7 +39,6 @@ export function naiveServer(certificate: string, privateKey: string) {
     listen: { address: ip("0.0.0.0"), port: 443 },
     username: "user",
     password: "replace-with-your-password",
-    certificate,
-    privateKey,
+    tls: { certificate, privateKey },
   });
 }

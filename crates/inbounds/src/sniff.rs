@@ -25,6 +25,11 @@ pub async fn tcp(
     config: &SniffConfig,
     interruption: &Scope,
 ) -> io::Result<(BoxStream, Option<SniffResult>)> {
+    let try_tls = config.enables(SniffProtocol::Tls);
+    let try_http = config.enables(SniffProtocol::Http);
+    if !try_tls && !try_http {
+        return Ok((stream, None));
+    }
     let mut bytes = Vec::new();
     let mut acceptor = None;
     let mut fed = 0;
@@ -32,21 +37,30 @@ pub async fn tcp(
     let inspecting = async {
         let mut buffer = [0; 4096];
         loop {
-            let outcome = if bytes.first() == Some(&22) {
-                let acceptor = acceptor.get_or_insert_with(rustls::server::Acceptor::default);
-                tls::records(acceptor, &bytes[fed..])
-            } else {
-                http(&bytes)
-            };
-            fed = bytes.len();
+            if !bytes.is_empty() {
+                let outcome = if bytes[0] == 22 {
+                    if try_tls {
+                        let acceptor =
+                            acceptor.get_or_insert_with(rustls::server::Acceptor::default);
+                        tls::records(acceptor, &bytes[fed..])
+                    } else {
+                        Outcome::Unknown
+                    }
+                } else if try_http {
+                    http(&bytes)
+                } else {
+                    Outcome::Unknown
+                };
+                fed = bytes.len();
 
-            match outcome {
-                Outcome::Found(result) => return Ok::<_, io::Error>(Some(result)),
-                Outcome::Unknown => return Ok(None),
-                Outcome::NeedMore => {}
-            }
-            if bytes.len() == MAX_BYTES {
-                return Ok(None);
+                match outcome {
+                    Outcome::Found(result) => return Ok::<_, io::Error>(Some(result)),
+                    Outcome::Unknown => return Ok(None),
+                    Outcome::NeedMore => {}
+                }
+                if bytes.len() == MAX_BYTES {
+                    return Ok(None);
+                }
             }
 
             let remaining = (MAX_BYTES - bytes.len()).min(buffer.len());
@@ -75,6 +89,9 @@ pub async fn udp(
     config: &SniffConfig,
     interruption: &Scope,
 ) -> Option<SniffResult> {
+    if !config.enables(SniffProtocol::Quic) {
+        return None;
+    }
     let mut packets = Vec::new();
     let mut bytes = 0;
     let mut quic = quic::Inspector::default();

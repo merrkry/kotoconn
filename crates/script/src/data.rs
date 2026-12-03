@@ -1,6 +1,6 @@
 //! Plain JS option and data object bindings for `kotoconn-config` types and script-only options.
 
-use crate::convert::{Bytes, FromJs, Result, invalid, js_object, js_string_enum};
+use crate::convert::{Bytes, FromJs, Result, invalid, js_object, js_string_enum, within};
 use crate::native::HostNetwork;
 use kotoconn_config as config;
 use napi::{Env, bindgen_prelude::Unknown};
@@ -26,6 +26,22 @@ impl FromJs for config::OutboundVia {
         HostNetwork::from_js(env, value)
             .map(|network| Self::Host(network.0))
             .map_err(|_| invalid("expected an outbound or host network"))
+    }
+}
+
+impl FromJs for config::DnsUpstreamConfig {
+    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        let object = crate::convert::object(value)?;
+        let protocol: String = crate::convert::property(env, &object, "protocol")?;
+        match protocol.as_str() {
+            "udp" => Ok(Self::Udp {
+                server: crate::convert::property(env, &object, "server")?,
+            }),
+            "tcp" => Ok(Self::Tcp {
+                server: crate::convert::property(env, &object, "server")?,
+            }),
+            _ => Err(within("protocol", invalid("expected one of: udp tcp"))),
+        }
     }
 }
 
@@ -117,11 +133,10 @@ js_objects! {
     (into; ProbeResult { latency, response }),
     (from; DrainOptions { timeout }),
     (from; ProbeOptions { target, request, length, timeout }),
-    (from; config::SniffConfig { timeout }),
+    (from; config::SniffConfig { timeout, protocols }),
     (from; config::OutboundConfig { label, via, resolve_server, protocol }),
     (from; config::HostNetworkConfig { mark, interface }),
     (from; config::InboundConfig { label, route, sniff, udp_idle_timeout, implementation }),
-    (from; config::DnsUpstreamConfig { protocol, server }),
     (from; config::DnsServiceConfig { label, upstream, outbound, cache_capacity, timeout }),
     (from; config::DnsListenerConfig { label, listen, protocols, answer }),
     (from; config::DirectInboundConfig { listen, target }),
@@ -133,12 +148,12 @@ js_objects! {
     (from; config::Shadowsocks2022InboundConfig { listen, password }),
     (from; config::HttpOutboundConfig { server }),
     (from; config::Shadowsocks2022OutboundConfig { server, password }),
-    (from; config::Hysteria2InboundConfig { listen, password, certificate, private_key, obfs_password }),
-    (from; config::Hysteria2OutboundConfig { server, password, server_name, ca_certificate, obfs_password }),
+    (from; config::Hysteria2InboundConfig { listen, password, tls, obfs_password }),
+    (from; config::Hysteria2OutboundConfig { server, password, tls, obfs_password }),
     (from; config::TlsClientConfig { server_name, certificate }),
     (from; config::TlsServerConfig { certificate, private_key }),
     (from; config::AnyTlsInboundConfig { listen, password, tls, padding_scheme }),
     (from; config::AnyTlsOutboundConfig { server, password, tls, idle_session_timeout }),
-    (from; config::NaiveOutboundConfig { server, username, password, server_name, certificate, quic }),
-    (from; config::NaiveInboundConfig { listen, username, password, certificate, private_key }),
+    (from; config::NaiveOutboundConfig { server, username, password, tls, quic }),
+    (from; config::NaiveInboundConfig { listen, username, password, tls }),
 }

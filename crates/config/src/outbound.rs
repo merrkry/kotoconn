@@ -1,3 +1,4 @@
+mod anytls;
 mod direct;
 mod http;
 mod hysteria2;
@@ -8,6 +9,7 @@ mod socks5;
 use crate::ResolvePolicy;
 use std::num::NonZeroU64;
 
+pub use anytls::AnyTlsOutboundConfig;
 pub use direct::DirectOutboundConfig;
 pub use http::HttpOutboundConfig;
 pub use hysteria2::Hysteria2OutboundConfig;
@@ -54,7 +56,7 @@ pub struct HostNetworkConfig {
 #[ts(type = "OutboundProtocol")]
 pub enum OutboundProtocol {
     Hysteria2(Hysteria2OutboundConfig),
-    AnyTls(crate::AnyTlsOutboundConfig),
+    AnyTls(AnyTlsOutboundConfig),
     Shadowsocks2022(Shadowsocks2022OutboundConfig),
     Http(HttpOutboundConfig),
     Naive(NaiveOutboundConfig),

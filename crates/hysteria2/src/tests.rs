@@ -2,7 +2,9 @@ use crate::{Server, stream, tls, wire};
 use anyhow::Result;
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
-use kotoconn_config::{Hysteria2InboundConfig, Hysteria2OutboundConfig};
+use kotoconn_config::{
+    Hysteria2InboundConfig, Hysteria2OutboundConfig, TlsClientConfig, TlsServerConfig,
+};
 use kotoconn_protocol::{self as p, BoundServer, Endpoint, Scope, Server as _, ServerContext};
 use std::{
     sync::{
@@ -61,8 +63,10 @@ async fn http3_authentication_gates_proxying_and_stalled_streams_do_not_block_ad
         let server = Server::new(&Hysteria2InboundConfig {
             listen: "127.0.0.1:0".parse()?,
             password: "secret".into(),
-            certificate: certificate.cert.pem(),
-            private_key: certificate.signing_key.serialize_pem(),
+            tls: TlsServerConfig {
+                certificate: certificate.cert.pem(),
+                private_key: certificate.signing_key.serialize_pem(),
+            },
             obfs_password: None,
         })?;
         let scope = Scope::new();
@@ -83,8 +87,10 @@ async fn http3_authentication_gates_proxying_and_stalled_streams_do_not_block_ad
         endpoint.set_default_client_config(tls::client(&Hysteria2OutboundConfig {
             server: p::target(local_addr),
             password: "secret".into(),
-            server_name: Some("localhost".into()),
-            ca_certificate: Some(certificate.cert.pem()),
+            tls: Some(TlsClientConfig {
+                server_name: Some("localhost".into()),
+                certificate: Some(certificate.cert.pem()),
+            }),
             obfs_password: None,
         })?);
         let connection = endpoint.connect(local_addr, "localhost")?.await?;
@@ -165,8 +171,10 @@ async fn early_auth_response_accepts_only_success_with_a_clean_request_stop() ->
                 tls::server(&Hysteria2InboundConfig {
                     listen: "127.0.0.1:0".parse()?,
                     password: "secret".into(),
-                    certificate: certificate.cert.pem(),
-                    private_key: certificate.signing_key.serialize_pem(),
+                    tls: TlsServerConfig {
+                        certificate: certificate.cert.pem(),
+                        private_key: certificate.signing_key.serialize_pem(),
+                    },
                     obfs_password: None,
                 })?,
                 "127.0.0.1:0".parse()?,
@@ -192,8 +200,10 @@ async fn early_auth_response_accepts_only_success_with_a_clean_request_stop() ->
             endpoint.set_default_client_config(tls::client(&Hysteria2OutboundConfig {
                 server: p::target(address),
                 password: "secret".into(),
-                server_name: Some("localhost".into()),
-                ca_certificate: Some(certificate.cert.pem()),
+                tls: Some(TlsClientConfig {
+                    server_name: Some("localhost".into()),
+                    certificate: Some(certificate.cert.pem()),
+                }),
                 obfs_password: None,
             })?);
             let connection = endpoint.connect(address, "localhost")?.await?;

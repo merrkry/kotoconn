@@ -16,6 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type {
   Daemon,
   DnsPolicy,
+  DnsServiceRef,
   DnsUpstreamConfig,
   DrainOptions,
   Endpoint,
@@ -135,6 +136,8 @@ export interface DnsServiceOptions {
 
 /** A native DNS service; disposing drains its queries and releases cached state. */
 export interface DnsService extends Resource {
+  readonly ref: DnsServiceRef;
+  equals(other: DnsService | DnsServiceRef): boolean;
   readonly query: DnsQuery;
   readonly handler: DnsPolicy;
   /** Resolves a host name through this service; usable directly as a resolve handler. */
@@ -163,12 +166,15 @@ export async function dnsService(daemon: Daemon, options: DnsServiceOptions): Pr
   const resolve = dnsResolver(query);
 
   return Object.freeze({
+    ref: service,
     get id() {
       return service.id;
     },
     get label() {
       return service.label;
     },
+    equals: (other: DnsService | DnsServiceRef) =>
+      service.equals("ref" in other ? other.ref : other),
     query,
     handler,
     resolve,

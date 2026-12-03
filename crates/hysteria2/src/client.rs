@@ -62,8 +62,9 @@ impl Client {
         carrier.capabilities().require(Capabilities::UDP)?;
         let tls = tls::client(options)?;
         let server_name = options
-            .server_name
-            .clone()
+            .tls
+            .as_ref()
+            .and_then(|tls| tls.server_name.clone())
             .unwrap_or_else(|| match &endpoint.address {
                 Endpoint::Domain { name, .. } => name.clone(),
                 Endpoint::Ip { address, .. } => address.to_string(),

@@ -81,7 +81,7 @@ impl Client {
         resolver: Arc<dyn Resolver>,
     ) -> Result<Self> {
         tokio::runtime::Handle::try_current().context("AnyTLS client requires a Tokio runtime")?;
-        let (connector, name) = tls::client(&options.tls, &options.server)?;
+        let (connector, name) = tls::client(options.tls.as_ref(), &options.server)?;
         let idle_timeout = options
             .idle_session_timeout
             .unwrap_or(Duration::from_secs(60));

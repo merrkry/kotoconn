@@ -10,11 +10,31 @@ pub use hickory_proto::op::{DnsRequest, DnsResponse};
 pub struct DnsServiceId(pub NonZeroU64);
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
-#[ts(rename_all = "camelCase")]
-pub struct DnsUpstreamConfig {
-    pub protocol: TransportProtocol,
-    #[ts(type = "SocketAddr")]
-    pub server: SocketAddr,
+#[ts(tag = "protocol", rename_all = "lowercase")]
+pub enum DnsUpstreamConfig {
+    Udp {
+        #[ts(type = "SocketAddr")]
+        server: SocketAddr,
+    },
+    Tcp {
+        #[ts(type = "SocketAddr")]
+        server: SocketAddr,
+    },
+}
+
+impl DnsUpstreamConfig {
+    pub fn protocol(&self) -> TransportProtocol {
+        match self {
+            Self::Udp { .. } => TransportProtocol::Udp,
+            Self::Tcp { .. } => TransportProtocol::Tcp,
+        }
+    }
+
+    pub fn server(&self) -> SocketAddr {
+        match self {
+            Self::Udp { server } | Self::Tcp { server } => *server,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, ts_rs::TS)]
@@ -37,6 +57,7 @@ pub struct DnsListenerConfig {
     pub label: Option<String>,
     #[ts(type = "SocketAddr")]
     pub listen: SocketAddr,
+    #[ts(type = "readonly TransportProtocol[]")]
     pub protocols: Vec<TransportProtocol>,
     pub answer: DnsPolicy,
 }

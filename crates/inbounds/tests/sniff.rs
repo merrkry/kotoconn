@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 fn config() -> SniffConfig {
     SniffConfig {
         timeout: Duration::from_millis(300),
+        protocols: None,
     }
 }
 
@@ -365,4 +366,78 @@ async fn udp_unknown_corrupt_and_incomplete_payloads_remain_unchanged() {
         assert_eq!(replayed.target, destination);
         assert_eq!(replayed.payload.as_ref(), payload);
     }
+}
+
+#[tokio::test]
+async fn protocol_filter_skips_disabled_protocols_and_replays_bytes() {
+    let http_payload = b"GET / HTTP/1.1\r\nHost: sniff.example\r\n\r\n".to_vec();
+    let tls_payload = tls_hello(true);
+
+    // TLS-only skips HTTP and replays its bytes unchanged.
+    let tls_only = SniffConfig {
+        timeout: Duration::from_millis(300),
+        protocols: Some(vec![SniffProtocol::Tls]),
+    };
+    let (mut peer, stream) = tokio::io::duplex(256);
+    peer.write_all(&http_payload).await.unwrap();
+    peer.shutdown().await.unwrap();
+    let (mut stream, result) = sniff::tcp(Box::pin(stream), &tls_only, &Scope::new())
+        .await
+        .unwrap();
+    assert_eq!(result, None);
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, http_payload);
+
+    // HTTP-only skips TLS and replays its bytes unchanged.
+    let http_only = SniffConfig {
+        timeout: Duration::from_millis(300),
+        protocols: Some(vec![SniffProtocol::Http]),
+    };
+    let (mut peer, stream) = tokio::io::duplex(4096);
+    peer.write_all(&tls_payload).await.unwrap();
+    peer.shutdown().await.unwrap();
+    let (mut stream, result) = sniff::tcp(Box::pin(stream), &http_only, &Scope::new())
+        .await
+        .unwrap();
+    assert_eq!(result, None);
+    let mut received = Vec::new();
+    stream.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, tls_payload);
+
+    // QUIC-only returns immediately on TCP without waiting for peer data.
+    let quic_only = SniffConfig {
+        timeout: Duration::from_secs(60),
+        protocols: Some(vec![SniffProtocol::Quic]),
+    };
+    let (_peer, stream) = tokio::io::duplex(64);
+    let (_, result) = futures_util::FutureExt::now_or_never(sniff::tcp(
+        Box::pin(stream),
+        &quic_only,
+        &Scope::new(),
+    ))
+    .expect("QUIC-only sniff::tcp must complete on its first poll")
+    .unwrap();
+    assert_eq!(result, None);
+
+    // Non-QUIC config returns immediately on UDP without consuming packets.
+    let hello = quic_hello(Version::V1);
+    let packet = initial(Version::V1, 0, 0, &hello);
+    let destination = target("127.0.0.1:443".parse().unwrap());
+    let (sender, mut receiver) =
+        queue::channel(queue::INITIAL_BYTES, |packet: &Packet| packet.payload.len());
+    sender
+        .send(Packet {
+            target: destination.clone(),
+            payload: packet.clone().into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        sniff::udp(&mut receiver, &tls_only, &Scope::new()).await,
+        None
+    );
+    let replayed = receiver.try_recv().unwrap();
+    assert_eq!(replayed.target, destination);
+    assert_eq!(replayed.payload.as_ref(), packet);
 }

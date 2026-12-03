@@ -2,7 +2,7 @@
 
 use anyhow::{Result, bail};
 use futures_util::future::{BoxFuture, try_join_all};
-use kotoconn_config::{NaiveInboundConfig, NaiveOutboundConfig};
+use kotoconn_config::{NaiveInboundConfig, NaiveOutboundConfig, TlsClientConfig, TlsServerConfig};
 use kotoconn_naive::{Client, Server};
 use kotoconn_protocol::{self as p, OutboundAdapter as _, Server as _, *};
 use std::{
@@ -119,8 +119,10 @@ impl Fixture {
             listen: "127.0.0.1:0".parse()?,
             username: "user".into(),
             password: "secret".into(),
-            certificate: cert.cert.pem(),
-            private_key: cert.signing_key.serialize_pem(),
+            tls: TlsServerConfig {
+                certificate: cert.cert.pem(),
+                private_key: cert.signing_key.serialize_pem(),
+            },
         })?;
         let bound = server
             .bind(
@@ -152,8 +154,10 @@ impl Fixture {
             server,
             username: "user".into(),
             password: "secret".into(),
-            server_name: Some("proxy.test".into()),
-            certificate: Some(cert.cert.pem()),
+            tls: Some(TlsClientConfig {
+                server_name: Some("proxy.test".into()),
+                certificate: Some(cert.cert.pem()),
+            }),
             quic: None,
         };
         Ok(Self {
@@ -277,8 +281,13 @@ async fn authentication_trust_hostname_and_capabilities_fail_closed() -> Result<
             let mut fixture = Fixture::new().await?;
             match failure {
                 "password" => fixture.options.password = "wrong".into(),
-                "certificate" => fixture.options.certificate = Some(certificate()?.cert.pem()),
-                "hostname" => fixture.options.server_name = Some("other.test".into()),
+                "certificate" => {
+                    fixture.options.tls.as_mut().unwrap().certificate =
+                        Some(certificate()?.cert.pem());
+                }
+                "hostname" => {
+                    fixture.options.tls.as_mut().unwrap().server_name = Some("other.test".into());
+                }
                 "quic" => fixture.options.quic = Some(true),
                 _ => unreachable!(),
             }
@@ -342,7 +351,15 @@ async fn ordinary_h2_clients_negotiate_unpadded_streams_and_authenticate_each_re
         let mut fixture = Fixture::new().await?;
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from_pem_slice(
-            fixture.options.certificate.as_ref().unwrap().as_bytes(),
+            fixture
+                .options
+                .tls
+                .as_ref()
+                .unwrap()
+                .certificate
+                .as_ref()
+                .unwrap()
+                .as_bytes(),
         )?)?;
         let mut tls = rustls::ClientConfig::builder()
             .with_root_certificates(roots)
@@ -454,7 +471,7 @@ async fn native_client_obeys_a_proxy_response_without_padding() -> Result<()> {
         });
         fixture.options.server = target(address);
         fixture.endpoint.address = target(address);
-        fixture.options.certificate = Some(cert.cert.pem());
+        fixture.options.tls.as_mut().unwrap().certificate = Some(cert.cert.pem());
         let client = fixture.client()?;
         roundtrip(&client, fixture.pool.child(), 128).await?;
         fixture.stop().await;

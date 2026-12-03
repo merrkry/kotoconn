@@ -93,17 +93,13 @@ fn outbounds() -> [OutboundProtocol; 5] {
         OutboundProtocol::AnyTls(AnyTlsOutboundConfig {
             server: server(),
             password: KEY.into(),
-            tls: TlsClientConfig {
-                server_name: None,
-                certificate: None,
-            },
+            tls: None,
             idle_session_timeout: None,
         }),
         OutboundProtocol::Hysteria2(Hysteria2OutboundConfig {
             server: server(),
             password: KEY.into(),
-            server_name: None,
-            ca_certificate: None,
+            tls: None,
             obfs_password: None,
         }),
     ]
@@ -228,8 +224,7 @@ async fn rejected_options_leave_no_work_on_the_carrier() {
             server: target("127.0.0.1:443".parse().unwrap()),
             username: String::new(),
             password: "password".into(),
-            server_name: None,
-            certificate: None,
+            tls: None,
             quic: None,
         }),
         Arc::new(System::new(scope.clone(), Default::default()).unwrap()),

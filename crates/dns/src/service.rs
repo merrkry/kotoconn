@@ -59,14 +59,14 @@ impl Service {
     ) -> Result<Self> {
         ensure!(!config.timeout.is_zero(), "DNS timeout must be positive");
         ensure!(
-            config.upstream.server.port() != 0,
+            config.upstream.server().port() != 0,
             "DNS upstream port must be positive"
         );
         let capabilities = carrier.capabilities();
-        let server = target(config.upstream.server);
-        capabilities.require_for(config.upstream.protocol, &server)?;
+        let server = target(config.upstream.server());
+        capabilities.require_for(config.upstream.protocol(), &server)?;
         // Without TCP, a truncated answer reaches the client, which can retry over TCP itself.
-        let tcp_fallback = config.upstream.protocol == TransportProtocol::Udp
+        let tcp_fallback = config.upstream.protocol() == TransportProtocol::Udp
             && capabilities
                 .require_for(TransportProtocol::Tcp, &server)
                 .is_ok();
@@ -119,7 +119,7 @@ impl Service {
             .checked_add(self.config.timeout)
             .context("DNS timeout is out of range")?;
         let mut response = self
-            .exchange(request.clone(), self.config.upstream.protocol, deadline)
+            .exchange(request.clone(), self.config.upstream.protocol(), deadline)
             .await?;
         if response.metadata.truncation && self.tcp_fallback {
             response = self
@@ -156,7 +156,7 @@ impl Service {
                 scope: conn_scope,
                 finished: CancellationToken::new(),
             };
-            let exchange = UdpClientStream::builder(self.config.upstream.server, runtime)
+            let exchange = UdpClientStream::builder(self.config.upstream.server(), runtime)
                 .with_timeout(Some(self.config.timeout))
                 .exchange();
             return match tokio::time::timeout_at(deadline, exchange.send(request).next()).await {
@@ -230,7 +230,7 @@ impl Service {
                         result: rx.clone(),
                     };
                     let slot = self.tcp_connection.clone();
-                    let server = self.config.upstream.server;
+                    let server = self.config.upstream.server();
                     let timeout = self.config.timeout;
                     let carrier = self.runtime.carrier.clone();
                     let parent_scope = self.runtime.scope.clone();
@@ -402,8 +402,7 @@ mod tests {
         let service = Arc::new(Service::new(
             DnsServiceConfig {
                 label: None,
-                upstream: DnsUpstreamConfig {
-                    protocol: TransportProtocol::Tcp,
+                upstream: DnsUpstreamConfig::Tcp {
                     server: "127.0.0.1:53".parse()?,
                 },
                 outbound: kotoconn_config::OutboundId(std::num::NonZeroU64::MIN),

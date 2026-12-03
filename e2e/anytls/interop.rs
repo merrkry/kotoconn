@@ -15,7 +15,14 @@ fn certificates(fixture: &Fixture) -> Result<tempfile::TempDir> {
     let directory = tempfile::tempdir()?;
     std::fs::write(
         directory.path().join("cert.pem"),
-        fixture.options.tls.certificate.as_ref().unwrap(),
+        fixture
+            .options
+            .tls
+            .as_ref()
+            .unwrap()
+            .certificate
+            .as_ref()
+            .unwrap(),
     )?;
     std::fs::write(directory.path().join("key.pem"), &fixture.private_key)?;
     Ok(directory)
@@ -39,7 +46,7 @@ async fn rust_client_interoperates_with_official_go_server() -> Result<()> {
             .expect("Go server address")
             .parse()?;
         fixture.options.server = target(address);
-        fixture.options.tls.server_name = Some("localhost".into());
+        fixture.options.tls.as_mut().unwrap().server_name = Some("localhost".into());
         let client = fixture.client()?;
 
         for _ in 0..3 {

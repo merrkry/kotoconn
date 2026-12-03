@@ -154,7 +154,7 @@ impl Script {
     pub async fn resolve(&self, handler: &ResolvePolicy, name: &str) -> Result<Vec<IpAddr>, Error> {
         self.call_policy(handler, name.to_owned())
             .await
-            .map(|ips| ips.into_iter().map(|ip| ip.0).collect())
+            .map(|ips| ips.0.into_iter().map(|ip| ip.0).collect())
     }
 
     pub async fn dns(
