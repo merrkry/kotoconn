@@ -9,7 +9,9 @@ use crate::dns::{RecordType, Request, Response};
 use crate::executor::{Deferred, Executor};
 use crate::handler::Callback;
 use crate::log::LogLevel;
-use crate::native::{Cidr, Decision, DnsPolicyFn, HostNetwork, IpAddr, JsDecision, ResourceHandle};
+use crate::native::{
+    Cidr, Decision, DnsPolicyFn, HostNetwork, IpAddr, JsDecision, ResourceHandle, ResourceIdKind,
+};
 use kotoconn_config as config;
 use napi::{
     Env, JsValue, ValueType,
@@ -308,15 +310,19 @@ impl Host {
             .call(decision)
     }
 
-    fn create<T: IntoJs + 'static>(
+    fn create<Id: ResourceIdKind>(
         &self,
         env: &Env,
         config: config::ResourceConfig,
-        reference: impl FnOnce(config::ResourceId, Option<String>) -> T + Send + 'static,
-    ) -> Result<Started<T>> {
+    ) -> Result<Started<ResourceHandle<Id>>>
+    where
+        ResourceHandle<Id>: IntoJs,
+    {
         let label = config.label().map(str::to_owned);
         self.spawn(env, self.resources.create(config), move |_, created| {
-            created.map(|id| reference(id, label)).map_err(invalid)
+            created
+                .map(|id| ResourceHandle::new(Id::from_resource_id(id), label))
+                .map_err(invalid)
         })
     }
 }
@@ -361,21 +367,10 @@ api! {
             matches_domain_suffix(&name, &parent, false)
         }
 
-        fn domain(host, env, name: String, port: u16) -> config::Endpoint {
-            Ok(config::Endpoint::Domain { name, port })
-        }
-
-        fn ip_endpoint(host, env, address: IpAddr, port: u16) -> config::Endpoint {
-            Ok(config::Endpoint::Ip { address: address.0, port })
-        }
-
-        fn route(host, env, outbound: config::OutboundId, to: config::Endpoint) -> Decision {
-            Ok(Decision::ForwardTcp { outbound, to })
-        }
-
-        fn route_udp(host, env, outbound: config::OutboundId) -> Decision {
-            Ok(Decision::ForwardUdp { outbound })
-        }
+        fn domain(name: String, port: u16) -> config::Endpoint = config::Endpoint::Domain { name, port };
+        fn ip_endpoint(address: IpAddr, port: u16) -> config::Endpoint = config::Endpoint::Ip { address: address.0, port };
+        fn route(outbound: config::OutboundId, to: config::Endpoint) -> Decision = Decision::ForwardTcp { outbound, to };
+        fn route_udp(outbound: config::OutboundId) -> Decision = Decision::ForwardUdp { outbound };
 
         fn route_dns(host, env, answer: DnsPolicyFn) -> JsDecision {
             let decision = wrap(env, Decision::Dns)?;
@@ -385,81 +380,27 @@ api! {
             Ok(JsDecision(decision.raw()))
         }
 
-        fn reject(host, env) -> Decision {
-            Ok(Decision::Reject)
-        }
+        fn reject() -> Decision = Decision::Reject;
+        fn respond(response: Response) -> config::DnsHandlerResult = config::DnsHandlerResult::Response(response.0);
+        fn drop() -> config::DnsHandlerResult = config::DnsHandlerResult::Drop;
 
-        fn respond(host, env, response: Response) -> config::DnsHandlerResult {
-            Ok(config::DnsHandlerResult::Response(response.0))
-        }
+        fn direct_inbound(options: config::DirectInboundConfig) -> config::InboundImpl = config::InboundImpl::Direct(options);
+        fn tun_inbound(options: config::TunInboundConfig) -> config::InboundImpl = config::InboundImpl::Tun(options);
+        fn http_inbound(options: config::HttpInboundConfig) -> config::InboundImpl = config::InboundImpl::Http(options);
+        fn socks5_inbound(options: config::Socks5InboundConfig) -> config::InboundImpl = config::InboundImpl::Socks5(options);
+        fn shadowsocks2022_inbound(options: config::Shadowsocks2022InboundConfig) -> config::InboundImpl = config::InboundImpl::Shadowsocks2022(options);
+        fn hysteria2_inbound(options: config::Hysteria2InboundConfig) -> config::InboundImpl = config::InboundImpl::Hysteria2(options);
+        fn anytls_inbound(options: config::AnyTlsInboundConfig) -> config::InboundImpl = config::InboundImpl::AnyTls(options);
+        fn naive_inbound(options: config::NaiveInboundConfig) -> config::InboundImpl = config::InboundImpl::Naive(options);
 
-        fn drop(host, env) -> config::DnsHandlerResult {
-            Ok(config::DnsHandlerResult::Drop)
-        }
-
-        fn hysteria2_inbound(host, env, options: config::Hysteria2InboundConfig) -> config::InboundImpl {
-            Ok(config::InboundImpl::Hysteria2(options))
-        }
-
-        fn hysteria2_outbound(host, env, options: config::Hysteria2OutboundConfig) -> config::OutboundProtocol {
-            Ok(config::OutboundProtocol::Hysteria2(options))
-        }
-
-        fn http_inbound(host, env, options: config::HttpInboundConfig) -> config::InboundImpl {
-            Ok(config::InboundImpl::Http(options))
-        }
-
-        fn anytls_inbound(host, env, options: config::AnyTlsInboundConfig) -> config::InboundImpl {
-            Ok(config::InboundImpl::AnyTls(options))
-        }
-
-        fn anytls_outbound(host, env, options: config::AnyTlsOutboundConfig) -> config::OutboundProtocol {
-            Ok(config::OutboundProtocol::AnyTls(options))
-        }
-
-        fn socks5_inbound(host, env, options: config::Socks5InboundConfig) -> config::InboundImpl {
-            Ok(config::InboundImpl::Socks5(options))
-        }
-
-        fn shadowsocks2022_inbound(host, env, options: config::Shadowsocks2022InboundConfig) -> config::InboundImpl {
-            Ok(config::InboundImpl::Shadowsocks2022(options))
-        }
-
-        fn http_outbound(host, env, options: config::HttpOutboundConfig) -> config::OutboundProtocol {
-            Ok(config::OutboundProtocol::Http(options))
-        }
-
-        fn naive_inbound(host, env, options: config::NaiveInboundConfig) -> config::InboundImpl {
-            Ok(config::InboundImpl::Naive(options))
-        }
-
-        fn naive_outbound(host, env, options: config::NaiveOutboundConfig) -> config::OutboundProtocol {
-            Ok(config::OutboundProtocol::Naive(options))
-        }
-
-        fn shadowsocks2022_outbound(host, env, options: config::Shadowsocks2022OutboundConfig) -> config::OutboundProtocol {
-            Ok(config::OutboundProtocol::Shadowsocks2022(options))
-        }
-
-        fn direct_inbound(host, env, options: config::DirectInboundConfig) -> config::InboundImpl {
-            Ok(config::InboundImpl::Direct(options))
-        }
-
-        fn tun_inbound(host, env, options: config::TunInboundConfig) -> config::InboundImpl {
-            Ok(config::InboundImpl::Tun(options))
-        }
-
-        fn direct_outbound(host, env) -> config::OutboundProtocol {
-            Ok(config::OutboundProtocol::Direct(config::DirectOutboundConfig {}))
-        }
-
-        fn socks5_outbound(host, env, options: config::Socks5OutboundConfig) -> config::OutboundProtocol {
-            Ok(config::OutboundProtocol::Socks5(options))
-        }
-
-        fn host_network(host, env, options: Optional<config::HostNetworkConfig>) -> HostNetwork {
-            Ok(HostNetwork(options.0.unwrap_or_default()))
-        }
+        fn direct_outbound() -> config::OutboundProtocol = config::OutboundProtocol::Direct(config::DirectOutboundConfig {});
+        fn http_outbound(options: config::HttpOutboundConfig) -> config::OutboundProtocol = config::OutboundProtocol::Http(options);
+        fn socks5_outbound(options: config::Socks5OutboundConfig) -> config::OutboundProtocol = config::OutboundProtocol::Socks5(options);
+        fn shadowsocks2022_outbound(options: config::Shadowsocks2022OutboundConfig) -> config::OutboundProtocol = config::OutboundProtocol::Shadowsocks2022(options);
+        fn hysteria2_outbound(options: config::Hysteria2OutboundConfig) -> config::OutboundProtocol = config::OutboundProtocol::Hysteria2(options);
+        fn anytls_outbound(options: config::AnyTlsOutboundConfig) -> config::OutboundProtocol = config::OutboundProtocol::AnyTls(options);
+        fn naive_outbound(options: config::NaiveOutboundConfig) -> config::OutboundProtocol = config::OutboundProtocol::Naive(options);
+        fn host_network(options: Optional<config::HostNetworkConfig>) -> HostNetwork = HostNetwork(options.0.unwrap_or_default());
 
         fn dns_response(host, env, bytes: Bytes) -> Response {
             config::DnsResponse::from_buffer(bytes.0)
@@ -489,23 +430,19 @@ api! {
 api! {
     interface Daemon (install_daemon, daemon_declaration) {
         fn outbound(host, env, options: config::OutboundConfig) -> Started<ResourceHandle<config::OutboundId>> {
-            let config = config::ResourceConfig::Outbound(options);
-            host.create(env, config, |id, label| ResourceHandle::new(config::OutboundId(id.0), label))
+            host.create(env, config::ResourceConfig::Outbound(options))
         }
 
         fn inbound(host, env, options: config::InboundConfig) -> Started<ResourceHandle<config::InboundId>> {
-            let config = config::ResourceConfig::Inbound(options);
-            host.create(env, config, |id, label| ResourceHandle::new(config::InboundId(id.0), label))
+            host.create(env, config::ResourceConfig::Inbound(options))
         }
 
         fn dns_service(host, env, options: config::DnsServiceConfig) -> Started<ResourceHandle<config::DnsServiceId>> {
-            let config = config::ResourceConfig::DnsService(options);
-            host.create(env, config, |id, label| ResourceHandle::new(config::DnsServiceId(id.0), label))
+            host.create(env, config::ResourceConfig::DnsService(options))
         }
 
         fn dns_listener(host, env, options: config::DnsListenerConfig) -> Started<ResourceHandle<config::InboundId>> {
-            let config = config::ResourceConfig::DnsListener(options);
-            host.create(env, config, |id, label| ResourceHandle::new(config::InboundId(id.0), label))
+            host.create(env, config::ResourceConfig::DnsListener(options))
         }
 
         fn dns_query(host, env, service: config::DnsServiceId, request: Request) -> Started<Response> {

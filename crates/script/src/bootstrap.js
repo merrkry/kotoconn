@@ -10,10 +10,13 @@ const {
   types: { isPromise },
 } = require("node:util");
 
+process.setSourceMapsEnabled(true);
+
 const [, entry] = process.argv;
 
-const BINDINGS = "kotoconn:bindings";
-const API = "kotoconn:api";
+const BINDINGS = "kotoconn://bindings";
+const API_BASE = "kotoconn://api/";
+const API_ENTRY = `${API_BASE}index.ts`;
 // The main script's own import() only reaches built-in modules. A CommonJS module
 // loaded through the regular loader imports with the default ESM loader.
 const LOADER = "file:///kotoconn/loader.cjs";
@@ -174,10 +177,26 @@ Object.defineProperties(daemon, {
 });
 Object.freeze(daemon);
 
+function resolveApiModule(specifier, parentURL) {
+  if (specifier === "@kotoconn/api") return API_ENTRY;
+  if (
+    typeof parentURL !== "string" ||
+    !parentURL.startsWith(API_BASE) ||
+    (!specifier.startsWith("./") && !specifier.startsWith("../"))
+  ) {
+    return undefined;
+  }
+  const resolved = new URL(specifier, parentURL).href;
+  if (!resolved.startsWith(API_BASE) || !resolved.endsWith(".js")) return undefined;
+  const target = `${resolved.slice(0, -3)}.ts`;
+  return Object.hasOwn(internal.api, target) ? target : undefined;
+}
+
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === "@kotoconn/bindings") return { url: BINDINGS, shortCircuit: true };
-    if (specifier === "@kotoconn/api") return { url: API, shortCircuit: true };
+    const apiUrl = resolveApiModule(specifier, context.parentURL);
+    if (apiUrl !== undefined) return { url: apiUrl, shortCircuit: true };
     if (specifier === LOADER) return { url: LOADER, format: "commonjs", shortCircuit: true };
     return next(specifier, context);
   },
@@ -190,7 +209,9 @@ registerHooks({
       ].join("\n");
       return { format: "module", source, shortCircuit: true };
     }
-    if (url === API) return { format: "module", source: internal.api, shortCircuit: true };
+    if (Object.hasOwn(internal.api, url)) {
+      return { format: "module", source: internal.api[url], shortCircuit: true };
+    }
     if (url === LOADER) {
       const source = "module.exports = (url) => import(url);";
       return { format: "commonjs", source, shortCircuit: true };

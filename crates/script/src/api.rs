@@ -13,11 +13,60 @@ use ts_rs::TS;
 
 /// Each listed function receives the environment's host and `Env`, then its
 /// arguments, converted in order. A missing argument converts from `undefined`.
+/// `fn name(args) -> Ret = expr;` defines a pure function returning `Ok(expr)`.
 macro_rules! api {
     (
         exports ($install:ident, $declaration:ident) {
-            $(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
+            $($items:tt)*
         }
+    ) => {
+        crate::api::api_normalize!(@collect
+            [exports ($install, $declaration)]
+            []
+            $($items)*
+        );
+    };
+    (
+        interface $interface:ident ($install:ident, $declaration:ident) {
+            $($items:tt)*
+        }
+    ) => {
+        crate::api::api_normalize!(@collect
+            [interface $interface ($install, $declaration)]
+            []
+            $($items)*
+        );
+    };
+}
+
+macro_rules! api_normalize {
+    (
+        @collect [$($header:tt)+]
+        [$($out:tt)*]
+        fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty $body:block
+        $($rest:tt)*
+    ) => {
+        crate::api::api_normalize!(@collect
+            [$($header)+]
+            [$($out)* fn $name($host, $env $(, $arg: $ty)*) -> $ret $body]
+            $($rest)*
+        );
+    };
+    (
+        @collect [$($header:tt)+]
+        [$($out:tt)*]
+        fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty = $expr:expr;
+        $($rest:tt)*
+    ) => {
+        crate::api::api_normalize!(@collect
+            [$($header)+]
+            [$($out)* fn $name(_host, _env $(, $arg: $ty)*) -> $ret { Ok($expr) }]
+            $($rest)*
+        );
+    };
+    (
+        @collect [exports ($install:ident, $declaration:ident)]
+        [$(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*]
     ) => {
         crate::api::api_install!($install {
             $(fn $name($host, $env $(, $arg: $ty)*) -> $ret $body)*
@@ -40,9 +89,8 @@ macro_rules! api {
         }
     };
     (
-        interface $interface:ident ($install:ident, $declaration:ident) {
-            $(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*
-        }
+        @collect [interface $interface:ident ($install:ident, $declaration:ident)]
+        [$(fn $name:ident($host:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block)*]
     ) => {
         crate::api::api_install!($install {
             $(fn $name($host, $env $(, $arg: $ty)*) -> $ret $body)*
@@ -106,6 +154,7 @@ macro_rules! api_install {
 
 pub(crate) use api;
 pub(crate) use api_install;
+pub(crate) use api_normalize;
 
 pub(crate) fn argument<T: FromJs>(
     context: &FunctionCallContext<'_>,

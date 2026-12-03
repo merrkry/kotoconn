@@ -28,14 +28,21 @@ use tokio::sync::watch;
 const BOOTSTRAP: &str = include_str!("bootstrap.js");
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-/// `@kotoconn/api` as JavaScript, transpiled once per process.
-static API: LazyLock<std::result::Result<String, String>> = LazyLock::new(|| {
-    kotoconn_typescript::transpile(
-        "@kotoconn/api",
-        include_str!("../../../packages/api/src/index.ts"),
-    )
-    .map_err(|error| error.to_string())
-});
+include!(concat!(env!("OUT_DIR"), "/api_sources.rs"));
+
+/// `@kotoconn/api` modules as JavaScript, transpiled once per process.
+static API_MODULES: LazyLock<std::result::Result<Vec<(String, String)>, String>> =
+    LazyLock::new(|| {
+        API_SOURCES
+            .iter()
+            .map(|(rel_path, source)| {
+                let url = format!("kotoconn://api/{rel_path}");
+                let code = kotoconn_typescript::transpile(&url, source)
+                    .map_err(|error| error.to_string())?;
+                Ok((url, code))
+            })
+            .collect()
+    });
 
 type Outcome = watch::Sender<Option<std::result::Result<(), Error>>>;
 
@@ -240,8 +247,14 @@ fn start(env: &Env, context: &FunctionCallContext<'_>) -> Result<sys::napi_value
     crate::host::install_daemon(env, &mut daemon, &host)?;
 
     let mut internal = Object::new(env)?;
-    let api = API.clone().map_err(invalid)?;
-    internal.set_named_property("api", api.into_js(env)?)?;
+    let api_modules = API_MODULES
+        .as_ref()
+        .map_err(|error| invalid(error.clone()))?;
+    let mut api = Object::new(env)?;
+    for (url, code) in api_modules {
+        api.set_named_property(url, code.as_str().into_js(env)?)?;
+    }
+    internal.set_named_property("api", api)?;
     add(env, &mut internal, "transpile", |env, context| {
         let path: String = crate::api::argument(context, 0, "path")?;
         let source: String = crate::api::argument(context, 1, "source")?;
