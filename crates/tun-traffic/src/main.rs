@@ -13,7 +13,7 @@ use serde_json::json;
 use std::{io::Write, net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
-    sync::{Barrier, oneshot},
+    sync::{Barrier, oneshot, watch},
     task::JoinSet,
     time::Instant,
 };
@@ -103,6 +103,9 @@ struct Args {
     /// Wait for a start line on stdin, then remain alive until a finish line.
     #[arg(long)]
     controlled: bool,
+    /// Keep the UDP echo server alive after flows finish until a CONTROL datagram arrives.
+    #[arg(long)]
+    expect_positive_control: bool,
 }
 
 impl Args {
@@ -179,7 +182,8 @@ async fn run(args: Args) -> Result<()> {
     let (stop, stopping) = oneshot::channel();
     let server = tcp::serve(args.clone(), stopping).await?;
     let (udp_stop, udp_stopping) = oneshot::channel();
-    let (udp_server, receive_buffer) = udp::serve(args.clone(), udp_stopping).await?;
+    let (udp_server, receive_buffer, mut positive_control_rx) =
+        udp::serve(args.clone(), udp_stopping).await?;
     let settings = json!({
         "worker_threads": args.worker_threads,
         "udp_echo_batch": args.udp_echo_batch,
@@ -248,6 +252,10 @@ async fn run(args: Args) -> Result<()> {
         flows.push(flow);
     }
     let _ = stop.send(());
+    if args.expect_positive_control {
+        wait_for_positive_control(Duration::from_secs(args.timeout), &mut positive_control_rx)
+            .await;
+    }
     let _ = udp_stop.send(());
     server.await??;
     let positive_controls = udp_server.await??;
@@ -272,6 +280,10 @@ async fn run(args: Args) -> Result<()> {
         );
     }
     Ok(())
+}
+
+async fn wait_for_positive_control(timeout: Duration, controls: &mut watch::Receiver<u64>) {
+    let _ = tokio::time::timeout(timeout, controls.wait_for(|&count| count > 0)).await;
 }
 
 #[cfg(test)]
@@ -307,6 +319,69 @@ mod tests {
                 error.to_string(),
                 "udp-source-ports requires strict UDP churn"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn expect_positive_control_keeps_udp_server_alive_until_control_arrives() {
+        let batches: &[u8] = if cfg!(target_os = "linux") {
+            &[1, 32]
+        } else {
+            &[1]
+        };
+        for &batch in batches {
+            let probe = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = probe.local_addr().unwrap().port();
+            drop(probe);
+
+            let args = Arc::new(
+                Args::try_parse_from([
+                    "traffic",
+                    "--source",
+                    "127.0.0.1",
+                    "--target",
+                    "127.0.0.1",
+                    "--port",
+                    &port.to_string(),
+                    "--udp-echo-batch",
+                    &batch.to_string(),
+                    "--expect-positive-control",
+                ])
+                .unwrap(),
+            );
+            let (udp_stop, udp_stopping) = oneshot::channel();
+            let (udp_server, _, mut controls_rx) = udp::serve(args, udp_stopping).await.unwrap();
+            let peer: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+
+            let waiter = tokio::spawn(async move {
+                wait_for_positive_control(Duration::from_secs(5), &mut controls_rx).await;
+                let _ = udp_stop.send(());
+            });
+
+            // A regular datagram does not release the waiter.
+            let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            client.send_to(b"ordinary", peer).await.unwrap();
+            let mut reply = [0u8; 64];
+            let (n, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&reply[..n], b"ordinary");
+            assert!(!waiter.is_finished());
+
+            // Sending CONTROL wakes the waiter and stops the UDP server with count 1.
+            client.send_to(b"CONTROL12345678", peer).await.unwrap();
+            let (n, _) = tokio::time::timeout(Duration::from_secs(5), client.recv_from(&mut reply))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&reply[..n], b"CONTROL12345678");
+
+            tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(udp_server.await.unwrap().unwrap(), 1);
         }
     }
 }

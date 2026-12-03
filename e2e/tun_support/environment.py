@@ -509,6 +509,8 @@ def traffic(
     if inject:
         inject.port = spec["port"]
     argv = [str(binary), "--controlled"]
+    if inject:
+        argv += ["--expect-positive-control"]
     for key, value in spec.items():
         argv += ["--" + key.replace("_", "-")]
         if value is not True:

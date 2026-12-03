@@ -20,7 +20,7 @@ use tokio::{
 pub async fn serve(
     args: Arc<Args>,
     mut stopping: oneshot::Receiver<()>,
-) -> Result<(JoinHandle<Result<u64>>, Option<u32>)> {
+) -> Result<(JoinHandle<Result<u64>>, Option<u32>, watch::Receiver<u64>)> {
     let socket = UdpSocket::bind(SocketAddr::new(args.target, args.port)).await?;
     #[cfg(target_os = "linux")]
     let receive_buffer = Some(crate::udp_echo::receive_buffer(
@@ -36,11 +36,18 @@ pub async fn serve(
         None
     };
 
+    let (positive_controls, controls_rx) = watch::channel(0);
     if args.udp_echo_batch > 1 {
         #[cfg(target_os = "linux")]
         return Ok((
-            crate::udp_echo::serve(socket, stopping, usize::from(args.udp_echo_batch)),
+            crate::udp_echo::serve(
+                socket,
+                stopping,
+                usize::from(args.udp_echo_batch),
+                positive_controls,
+            ),
             receive_buffer,
+            controls_rx,
         ));
         #[cfg(not(target_os = "linux"))]
         anyhow::bail!("batched UDP echo requires Linux");
@@ -55,13 +62,17 @@ pub async fn serve(
                 received = socket.recv_from(&mut bytes) => {
                     let (size, peer) = received?;
                     ensure!(!bytes[..size].starts_with(b"INVALID"), "malformed datagram reached outbound");
-                    controls += u64::from(bytes[..size].starts_with(b"CONTROL"));
+                    let is_control = bytes[..size].starts_with(b"CONTROL");
+                    controls += u64::from(is_control);
                     ensure!(socket.send_to(&bytes[..size], peer).await? == size, "partial UDP reply");
+                    if is_control {
+                        positive_controls.send_replace(controls);
+                    }
                 }
             }
         }
     });
-    Ok((server, receive_buffer))
+    Ok((server, receive_buffer, controls_rx))
 }
 
 fn fill_packet(bytes: &mut [u8], args: &Args, flow: u64, sequence: u64) {

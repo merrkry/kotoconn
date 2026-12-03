@@ -5,7 +5,12 @@ use std::{
     mem::{MaybeUninit, size_of},
     os::fd::AsRawFd,
 };
-use tokio::{io::Interest, net::UdpSocket, sync::oneshot, task::JoinHandle};
+use tokio::{
+    io::Interest,
+    net::UdpSocket,
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
 
 pub fn receive_buffer(socket: &UdpSocket, requested: u32) -> io::Result<u32> {
     let mut bytes = libc::c_int::try_from(requested).map_err(io::Error::other)?;
@@ -187,6 +192,7 @@ pub fn serve(
     socket: UdpSocket,
     mut stopping: oneshot::Receiver<()>,
     count: usize,
+    positive_controls: watch::Sender<u64>,
 ) -> JoinHandle<Result<u64>> {
     tokio::spawn(async move {
         ensure!(
@@ -200,6 +206,7 @@ pub fn serve(
                 _ = &mut stopping => return Ok(controls),
                 received = socket.async_io(Interest::READABLE, || batch.receive(&socket)) => received?,
             };
+            let previous = controls;
             for index in 0..received {
                 let bytes = &batch.buffers[index][..batch.lengths[index]];
                 ensure!(
@@ -216,6 +223,9 @@ pub fn serve(
                         batch.send(&socket, offset, received - offset)
                     })
                     .await?;
+            }
+            if controls != previous {
+                positive_controls.send_replace(controls);
             }
             tokio::task::yield_now().await;
         }
@@ -235,7 +245,8 @@ mod tests {
             let a = UdpSocket::bind(address).await.unwrap();
             let b = UdpSocket::bind(address).await.unwrap();
             let (stop, stopping) = oneshot::channel();
-            let server = serve(socket, stopping, 32);
+            let (controls_tx, _controls_rx) = watch::channel(0);
+            let server = serve(socket, stopping, 32, controls_tx);
             a.send_to(b"", peer).await.unwrap();
             b.send_to(&vec![42; 60000], peer).await.unwrap();
             let mut bytes = vec![0; 65536];
