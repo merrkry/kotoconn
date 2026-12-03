@@ -105,18 +105,14 @@ impl Batch {
             } else {
                 (std::ptr::null_mut(), 0)
             };
-            libc::mmsghdr {
-                msg_hdr: libc::msghdr {
-                    msg_name: peer,
-                    msg_namelen: length,
-                    msg_iov: std::ptr::null_mut(),
-                    msg_iovlen: 1,
-                    msg_control: std::ptr::null_mut(),
-                    msg_controllen: 0,
-                    msg_flags: 0,
-                },
-                msg_len: 0,
-            }
+            // SAFETY: Every field of `libc::mmsghdr` and `libc::msghdr`
+            // (including private padding fields on musl) is a C integer or
+            // pointer for which all-zero bytes are a valid representation.
+            let mut message: libc::mmsghdr = unsafe { MaybeUninit::zeroed().assume_init() };
+            message.msg_hdr.msg_name = peer;
+            message.msg_hdr.msg_namelen = length;
+            message.msg_hdr.msg_iovlen = 1;
+            message
         });
         (vectors, messages)
     }
