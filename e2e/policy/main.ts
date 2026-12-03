@@ -14,7 +14,7 @@ interface TlsServerOptions {
 }
 
 interface HopConfig {
-  kind: "direct" | "http" | "socks5" | "shadowsocks2022" | "naive" | "hysteria2";
+  kind: "direct" | "http" | "socks5" | "shadowsocks2022" | "naive" | "hysteria2" | "anytls";
   server?: string;
   port?: number;
   password?: string;
@@ -25,7 +25,7 @@ interface HopConfig {
 }
 
 interface InboundSpec {
-  kind: "http" | "socks5" | "shadowsocks2022" | "naive" | "hysteria2";
+  kind: "http" | "socks5" | "shadowsocks2022" | "naive" | "hysteria2" | "anytls";
   password?: string;
   username?: string;
   tls?: TlsServerOptions;
@@ -69,6 +69,12 @@ async function outboundProtocol(hop: HopConfig): Promise<k.OutboundProtocol> {
         ...(hop.tls !== undefined ? { tls: hop.tls } : {}),
         ...(hop.obfsPassword !== undefined ? { obfsPassword: hop.obfsPassword } : {}),
       });
+    case "anytls":
+      return k.anytlsOutbound({
+        server,
+        password: hop.password!,
+        ...(hop.tls !== undefined ? { tls: hop.tls } : {}),
+      });
   }
 }
 
@@ -94,6 +100,12 @@ function inboundImplementation(spec: InboundSpec, listenPort: number): k.Inbound
         password: spec.password!,
         tls: spec.tls!,
         ...(spec.obfsPassword !== undefined ? { obfsPassword: spec.obfsPassword } : {}),
+      });
+    case "anytls":
+      return k.anytlsInbound({
+        listen,
+        password: spec.password!,
+        tls: spec.tls!,
       });
   }
 }
