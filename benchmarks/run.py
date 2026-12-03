@@ -247,11 +247,13 @@ def run(options: BenchmarkOptions, *, traffic_fn: TrafficRunner = traffic) -> No
                                 options.daemon_cpus,
                             )
                         else:
+                            # Match sing-box's warn level while keeping CLI events.
                             daemon = Daemon(
                                 binaries[implementation],
                                 directory / "daemon",
                                 spec["mtu"],
                                 cpus=options.daemon_cpus,
+                                rust_log="warn,kotoconn=info",
                             )
                         sample_spec: TrafficSpec = {
                             **spec,
