@@ -6,7 +6,8 @@ use std::time::Duration;
 pub struct AnyTlsOutboundConfig {
     pub server: Endpoint,
     pub password: String,
-    /// Optional TLS client overrides. Defaults to Mozilla roots and the server address.
+    /// Optional TLS client overrides. Defaults to Mozilla roots and the server
+    /// address; `certificate` adds trust anchors alongside Mozilla roots.
     pub tls: Option<TlsClientConfig>,
     #[ts(optional, type = "Temporal.DurationLike")]
     pub idle_session_timeout: Option<Duration>,

@@ -4,7 +4,7 @@
 pub struct TlsClientConfig {
     /// TLS server name; defaults to the configured server's domain or IP.
     pub server_name: Option<String>,
-    /// Additional trust anchors alongside Mozilla's public roots.
+    /// PEM trust anchor certificates.
     pub certificate: Option<String>,
 }
 

@@ -411,12 +411,12 @@ async fn protocol_filter_skips_disabled_protocols_and_replays_bytes() {
         protocols: Some(vec![SniffProtocol::Quic]),
     };
     let (_peer, stream) = tokio::io::duplex(64);
-    let (_, result) = tokio::time::timeout(
-        Duration::from_secs(1),
-        sniff::tcp(Box::pin(stream), &quic_only, &Scope::new()),
-    )
-    .await
-    .unwrap()
+    let (_, result) = futures_util::FutureExt::now_or_never(sniff::tcp(
+        Box::pin(stream),
+        &quic_only,
+        &Scope::new(),
+    ))
+    .expect("QUIC-only sniff::tcp must complete on its first poll")
     .unwrap();
     assert_eq!(result, None);
 
