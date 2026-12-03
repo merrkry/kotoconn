@@ -45,9 +45,40 @@ void Initialize() {
     return;
   }
 
-  platform = node::MultiIsolatePlatform::Create(4).release();
+  // 0 lets Node.js size the V8 worker pool from available CPU parallelism.
+  platform = node::MultiIsolatePlatform::Create(0).release();
   v8::V8::InitializePlatform(platform);
   v8::V8::Initialize();
+}
+
+void ReportException(v8::Isolate* isolate, v8::Local<v8::Context> context,
+                     const v8::TryCatch& try_catch, kotoconn_node_message on_error, void* data) {
+  v8::TryCatch nested(isolate);
+  v8::Local<v8::Value> stack;
+  if (try_catch.StackTrace(context).ToLocal(&stack) && stack->IsString()) {
+    v8::String::Utf8Value utf8(isolate, stack);
+    if (*utf8 != nullptr && **utf8 != '\0') {
+      on_error(*utf8, data);
+      return;
+    }
+  }
+  v8::Local<v8::Value> exception = try_catch.Exception();
+  if (!exception.IsEmpty()) {
+    v8::String::Utf8Value utf8(isolate, exception);
+    if (*utf8 != nullptr && **utf8 != '\0') {
+      on_error(*utf8, data);
+      return;
+    }
+  }
+  v8::Local<v8::Message> message = try_catch.Message();
+  if (!message.IsEmpty()) {
+    v8::String::Utf8Value utf8(isolate, message->Get());
+    if (*utf8 != nullptr && **utf8 != '\0') {
+      on_error(*utf8, data);
+      return;
+    }
+  }
+  on_error("Node.js bootstrap threw an unprintable exception", data);
 }
 
 }  // namespace
@@ -116,11 +147,14 @@ EXPORT int kotoconn_node_run(const char* const* argv, size_t argc, const char* b
     v8::HandleScope handle_scope(isolate);
     v8::Context::Scope context_scope(setup->context());
 
+    bool exit_called = false;
     node::AddLinkedBinding(env, binding_name, binding, napi_version);
-    node::SetProcessExitHandler(env, [on_exit, data](node::Environment* env, int code) {
-      on_exit(code, data);
-      node::Stop(env);
-    });
+    node::SetProcessExitHandler(env,
+                                [&exit_called, on_exit, data](node::Environment* env, int code) {
+                                  exit_called = true;
+                                  on_exit(code, data);
+                                  node::Stop(env);
+                                });
 
     bool requested;
     {
@@ -130,8 +164,26 @@ EXPORT int kotoconn_node_run(const char* const* argv, size_t argc, const char* b
     }
 
     if (!requested) {
+      v8::TryCatch try_catch(isolate);
       v8::MaybeLocal<v8::Value> loaded = node::LoadEnvironment(env, bootstrap);
-      if (!loaded.IsEmpty()) exit_code = node::SpinEventLoop(env).FromMaybe(-1);
+      if (loaded.IsEmpty()) {
+        if (!try_catch.HasTerminated() && !exit_called) {
+          if (try_catch.HasCaught()) {
+            ReportException(isolate, setup->context(), try_catch, on_error, data);
+          } else {
+            bool stopped;
+            {
+              std::lock_guard lock(stop->mutex);
+              stopped = stop->requested;
+            }
+            if (!stopped) {
+              on_error("Node.js failed to load bootstrap script", data);
+            }
+          }
+        }
+      } else {
+        exit_code = node::SpinEventLoop(env).FromMaybe(-1);
+      }
     }
 
     {
