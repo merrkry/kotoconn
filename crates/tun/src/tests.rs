@@ -99,7 +99,7 @@ fn gso_tcp_preserves_aggregate_bytes_sequence_and_flags_in_both_families() {
         let mut frame = vec![0; tun_rs::VIRTIO_NET_HDR_LEN];
         header.encode(&mut frame).unwrap();
         frame.extend_from_slice(&packet);
-        let (verified, segments) = offload::normalize(&mut frame).unwrap();
+        let (verified, segments) = platform::offload::normalize(&mut frame).unwrap();
         let packet = decoded(&frame[tun_rs::VIRTIO_NET_HDR_LEN..]);
         let (actual_flow, tcp) = packet.tcp_with_checksum(verified).unwrap();
         assert_eq!(actual_flow, flow(ipv6));
@@ -133,7 +133,7 @@ fn gso_udp_preserves_payload_and_segment_size_in_both_families() {
         let mut frame = vec![0; tun_rs::VIRTIO_NET_HDR_LEN];
         header.encode(&mut frame).unwrap();
         frame.extend_from_slice(&packet);
-        let (verified, size) = offload::normalize(&mut frame).unwrap();
+        let (verified, size) = platform::offload::normalize(&mut frame).unwrap();
         let packet = decoded(&frame[tun_rs::VIRTIO_NET_HDR_LEN..]);
         let (actual_flow, actual) = packet.udp_with_checksum(verified).unwrap();
         assert_eq!(actual_flow, flow);
@@ -195,7 +195,7 @@ fn udp_offload_encodes_a_computed_zero_checksum_as_all_ones() {
             let mut frame = vec![0; tun_rs::VIRTIO_NET_HDR_LEN];
             header.encode(&mut frame).unwrap();
             frame.extend_from_slice(&packet);
-            let (verified, size) = offload::normalize(&mut frame).unwrap();
+            let (verified, size) = platform::offload::normalize(&mut frame).unwrap();
             let packet = decoded(&frame[tun_rs::VIRTIO_NET_HDR_LEN..]);
             let (_, actual) = packet.udp_with_checksum(verified).unwrap();
             let parts: Vec<_> = actual
@@ -353,19 +353,62 @@ fn checksums_lengths_flags_and_unspecified_addresses_are_validated() {
     }
 }
 
+fn route_and_decode(
+    routes: &fragments::Routes,
+    decoder: &mut Decoder,
+    bytes: &[u8],
+    now: Instant,
+) -> Option<Packet<'static>> {
+    let parsed = packet::parse(bytes)?;
+    let packet::RouteKey::Fragment(key) = parsed.route()? else {
+        return parsed.decode(decoder, now).map(Packet::into_owned);
+    };
+    let owner = parsed.first_route().map(|_| 0);
+    let mut delivery = routes.route(
+        0,
+        key,
+        owner,
+        parsed.is_supported_transport(),
+        Received {
+            bytes: bytes::Bytes::copy_from_slice(bytes),
+            allocation_size: bytes.len(),
+            checksum_verified: false,
+            udp_segment_size: None,
+        },
+        now,
+    )?;
+    let mut completed = None;
+    let mut consume = |frame: Received| {
+        if let Some(packet) = decoder.decode_fragment(&frame.bytes, now, &delivery.binding) {
+            completed = Some(packet.into_owned());
+        }
+        routes.settle(&delivery.binding, decoder, now);
+    };
+    if let Some(pending) = &mut delivery.pending {
+        for frame in pending.frames.drain(..) {
+            consume(frame);
+        }
+    }
+    drop(delivery.pending);
+    consume(delivery.frame);
+    completed
+}
+
 #[test]
 fn ipv6_overlaps_poison_the_datagram_but_atomic_fragments_are_independent() {
     let flow = flow(true);
     let mut packets = udp::Encoder::new(1280)
         .encode(flow.source, flow.destination, &vec![7; 2500])
         .unwrap();
-    let mut decoder = Decoder::default();
+    let limits = packet::ReassemblyLimits::default();
+    let routes = fragments::Routes::new(1, limits.clone());
+    let mut decoder = Decoder::new(limits);
     let now = Instant::now();
-    assert!(decoder.decode(&packets[0], now).is_none());
-    assert!(decoder.decode(&packets[0], now).is_none());
+    assert!(route_and_decode(&routes, &mut decoder, &packets[0], now).is_none());
+    assert!(route_and_decode(&routes, &mut decoder, &packets[0], now).is_none());
     decoder.discard_oldest();
     for packet in &packets {
-        assert!(decoder.decode(packet, now).is_none());
+        assert!(route_and_decode(&routes, &mut decoder, packet, now).is_none());
     }
     // Reuse the ID with an atomic fragment. RFC 6946 forbids sharing reassembly state.
     let small = udp::Encoder::new(1280)
@@ -382,17 +425,19 @@ fn ipv6_overlaps_poison_the_datagram_but_atomic_fragments_are_independent() {
     atomic[44..48].copy_from_slice(&packets[0][44..48]);
     atomic[48..].copy_from_slice(&small[40..]);
     assert_eq!(
-        decoder.decode(&atomic, now).unwrap().udp().unwrap().1,
+        route_and_decode(&routes, &mut decoder, &atomic, now)
+            .unwrap()
+            .udp()
+            .unwrap()
+            .1,
         b"atomic"
     );
     // Expiry is measured from the first fragment, not refreshed by invalid traffic.
-    decoder.expire(now + Duration::from_secs(60));
+    let after_expiry = now + Duration::from_secs(60);
+    decoder.expire(after_expiry);
     let mut completed = None;
     for packet in packets.drain(..) {
-        completed = decoder
-            .decode(&packet, now + Duration::from_secs(60))
-            .map(Packet::into_owned)
-            .or(completed);
+        completed = route_and_decode(&routes, &mut decoder, &packet, after_expiry).or(completed);
     }
     assert_eq!(completed.unwrap().udp().unwrap().1, vec![7; 2500]);
 }
@@ -777,7 +822,8 @@ async fn tcp_drop_aborts_and_remote_reset_is_an_io_error() {
 async fn tcp_retransmits_without_caller_polling_and_cancelled_admission_releases_state() {
     let (output, mut replies) =
         kotoconn_protocol::queue::channel(128 * 1024, transmit::Transmit::size);
-    let conn = tcp::connection(flow(false), 1280, output, CancellationToken::new());
+    let stopping = CancellationToken::new();
+    let conn = tcp::connection(flow(false), 1280, output, stopping.clone());
     let driver = tokio::spawn(conn.driver);
     conn.packets
         .send(segment(flow(false), 100, None, TcpControl::Syn, &[]))
@@ -786,11 +832,12 @@ async fn tcp_retransmits_without_caller_polling_and_cancelled_admission_releases
     let first = decoded(&replies.recv().await.unwrap().packet());
     let second = decoded(&replies.recv().await.unwrap().packet());
     assert_eq!(first.payload, second.payload);
-    drop(conn.accepted);
+    stopping.cancel();
     assert_eq!(
         driver.await.unwrap().unwrap_err().kind(),
         io::ErrorKind::ConnectionReset
     );
+    assert!(conn.accepted.await.is_err());
 }
 
 impl std::ops::Deref for tcp::QueuedPacket {
@@ -1126,7 +1173,7 @@ fn offload_normalize_accepts_zeroed_gso_lengths() {
     }
     .encode(&mut frame[..tun_rs::VIRTIO_NET_HDR_LEN])
     .unwrap();
-    let (verified, segment_size) = offload::normalize(&mut frame).unwrap();
+    let (verified, segment_size) = platform::offload::normalize(&mut frame).unwrap();
     assert!(verified);
     assert_eq!(segment_size, Some(size as u16));
 }
@@ -1233,7 +1280,7 @@ fn reassembly_drops_malformed_ipv4_without_poisoning_and_detects_icmpv6_conflict
         )
         .unwrap();
     assert!(conflict_notice.frame.bytes.is_empty());
-    assert!(first.binding.is_conflicted());
+    assert!(first.binding.is_rejected());
     assert!(
         decoder6
             .decode_fragment(&first.frame.bytes, now, &first.binding)
@@ -1263,6 +1310,147 @@ fn reassembly_drops_malformed_ipv4_without_poisoning_and_detects_icmpv6_conflict
             )
             .is_none()
     );
+}
+
+#[test]
+fn ipv6_overlap_flood_does_not_exhaust_reassembly_budget_or_evict_rejections() {
+    let now = Instant::now();
+    let limits = packet::ReassemblyLimits::new(8192);
+    let routes = fragments::Routes::with_caps(1, limits.clone(), 16, 8);
+    let mut decoder = Decoder::new(limits.clone());
+    let f6 = flow(true);
+    let udp_datagram = udp::Encoder::new(65535)
+        .encode(f6.source, f6.destination, &[0xab; 16])
+        .unwrap()
+        .remove(0);
+    let udp_payload = &udp_datagram[40..];
+
+    // Poison identity 1, then flood 32 more overlapping IPv6 datagrams (far
+    // exceeding both the 8192-byte budget if assemblies were kept and the 8-slot
+    // per-shard IPv6 identity ceiling).
+    for id in 1..=32u32 {
+        let first = ipv6_fragment(&udp_payload[..16], IpProtocol::Udp, 0, true, id);
+        let overlap = ipv6_fragment(&udp_payload[8..], IpProtocol::Udp, 8, false, id);
+        assert!(route_and_decode(&routes, &mut decoder, &first, now).is_none());
+        assert!(route_and_decode(&routes, &mut decoder, &overlap, now).is_none());
+    }
+
+    // All active assembly storage and budget leases were freed immediately.
+    assert!(limits.reserve(8192, now).is_some());
+    assert_eq!(decoder.deadline(), None);
+
+    // Every poisoned IPv6 identity (including identity 1) stays rejected until
+    // its original 60s expiry; the flood must never evict earlier rejections.
+    let later = now + Duration::from_secs(1);
+    for id in 1..=8u32 {
+        let first = ipv6_fragment(&udp_payload[..16], IpProtocol::Udp, 0, true, id);
+        let second = ipv6_fragment(&udp_payload[16..], IpProtocol::Udp, 16, false, id);
+        assert!(route_and_decode(&routes, &mut decoder, &first, later).is_none());
+        assert!(route_and_decode(&routes, &mut decoder, &second, later).is_none());
+    }
+
+    // New IPv6 fragment identities fail closed while rejection slots are full,
+    // while legitimate fragmented IPv4 datagrams still reassemble immediately.
+    let blocked_first = ipv6_fragment(&udp_payload[..16], IpProtocol::Udp, 0, true, 999);
+    let blocked_second = ipv6_fragment(&udp_payload[16..], IpProtocol::Udp, 16, false, 999);
+    assert!(route_and_decode(&routes, &mut decoder, &blocked_first, later).is_none());
+    assert!(route_and_decode(&routes, &mut decoder, &blocked_second, later).is_none());
+
+    let f4 = flow(false);
+    let frames4 = udp::Encoder::new(1280)
+        .encode(f4.source, f4.destination, &[0x44; 2500])
+        .unwrap();
+    let mut completed_v4 = None;
+    for frame in &frames4 {
+        completed_v4 = route_and_decode(&routes, &mut decoder, frame, later).or(completed_v4);
+    }
+    assert_eq!(completed_v4.unwrap().udp().unwrap().1, [0x44; 2500]);
+
+    // After the original 60s lifetime expires, IPv6 identities can be admitted again.
+    let after_expiry = now + packet::REASSEMBLY_LIFETIME;
+    let first = ipv6_fragment(&udp_payload[..16], IpProtocol::Udp, 0, true, 1);
+    let second = ipv6_fragment(&udp_payload[16..], IpProtocol::Udp, 16, false, 1);
+    assert!(route_and_decode(&routes, &mut decoder, &first, after_expiry).is_none());
+    let packet = route_and_decode(&routes, &mut decoder, &second, after_expiry).unwrap();
+    assert_eq!(packet.udp().unwrap().1, [0xab; 16]);
+}
+
+#[test]
+fn bounded_reassembly_admission_caps_active_assemblies_and_orphan_fragments() {
+    let now = Instant::now();
+    let f = flow(true);
+    let udp_datagram = udp::Encoder::new(65535)
+        .encode(f.source, f.destination, &[0xcd; 16])
+        .unwrap()
+        .remove(0);
+    let udp_payload = &udp_datagram[40..];
+
+    let mut decoder = Decoder::with_max_assemblies(packet::ReassemblyLimits::default(), 2);
+    for id in 1..=2u32 {
+        let first = ipv6_fragment(&udp_payload[..16], IpProtocol::Udp, 0, true, id);
+        assert!(decoder.decode(&first, now).is_none());
+    }
+    // The 3rd concurrent datagram exceeds the active assembly cap and is dropped.
+    let third_first = ipv6_fragment(&udp_payload[..16], IpProtocol::Udp, 0, true, 3);
+    let third_second = ipv6_fragment(&udp_payload[16..], IpProtocol::Udp, 16, false, 3);
+    assert!(decoder.decode(&third_first, now).is_none());
+    assert!(decoder.decode(&third_second, now).is_none());
+
+    // The 2 already-admitted datagrams still complete normally.
+    for id in 1..=2u32 {
+        let second = ipv6_fragment(&udp_payload[16..], IpProtocol::Udp, 16, false, id);
+        let packet = decoder.decode(&second, now).unwrap();
+        assert_eq!(packet.udp().unwrap().1, [0xcd; 16]);
+    }
+
+    // Exceeding the per-datagram orphan pending fragment cap drops the orphan
+    // entry and releases its storage before offset 0 arrives.
+    let limits = packet::ReassemblyLimits::default();
+    let routes = fragments::Routes::new(1, limits);
+    let mut key = None;
+    for index in 1..=129usize {
+        let frag = ipv6_fragment(&[0; 8], IpProtocol::Udp, index * 8, true, 77);
+        let parsed = packet::parse(&frag).unwrap();
+        let packet::RouteKey::Fragment(k) = parsed.route().unwrap() else {
+            panic!("expected fragment key");
+        };
+        key = Some(k);
+        assert!(
+            routes
+                .route(
+                    0,
+                    k,
+                    None,
+                    true,
+                    Received {
+                        bytes: frag.into(),
+                        allocation_size: 256,
+                        checksum_verified: false,
+                        udp_segment_size: None,
+                    },
+                    now,
+                )
+                .is_none()
+        );
+    }
+    let first = ipv6_fragment(&udp_payload[..16], IpProtocol::Udp, 0, true, 77);
+    let delivery = routes
+        .route(
+            0,
+            key.unwrap(),
+            Some(0),
+            true,
+            Received {
+                bytes: first.into(),
+                allocation_size: 256,
+                checksum_verified: false,
+                udp_segment_size: None,
+            },
+            now,
+        )
+        .unwrap();
+    // Overflow on the 129th orphan dropped the pending list cleanly.
+    assert!(delivery.pending.is_none());
 }
 
 #[tokio::test]

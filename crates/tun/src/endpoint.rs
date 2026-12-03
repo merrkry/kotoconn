@@ -240,6 +240,7 @@ where
         inboxes,
         fragments: crate::fragments::Routes::new(queues.len(), reassembly.clone()),
         reassembly,
+        limits: worker::FlowLimits::for_workers(queues.len()),
         stop: CancellationToken::new(),
     });
     // Each writer owns its packet storage; only atomic fragment IDs are shared.

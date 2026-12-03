@@ -1,22 +1,16 @@
-use anyhow::Result;
-use futures_util::future::BoxFuture;
+pub(crate) mod offload;
+
+use super::BoundTun;
+use anyhow::{Context, Result, bail, ensure};
 use kotoconn_config::TunInboundConfig;
 use kotoconn_protocol::ServerContext;
+use rustix::{
+    io::Errno,
+    net::{self, AddressFamily, SocketFlags, SocketType, netdevice::name_to_index},
+};
+use std::{collections::HashSet, net::IpAddr};
 
-pub struct BoundTun {
-    pub name: String,
-    pub run: BoxFuture<'static, Result<()>>,
-}
-
-#[cfg(target_os = "linux")]
-pub fn bind(options: TunInboundConfig, context: ServerContext) -> Result<BoundTun> {
-    use anyhow::{Context, bail, ensure};
-    use rustix::{
-        io::Errno,
-        net::{self, AddressFamily, SocketFlags, SocketType, netdevice::name_to_index},
-    };
-    use std::{collections::HashSet, net::IpAddr};
-
+pub(super) fn bind(options: TunInboundConfig, context: ServerContext) -> Result<BoundTun> {
     ensure!(
         !options.name.is_empty()
             && options.name.len() < 16
@@ -50,10 +44,11 @@ pub fn bind(options: TunInboundConfig, context: ServerContext) -> Result<BoundTu
         Err(error) => return Err(error).context("check TUN interface name"),
     }
 
+    let vnet_hdr = true;
     let mut builder = tun_rs::DeviceBuilder::new()
         .name(&options.name)
         .mtu(options.mtu)
-        .offload(true)
+        .offload(vnet_hdr)
         .multi_queue(true)
         .packet_information(false);
     let mut addresses = HashSet::new();
@@ -88,15 +83,10 @@ pub fn bind(options: TunInboundConfig, context: ServerContext) -> Result<BoundTu
     Ok(BoundTun {
         name,
         run: Box::pin(crate::endpoint::run_workers(
-            crate::offload::queues(device, usize::from(options.mtu))?,
+            offload::queues(device, usize::from(options.mtu), vnet_hdr)?,
             usize::from(options.mtu),
             context,
             true,
         )),
     })
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn bind(_: TunInboundConfig, _: ServerContext) -> Result<BoundTun> {
-    anyhow::bail!("TUN inbounds are supported only on Linux")
 }

@@ -2,7 +2,12 @@
 use super::*;
 use bytes::Buf;
 use kotoconn_protocol::{BoxStream, ChunkBuffer};
-use std::{collections::VecDeque, io::IoSlice};
+use std::{
+    collections::VecDeque,
+    io::IoSlice,
+    task::{Poll, ready},
+};
+use tokio::sync::oneshot;
 
 pub(super) struct Attachment {
     pub peer: BoxStream,

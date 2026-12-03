@@ -14,16 +14,40 @@ use tun_rs::{
 
 const MAX_IP_PACKET: usize = 65575;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct Capabilities {
+    /// Whether the kernel TUN descriptor frames reads and writes with `VirtioNetHdr`.
+    /// Tied to `DeviceBuilder::offload(vnet_hdr)` because `tun-rs` sets `IFF_VNET_HDR`
+    /// during `TUNSETIFF` even if `TUNSETOFFLOAD` fails and `tcp_gso()` returns false.
+    pub vnet_hdr: bool,
+    /// Whether TCP GSO segmentation offload is active on the descriptor.
+    pub tcp_gso: bool,
+    /// Whether UDP GSO segmentation offload is active on the descriptor.
+    pub udp_gso: bool,
+}
+
+impl Capabilities {
+    fn from_device(device: &SyncDevice, vnet_hdr: bool) -> Self {
+        Self {
+            vnet_hdr,
+            tcp_gso: vnet_hdr && device.tcp_gso(),
+            udp_gso: vnet_hdr && device.udp_gso(),
+        }
+    }
+}
+
 pub(crate) struct Receiver {
     device: Arc<AsyncDevice>,
     mtu: usize,
+    vnet_hdr: bool,
 }
 
 pub(crate) struct Sender {
     device: Arc<AsyncDevice>,
+    caps: Capabilities,
 }
 
-pub(super) fn tcp_gso_header(
+pub(crate) fn tcp_gso_header(
     packet: &[u8],
     segment_size: u16,
 ) -> io::Result<[u8; VIRTIO_NET_HDR_LEN]> {
@@ -52,20 +76,22 @@ pub(super) fn tcp_gso_header(
     Ok(bytes)
 }
 
-fn split(device: AsyncDevice, mtu: usize) -> (Receiver, Sender) {
+fn split(device: AsyncDevice, mtu: usize, caps: Capabilities) -> (Receiver, Sender) {
     let device = Arc::new(device);
     (
         Receiver {
             device: device.clone(),
             mtu,
+            vnet_hdr: caps.vnet_hdr,
         },
-        Sender { device },
+        Sender { device, caps },
     )
 }
 
 pub(crate) fn queues(
     device: SyncDevice,
     mtu: usize,
+    vnet_hdr: bool,
 ) -> io::Result<Vec<impl FnOnce() -> io::Result<(Receiver, Sender)> + Send>> {
     let count = match std::thread::available_parallelism() {
         Ok(count) => count.get(),
@@ -82,7 +108,12 @@ pub(crate) fn queues(
     queues.insert(0, device);
     Ok(queues
         .into_iter()
-        .map(move |device| move || Ok(split(AsyncDevice::new(device)?, mtu)))
+        .map(move |device| {
+            move || {
+                let caps = Capabilities::from_device(&device, vnet_hdr);
+                Ok(split(AsyncDevice::new(device)?, mtu, caps))
+            }
+        })
         .collect())
 }
 
@@ -104,8 +135,8 @@ impl PacketReceive for Receiver {
         cx: &mut Context<'_>,
         buffer: &mut ReceiveBuffer,
     ) -> Poll<io::Result<Received>> {
-        let offload = self.device.tcp_gso();
-        let length = if offload {
+        let vnet_hdr = self.vnet_hdr;
+        let length = if vnet_hdr {
             MAX_IP_PACKET + VIRTIO_NET_HDR_LEN
         } else {
             self.mtu
@@ -115,7 +146,7 @@ impl PacketReceive for Receiver {
                 .lease
                 .get_or_insert_with(|| buffer.pool.acquire(length));
             let len = ready!(self.device.poll_recv(cx, lease.as_mut()))?;
-            let metadata = if offload {
+            let metadata = if vnet_hdr {
                 match normalize(&mut lease.as_mut()[..len]) {
                     Ok(metadata) => metadata,
                     Err(error) => {
@@ -132,7 +163,7 @@ impl PacketReceive for Receiver {
             let (bytes, allocation_size) = buffer.publish(len);
             return Poll::Ready(Ok(Received {
                 allocation_size,
-                bytes: if offload {
+                bytes: if vnet_hdr {
                     bytes.slice(VIRTIO_NET_HDR_LEN..)
                 } else {
                     bytes
@@ -146,11 +177,11 @@ impl PacketReceive for Receiver {
 
 impl PacketSend for Sender {
     fn tcp_gso(&self) -> bool {
-        self.device.tcp_gso()
+        self.caps.tcp_gso
     }
 
     fn udp_gso(&self) -> bool {
-        self.device.udp_gso()
+        self.caps.udp_gso
     }
 
     async fn send_udp_segments(
@@ -159,6 +190,7 @@ impl PacketSend for Sender {
         payload: &[Bytes],
         size: u16,
     ) -> io::Result<()> {
+        debug_assert!(self.caps.udp_gso && self.caps.vnet_hdr);
         let ip_len = match header.first().map(|b| b >> 4) {
             Some(4) => 20,
             Some(6) => 40,
@@ -187,6 +219,7 @@ impl PacketSend for Sender {
         payload: &[Bytes],
         segment_size: u16,
     ) -> io::Result<()> {
+        debug_assert!(self.caps.tcp_gso && self.caps.vnet_hdr);
         let virtio = tcp_gso_header(header, segment_size)?;
         send_vectors(&self.device, Some(&virtio), header, payload).await
     }
@@ -196,7 +229,7 @@ impl PacketSend for Sender {
         header: &[u8],
         payload: &[T],
     ) -> io::Result<()> {
-        if self.device.tcp_gso() {
+        if self.caps.vnet_hdr {
             let virtio = [0; VIRTIO_NET_HDR_LEN];
             send_vectors(&self.device, Some(&virtio), header, payload).await
         } else {
@@ -205,7 +238,7 @@ impl PacketSend for Sender {
     }
 
     fn poll_send(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>> {
-        if !self.device.tcp_gso() {
+        if !self.caps.vnet_hdr {
             return self.device.poll_send(cx, bytes);
         }
         let header = [0; VIRTIO_NET_HDR_LEN];
@@ -286,7 +319,7 @@ fn invalid(message: &str) -> io::Error {
 /// Normalize lengths in place. Linux has already validated or scheduled the
 /// transport checksum; retain that fact instead of computing and verifying it.
 /// Structural validation still runs here and in the common decoder.
-pub(super) fn normalize(frame: &mut [u8]) -> io::Result<(bool, Option<u16>)> {
+pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<(bool, Option<u16>)> {
     let header = VirtioNetHdr::decode(frame)?;
     let packet = &mut frame[VIRTIO_NET_HDR_LEN..];
     let gso = header.gso_type != 0;

@@ -1,0 +1,307 @@
+use super::{Fragment, FragmentKey, Packet, complete_transport_header, parse};
+use crate::reassembly::{Lease, Limits};
+use ahash::AHashMap as HashMap;
+use bytes::Bytes;
+use smoltcp::wire::IpProtocol;
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
+
+pub(crate) const REASSEMBLY_LIFETIME: Duration = Duration::from_secs(60);
+const MAX_ACTIVE_ASSEMBLIES: usize = 1024;
+const MAX_FRAGMENTS_PER_DATAGRAM: usize = 128;
+
+struct Assembly {
+    binding: Option<Arc<crate::fragments::Binding>>,
+    lease: Lease,
+    expires: Instant,
+    ranges: smoltcp::storage::Assembler,
+    data: Vec<u8>,
+    protocol: IpProtocol,
+    prefix_len: usize,
+    total: Option<usize>,
+    fragments: usize,
+}
+
+const ASSEMBLY_METADATA: usize = std::mem::size_of::<(FragmentKey, Assembly)>();
+
+/// Per-worker IP datagram reassembler holding only active in-progress assemblies.
+///
+/// `fragments::Routes` is the single authority for RFC 5722 rejected IPv6
+/// identities; when an IPv6 assembly violates RFC 5722 or RFC 7112 here, its
+/// storage is freed immediately and its `Binding` is marked rejected so the
+/// worker retires the identity into `Routes`.
+pub(crate) struct Decoder {
+    fragments: HashMap<FragmentKey, Assembly>,
+    limits: Limits,
+    max_assemblies: usize,
+    next_expiry: Option<Instant>,
+}
+
+impl Default for Decoder {
+    fn default() -> Self {
+        Self::new(Limits::default())
+    }
+}
+
+impl Decoder {
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            fragments: HashMap::new(),
+            limits,
+            max_assemblies: MAX_ACTIVE_ASSEMBLIES,
+            next_expiry: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_max_assemblies(limits: Limits, max_assemblies: usize) -> Self {
+        Self {
+            fragments: HashMap::new(),
+            limits,
+            max_assemblies,
+            next_expiry: None,
+        }
+    }
+
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.fragments.is_empty() {
+            None
+        } else {
+            self.next_expiry
+        }
+    }
+
+    /// Reclaim one incomplete datagram under shared pressure. Rejected IPv6
+    /// identities live in `fragments::Routes`, outside this table, so pressure
+    /// reclamation never bypasses RFC 5722.
+    pub fn discard_oldest(&mut self) -> Option<Arc<crate::fragments::Binding>> {
+        let key = self
+            .fragments
+            .iter()
+            .min_by_key(|(_, assembly)| assembly.expires)
+            .map(|(key, _)| *key)?;
+        self.fragments.remove(&key)?.binding
+    }
+
+    pub fn expire(&mut self, now: Instant) {
+        // Ordinary packet processing must not scan an unbounded fragment table.
+        // A completed earliest assembly may cause one early wake, which is safe.
+        if self.next_expiry.is_some_and(|at| at <= now) {
+            self.fragments.retain(|_, a| a.expires > now);
+            self.next_expiry = self.fragments.values().map(|a| a.expires).min();
+        }
+    }
+
+    pub fn decode<'a>(&mut self, data: &'a [u8], now: Instant) -> Option<Packet<'a>> {
+        parse(data)?.decode(self, now)
+    }
+
+    pub fn decode_fragment<'a>(
+        &mut self,
+        data: &'a [u8],
+        now: Instant,
+        binding: &Arc<crate::fragments::Binding>,
+    ) -> Option<Packet<'a>> {
+        if binding.is_rejected() {
+            if self.fragments.get(&binding.key).is_some_and(|assembly| {
+                assembly
+                    .binding
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, binding))
+            }) {
+                self.fragments.remove(&binding.key);
+            }
+            return None;
+        }
+        if !binding.active(now) {
+            return None;
+        }
+        let parsed = parse(data)?;
+        debug_assert_eq!(parsed.fragment_key(), Some(binding.key));
+        if self.fragments.get(&binding.key).is_some_and(|assembly| {
+            assembly
+                .binding
+                .as_ref()
+                .is_none_or(|old| !Arc::ptr_eq(old, binding))
+        }) {
+            // A reused ID must not inherit an expired or completed assembly.
+            self.fragments.remove(&binding.key);
+        }
+        parsed.decode_with(self, now, Some(binding))
+    }
+
+    pub fn retains(&self, binding: &Arc<crate::fragments::Binding>) -> bool {
+        self.fragments.get(&binding.key).is_some_and(|assembly| {
+            assembly
+                .binding
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, binding))
+        })
+    }
+
+    fn reject_ipv6(&mut self, key: FragmentKey, binding: Option<&Arc<crate::fragments::Binding>>) {
+        self.fragments.remove(&key);
+        if let Some(binding) = binding {
+            binding.reject();
+        }
+    }
+
+    pub(super) fn reassemble(
+        &mut self,
+        key: FragmentKey,
+        protocol: IpProtocol,
+        fragment: Fragment,
+        data: &[u8],
+        now: Instant,
+        binding: Option<&Arc<crate::fragments::Binding>>,
+    ) -> Option<Bytes> {
+        let Fragment {
+            offset,
+            more,
+            prefix_len,
+            ..
+        } = fragment;
+        // SAFETY: Parsing validates the IP length and derives the byte offset
+        // from the fragment header's 13-bit field for either address family.
+        debug_assert!(prefix_len <= 65535);
+        debug_assert!(offset <= 0xfff8 && offset.is_multiple_of(8));
+        self.expire(now);
+
+        let ipv4 = key.is_ipv4();
+        if !self.fragments.contains_key(&key) {
+            if !matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
+                return None;
+            }
+            if !ipv4 && offset == 0 && !complete_transport_header(protocol, data) {
+                if let Some(binding) = binding {
+                    binding.reject();
+                }
+                return None;
+            }
+            if self.fragments.len() >= self.max_assemblies {
+                return None;
+            }
+            let lease = self.limits.reserve(ASSEMBLY_METADATA, now)?;
+            let expires = binding
+                .as_ref()
+                .map_or(now + REASSEMBLY_LIFETIME, |binding| binding.expires);
+            self.next_expiry = Some(self.next_expiry.map_or(expires, |at| at.min(expires)));
+            self.fragments.insert(
+                key,
+                Assembly {
+                    binding: binding.cloned(),
+                    lease,
+                    expires,
+                    ranges: smoltcp::storage::Assembler::new(),
+                    data: Vec::new(),
+                    protocol,
+                    prefix_len,
+                    total: None,
+                    fragments: 0,
+                },
+            );
+        }
+        let assembly = self.fragments.get_mut(&key)?;
+        let assembly_binding = assembly.binding.clone();
+
+        let end = offset + data.len();
+        if ipv4 {
+            assembly.prefix_len = assembly.prefix_len.max(prefix_len);
+        }
+        let prefix_len = if ipv4 {
+            assembly.prefix_len
+        } else {
+            prefix_len
+        };
+        if data.is_empty()
+            || end > 65535 - prefix_len
+            || prefix_len != assembly.prefix_len
+            || (!ipv4 && offset == 0 && !complete_transport_header(protocol, data))
+            || protocol != assembly.protocol
+            || (more && !data.len().is_multiple_of(8))
+            || assembly.fragments >= MAX_FRAGMENTS_PER_DATAGRAM
+            || assembly
+                .total
+                .is_some_and(|total| end > total || (!more && end != total))
+            || (!more && assembly.data.len() > end)
+            || (!ipv4
+                && assembly
+                    .ranges
+                    .iter_data()
+                    .any(|(start, stop)| start < end && stop > offset))
+            || assembly.data.len() > 65535 - prefix_len
+        {
+            if ipv4 {
+                self.fragments.remove(&key);
+            } else {
+                // RFC 5722: free the IPv6 assembly immediately and mark its
+                // binding so `Routes` retains only its compact identity.
+                self.reject_ipv6(key, binding.or(assembly_binding.as_ref()));
+            }
+            return None;
+        }
+
+        let length = assembly.data.len().max(end);
+        // Reject growth before allocating or zeroing attacker-selected offsets.
+        let required = assembly.data.capacity().max(length);
+        if !assembly.lease.resize(ASSEMBLY_METADATA + required, now) {
+            self.fragments.remove(&key);
+            return None;
+        }
+
+        // Avoid Vec's geometric growth exceeding the reserved allowance or crowding
+        // out concurrent interleaved datagrams. The allocator may still supply
+        // extra capacity, which must also be charged.
+        assembly.data.reserve_exact(length - assembly.data.len());
+        if !assembly
+            .lease
+            .resize(ASSEMBLY_METADATA + assembly.data.capacity(), now)
+        {
+            self.fragments.remove(&key);
+            return None;
+        }
+
+        if assembly.ranges.add(offset, data.len()).is_err() {
+            if ipv4 {
+                self.fragments.remove(&key);
+            } else {
+                self.reject_ipv6(key, binding.or(assembly_binding.as_ref()));
+            }
+            return None;
+        }
+        assembly.fragments += 1;
+        if !more {
+            assembly.total = Some(end);
+        }
+
+        // SAFETY: `reserve_exact` and the lease check above already budgeted
+        // `capacity >= length` where `length = max(len, end)` and `end = offset + data.len()`,
+        // so appending or resizing up to `length` cannot reallocate past the lease,
+        // and `offset..end` lies within the initialized slice on the overwrite branch.
+        debug_assert!(assembly.data.capacity() >= length);
+        if offset == assembly.data.len() {
+            assembly.data.extend_from_slice(data);
+        } else if offset > assembly.data.len() {
+            assembly.data.resize(offset, 0);
+            assembly.data.extend_from_slice(data);
+        } else {
+            if length > assembly.data.len() {
+                assembly.data.resize(length, 0);
+            }
+            debug_assert!(offset <= end && end <= assembly.data.len());
+            debug_assert_eq!(end - offset, data.len());
+            assembly.data[offset..end].copy_from_slice(data);
+        }
+        if assembly.total != Some(assembly.ranges.peek_front()) {
+            return None;
+        }
+        let assembly = self.fragments.remove(&key)?;
+        if binding.is_some_and(|binding| binding.is_rejected()) {
+            return None;
+        }
+        assembly.lease.complete(now);
+        // Drop any spare capacity from allocator rounding so downstream queues
+        // charging `payload.len()` account for actual retained storage.
+        Some(Bytes::from(assembly.data.into_boxed_slice()))
+    }
+}

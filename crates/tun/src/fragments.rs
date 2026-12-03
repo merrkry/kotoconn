@@ -15,14 +15,19 @@ use std::{
 };
 use tokio::{sync::Notify, time::Instant};
 
+const MAX_PENDING_FRAGMENTS: usize = 128;
+const MAX_ENTRIES_PER_SHARD: usize = 1024;
+const MAX_IPV6_IDENTITIES_PER_SHARD: usize = 1024;
+
 pub(crate) struct Binding {
     pub key: FragmentKey,
     pub expires: Instant,
     shard: usize,
     active: AtomicBool,
-    /// Set when an unsupported-protocol fragment (e.g. ICMPv6) conflicts with
-    /// an existing IPv6 fragment identity, regardless of worker delivery order.
-    conflicted: AtomicBool,
+    /// Set when an IPv6 fragment identity is poisoned (e.g. overlapping or
+    /// conflicting transport headers, including ICMPv6), regardless of worker
+    /// delivery order.
+    rejected: AtomicBool,
     _lease: Lease,
 }
 
@@ -31,8 +36,12 @@ impl Binding {
         now < self.expires && self.active.load(Ordering::Acquire)
     }
 
-    pub fn is_conflicted(&self) -> bool {
-        self.conflicted.load(Ordering::Acquire)
+    pub fn reject(&self) -> bool {
+        !self.rejected.swap(true, Ordering::AcqRel)
+    }
+
+    pub fn is_rejected(&self) -> bool {
+        self.rejected.load(Ordering::Acquire)
     }
 }
 
@@ -46,6 +55,9 @@ pub(crate) struct Pending {
 impl Pending {
     fn push(&mut self, frame: Received, now: Instant) -> bool {
         debug_assert!(frame.allocation_size >= frame.bytes.len());
+        if self.frames.len() >= MAX_PENDING_FRAGMENTS {
+            return false;
+        }
         let retained = self.retained + frame.allocation_size;
         let capacity = self.frames.capacity().max(self.frames.len() + 1);
         if !self
@@ -105,18 +117,94 @@ const ENTRY_BYTES: usize =
 #[derive(Default)]
 struct Shard {
     entries: HashMap<FragmentKey, Entry>,
+    /// Number of active IPv6 entries in `entries`. Together with `rejected`,
+    /// total IPv6 fragment identities per shard are bounded by
+    /// `max_ipv6_identities`, so poisoning converts an active entry into a
+    /// compact rejection in place and never evicts live RFC 5722 rejections
+    /// before their original expiry.
+    active_ipv6: usize,
     next_expiry: Option<Instant>,
+    rejected: HashMap<FragmentKey, Instant>,
+    next_rejected_expiry: Option<Instant>,
 }
 
 impl Shard {
+    fn insert_entry(&mut self, key: FragmentKey, entry: Entry) {
+        let replaced = self.entries.insert(key, entry);
+        debug_assert!(replaced.is_none());
+        if key.is_ipv6() {
+            self.active_ipv6 += 1;
+        }
+    }
+
+    fn remove_entry(&mut self, key: &FragmentKey) -> Option<Entry> {
+        let entry = self.entries.remove(key)?;
+        if key.is_ipv6() {
+            debug_assert!(self.active_ipv6 > 0);
+            self.active_ipv6 -= 1;
+        }
+        Some(entry)
+    }
+
+    fn is_rejected(&mut self, key: &FragmentKey, now: Instant) -> bool {
+        let Some(&expires) = self.rejected.get(key) else {
+            return false;
+        };
+        if expires <= now {
+            self.expire(now);
+            return false;
+        }
+        true
+    }
+
+    fn record_rejected(&mut self, key: FragmentKey, expires: Instant, now: Instant) -> bool {
+        if !key.is_ipv6() || expires <= now || self.rejected.contains_key(&key) {
+            return false;
+        }
+        self.rejected.insert(key, expires);
+        let earlier = self.next_rejected_expiry.is_none_or(|at| expires < at);
+        if earlier {
+            self.next_rejected_expiry = Some(expires);
+        }
+        earlier
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        let active = if self.entries.is_empty() {
+            None
+        } else {
+            self.next_expiry
+        };
+        let rejected = if self.rejected.is_empty() {
+            None
+        } else {
+            self.next_rejected_expiry
+        };
+        match (active, rejected) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
+    }
+
     fn expire(&mut self, now: Instant) {
         if self.next_expiry.is_some_and(|at| at <= now) {
-            self.entries.retain(|_, entry| entry.binding.expires > now);
+            self.entries.retain(|key, entry| {
+                let keep = entry.binding.expires > now;
+                if !keep && key.is_ipv6() {
+                    debug_assert!(self.active_ipv6 > 0);
+                    self.active_ipv6 -= 1;
+                }
+                keep
+            });
             self.next_expiry = self
                 .entries
                 .values()
                 .map(|entry| entry.binding.expires)
                 .min();
+        }
+        if self.next_rejected_expiry.is_some_and(|at| at <= now) {
+            self.rejected.retain(|_, &mut expires| expires > now);
+            self.next_rejected_expiry = self.rejected.values().copied().min();
         }
     }
 }
@@ -124,15 +212,33 @@ impl Shard {
 pub(crate) struct Routes {
     shards: Vec<Mutex<Shard>>,
     limits: Limits,
+    max_entries: usize,
+    max_ipv6_identities: usize,
     changed: Notify,
 }
 
 impl Routes {
     pub fn new(count: usize, limits: Limits) -> Self {
+        Self::with_caps(
+            count,
+            limits,
+            MAX_ENTRIES_PER_SHARD,
+            MAX_IPV6_IDENTITIES_PER_SHARD,
+        )
+    }
+
+    pub(crate) fn with_caps(
+        count: usize,
+        limits: Limits,
+        max_entries: usize,
+        max_ipv6_identities: usize,
+    ) -> Self {
         debug_assert!(count > 0);
         Self {
             shards: (0..count).map(|_| Mutex::new(Shard::default())).collect(),
             limits,
+            max_entries,
+            max_ipv6_identities,
             changed: Notify::new(),
         }
     }
@@ -162,24 +268,36 @@ impl Routes {
         let mut state = self.lock(shard);
         state.expire(now);
 
-        if let std::collections::hash_map::Entry::Vacant(entry) = state.entries.entry(key) {
-            if !admit_new {
+        if key.is_ipv6() && state.is_rejected(&key, now) {
+            return None;
+        }
+
+        if !state.entries.contains_key(&key) {
+            if !admit_new || state.entries.len() >= self.max_entries {
+                return None;
+            }
+            if key.is_ipv6() && state.active_ipv6 + state.rejected.len() >= self.max_ipv6_identities
+            {
                 return None;
             }
             let lease = self.limits.reserve(ENTRY_BYTES, now)?;
             let expires = now + REASSEMBLY_LIFETIME;
-            entry.insert(Entry {
-                binding: Arc::new(Binding {
-                    key,
-                    expires,
-                    shard,
-                    active: AtomicBool::new(true),
-                    conflicted: AtomicBool::new(false),
-                    _lease: lease,
-                }),
-                owner: None,
-                pending: None,
-            });
+            state.insert_entry(
+                key,
+                Entry {
+                    binding: Arc::new(Binding {
+                        key,
+                        expires,
+                        shard,
+                        active: AtomicBool::new(true),
+                        rejected: AtomicBool::new(false),
+                        _lease: lease,
+                    }),
+                    owner: None,
+                    pending: None,
+                },
+            );
+            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
             if state.next_expiry.is_none_or(|at| expires < at) {
                 state.next_expiry = Some(expires);
                 // Notify stores a permit if the endpoint has not started waiting.
@@ -187,16 +305,19 @@ impl Routes {
             }
         }
 
-        // SAFETY: This call found or inserted the key while holding the shard lock.
-        let entry = state.entries.get_mut(&key).expect("fragment route entry");
         if !admit_new {
             // An unsupported-protocol fragment (ICMPv6) shares this IPv6 identity
-            // with an admitted TCP/UDP entry: poison the binding immediately and
-            // drop any pending frames. If an owner already holds partial state,
-            // forward a zero-payload marker so the owner frees its assembly promptly.
-            let newly_conflicted = !entry.binding.conflicted.swap(true, Ordering::AcqRel);
-            entry.pending = None;
-            return (newly_conflicted)
+            // with an admitted TCP/UDP entry: drop the active entry and its lease
+            // immediately, convert its reserved slot into a compact rejection,
+            // and notify the owner if partial state already exists.
+            // SAFETY: The missing-key branch above returns early when `!admit_new`.
+            let entry = state.remove_entry(&key).expect("fragment route entry");
+            let newly_rejected = entry.binding.reject();
+            if state.record_rejected(key, entry.binding.expires, now) {
+                self.changed.notify_one();
+            }
+            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
+            return newly_rejected
                 .then_some(entry.owner)
                 .flatten()
                 .map(|owner| Delivery {
@@ -211,9 +332,26 @@ impl Routes {
                     pending: None,
                 });
         }
-        if entry.binding.is_conflicted() {
+
+        // SAFETY: This call found or inserted the key while holding the shard lock.
+        if state
+            .entries
+            .get(&key)
+            .expect("fragment route entry")
+            .binding
+            .is_rejected()
+        {
+            // SAFETY: Checked present immediately above under the same shard lock.
+            let entry = state.remove_entry(&key).expect("fragment route entry");
+            if state.record_rejected(key, entry.binding.expires, now) {
+                self.changed.notify_one();
+            }
+            debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
             return None;
         }
+
+        // SAFETY: The entry remains present under the same shard lock.
+        let entry = state.entries.get_mut(&key).expect("fragment route entry");
         if entry.owner.is_none() {
             entry.owner = first_owner;
         }
@@ -240,22 +378,50 @@ impl Routes {
             .expect("pending fragments")
             .push(frame, now)
         {
-            state.entries.remove(&key);
+            state.remove_entry(&key);
         }
         None
     }
 
-    pub fn finish(&self, binding: &Arc<Binding>) {
+    /// Reconcile a binding's route entry after decoder processing or eviction:
+    /// move rejected IPv6 identities into the compact rejection table, or remove
+    /// entries no longer retained by `decoder`.
+    pub fn settle(&self, binding: &Arc<Binding>, decoder: &crate::packet::Decoder, now: Instant) {
+        if binding.is_rejected() {
+            self.reject(binding, now);
+        } else if !decoder.retains(binding) {
+            self.finish(binding);
+        }
+    }
+
+    fn finish(&self, binding: &Arc<Binding>) {
         let mut state = self.lock(binding.shard);
         if state
             .entries
             .get(&binding.key)
             .is_some_and(|entry| Arc::ptr_eq(&entry.binding, binding))
         {
-            state.entries.remove(&binding.key);
+            state.remove_entry(&binding.key);
             // Keep the scheduled deadline until the next expiry scan. Clearing
             // it here would wake the supervisor for every completed datagram.
         }
+    }
+
+    /// Retire an active binding into the compact RFC 5722 rejection table,
+    /// converting its reserved IPv6 slot in place and releasing its lease.
+    fn reject(&self, binding: &Arc<Binding>, now: Instant) {
+        let mut state = self.lock(binding.shard);
+        state.expire(now);
+        binding.reject();
+        let removed = state
+            .entries
+            .get(&binding.key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.binding, binding))
+            && state.remove_entry(&binding.key).is_some();
+        if removed && state.record_rejected(binding.key, binding.expires, now) {
+            self.changed.notify_one();
+        }
+        debug_assert!(state.active_ipv6 + state.rejected.len() <= self.max_ipv6_identities);
     }
 
     /// Orphans have no decoder owner yet. Reclaim their oldest retained batch
@@ -269,7 +435,7 @@ impl Routes {
             .min_by_key(|(_, entry)| entry.binding.expires)
             .map(|(key, _)| *key);
         if let Some(key) = key {
-            state.entries.remove(&key);
+            state.remove_entry(&key);
             true
         } else {
             false
@@ -284,7 +450,7 @@ impl Routes {
                 .shards
                 .iter()
                 .enumerate()
-                .filter_map(|(index, _)| self.lock(index).next_expiry)
+                .filter_map(|(index, _)| self.lock(index).next_deadline())
                 .min();
             tokio::select! {
                 _ = self.changed.notified() => {},
@@ -389,9 +555,7 @@ mod tests {
             if let Some(packet) = decoder.decode_fragment(&frame.bytes, now, &delivery.binding) {
                 result.push(packet.into_owned());
             }
-            if !decoder.retains(&delivery.binding) && !delivery.binding.is_conflicted() {
-                routes.finish(&delivery.binding);
-            }
+            routes.settle(&delivery.binding, decoder, now);
         };
         if let Some(pending) = &mut delivery.pending {
             for frame in pending.frames.drain(..) {
@@ -591,12 +755,29 @@ mod tests {
         assert_eq!(conflicting.owner, 1);
         assert!(Arc::ptr_eq(&binding, &conflicting.binding));
         assert!(decode(&routes, &mut decoder, conflicting, now).is_empty());
+        assert!(binding.is_rejected());
+        assert!(!decoder.retains(&binding));
         for frame in &frames[1..] {
-            let delivery = route(&routes, received(frame.to_vec()), now).unwrap();
-            assert!(decode(&routes, &mut decoder, delivery, now).is_empty());
+            assert!(
+                route(&routes, received(frame.to_vec()), now).is_none(),
+                "rejected IPv6 identity must drop subsequent fragments at routing"
+            );
         }
-        assert!(decoder.retains(&binding));
-        assert!(binding.active(now + Duration::from_secs(59)));
-        assert!(!binding.active(now + REASSEMBLY_LIFETIME));
+        assert!(
+            route(
+                &routes,
+                received(frames[0].to_vec()),
+                now + Duration::from_secs(59)
+            )
+            .is_none()
+        );
+        // After the original 60s lifetime expires, the fragment ID is reusable.
+        let reused = route(
+            &routes,
+            received(frames[0].to_vec()),
+            now + REASSEMBLY_LIFETIME,
+        )
+        .unwrap();
+        assert!(!Arc::ptr_eq(&binding, &reused.binding));
     }
 }
