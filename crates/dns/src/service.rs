@@ -332,15 +332,13 @@ mod tests {
         sync::atomic::{AtomicUsize, Ordering},
         time::Duration,
     };
-    use tokio::{
-        io::{AsyncReadExt, AsyncWriteExt},
-        sync::Notify,
-    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     struct CountingTcpConnector {
         scope: Scope,
         dials: Arc<AtomicUsize>,
-        gate: Arc<Notify>,
+        started: CancellationToken,
+        release: CancellationToken,
     }
 
     impl Connector for CountingTcpConnector {
@@ -354,10 +352,12 @@ mod tests {
 
         fn tcp_scoped(&self, _: Endpoint, _: Scope) -> BoxFuture<'_, Result<BoxStream>> {
             let dials = self.dials.clone();
-            let gate = self.gate.clone();
+            let started = self.started.clone();
+            let release = self.release.clone();
             Box::pin(async move {
                 dials.fetch_add(1, Ordering::AcqRel);
-                gate.notified().await;
+                started.cancel();
+                release.cancelled().await;
                 let (client, mut server) = tokio::io::duplex(4096);
                 self.scope.spawn(async move {
                     while let Ok(len) = server.read_u16().await {
@@ -387,15 +387,17 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_queries_share_single_tcp_dial() -> Result<()> {
         let scope = Scope::new();
         let dials = Arc::new(AtomicUsize::new(0));
-        let gate = Arc::new(Notify::new());
+        let started = CancellationToken::new();
+        let release = CancellationToken::new();
         let carrier = Arc::new(CountingTcpConnector {
             scope: scope.clone(),
             dials: dials.clone(),
-            gate: gate.clone(),
+            started: started.clone(),
+            release: release.clone(),
         });
         let service = Arc::new(Service::new(
             DnsServiceConfig {
@@ -417,19 +419,22 @@ mod tests {
             Name::from_ascii("example.").unwrap(),
             RecordType::A,
         ));
-        let mut tasks = Vec::new();
-        for id in 1..=8 {
-            let service = service.clone();
-            let mut req = query.clone();
-            req.metadata.id = id;
-            tasks.push(tokio::spawn(async move {
-                service.query(DnsRequest::from(req)).await
-            }));
-        }
-        tokio::task::yield_now().await;
-        gate.notify_waiters();
-        for task in tasks {
-            let response = task.await??;
+        let futures: Vec<_> = (1..=8)
+            .map(|id| {
+                let service = service.clone();
+                let mut req = query.clone();
+                req.metadata.id = id;
+                async move { service.query(DnsRequest::from(req)).await }
+            })
+            .collect();
+        let mut all = Box::pin(futures_util::future::join_all(futures));
+        // One poll registers all 8 queries in `acquire_tcp` while the single
+        // spawned dial task waits on `release`.
+        assert!(futures_util::poll!(&mut all).is_pending());
+        started.cancelled().await;
+        release.cancel();
+        for result in all.await {
+            let response = result?;
             assert_eq!(response.answers.len(), 1);
         }
         assert_eq!(dials.load(Ordering::Acquire), 1);

@@ -757,8 +757,14 @@ mod tests {
         let out_edns = parsed.edns.unwrap();
         assert_eq!(out_edns.version(), 0);
         assert!(out_edns.options().as_ref().is_empty());
+    }
 
-        // Truncated EDNS responses must retain OPT within the advertised UDP budget.
+    #[tokio::test]
+    async fn truncated_edns_reply_retains_opt() {
+        // With a 512-byte UDP limit, header (12) + question for "example." (13)
+        // take 25 bytes. Two 226-byte TXT records take 2 * 239 = 478 bytes
+        // (503 total), leaving 9 bytes, which is too small for the 11-byte OPT
+        // record so Hickory's first pass drops OPT and the `encode` fallback runs.
         struct LargeAnswer;
         impl Handler for LargeAnswer {
             fn handle(
@@ -770,7 +776,7 @@ mod tests {
                     let (mut message, _) = request.into_parts();
                     message.metadata.message_type = MessageType::Response;
                     let qname = message.queries[0].name.clone();
-                    for _ in 0..10 {
+                    for _ in 0..4 {
                         message
                             .answers
                             .push(hickory_server::proto::rr::Record::from_rdata(
@@ -778,7 +784,7 @@ mod tests {
                                 60,
                                 hickory_server::proto::rr::RData::TXT(
                                     hickory_server::proto::rr::rdata::TXT::new(vec![
-                                        "x".repeat(100),
+                                        "x".repeat(226),
                                     ]),
                                 ),
                             ));
@@ -789,15 +795,19 @@ mod tests {
                 })
             }
         }
-        let large_responder =
-            Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(LargeAnswer));
-        let mut edns_512 = plain.clone();
+        let responder = Responder::new(InboundId(std::num::NonZeroU64::MIN), Arc::new(LargeAnswer));
+        let mut query = Message::query();
+        query.metadata.id = 19;
+        query.queries.push(hickory_server::proto::op::Query::query(
+            "example.".parse().unwrap(),
+            RecordType::TXT,
+        ));
         let mut edns = Edns::new();
         edns.set_max_payload(512);
-        edns_512.edns = Some(edns);
-        let reply = large_responder
+        query.edns = Some(edns);
+        let reply = responder
             .respond(
-                edns_512.to_vec().unwrap(),
+                query.to_vec().unwrap(),
                 "127.0.0.1:53".parse().unwrap(),
                 TransportProtocol::Udp,
             )
