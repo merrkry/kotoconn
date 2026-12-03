@@ -13,7 +13,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from types import FrameType
@@ -294,8 +294,7 @@ class Process:
         json_output: bool = False,
         env: dict[str, str] | None = None,
     ):
-        self.events = queue.Queue()
-        self.lines = []
+        self.events: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self.log = log.open("w")
         self.process = subprocess.Popen(
             argv,
@@ -320,12 +319,18 @@ class Process:
             for line in self.stdout:
                 self.log.write(line)
                 self.log.flush()
-                self.lines.append(line)
                 try:
                     value = json.loads(line)
-                    self.events.put(value)
                 except json.JSONDecodeError:
-                    self.events.put({"text": line})
+                    continue
+                if isinstance(value, dict) and (
+                    "event" in value
+                    or (
+                        isinstance(value.get("fields"), dict)
+                        and "event" in value["fields"]
+                    )
+                ):
+                    self.events.put(value)
         finally:
             self.events.put(None)
 
@@ -361,11 +366,11 @@ class Process:
         self.log.close()
 
 
-def daemon_environment(binary: Path):
+def daemon_environment(binary: Path, *, rust_log: str = "info,kotoconn_tun=debug"):
     # Load the native library staged beside the daemon.
     return dict(
         os.environ,
-        RUST_LOG="info,kotoconn_tun=debug",
+        RUST_LOG=rust_log,
         LD_LIBRARY_PATH=str(binary.parent),
     )
 
@@ -382,6 +387,7 @@ class Daemon(Process):
         idle_ms: int = 30000,
         outbound: str = "direct",
         auto_route: bool = False,
+        rust_log: str = "info,kotoconn_tun=debug",
     ):
         directory.mkdir(parents=True, exist_ok=False)
         config_path = policy(directory, mtu, idle_ms, outbound, auto_route)
@@ -400,7 +406,7 @@ class Daemon(Process):
         super().__init__(
             argv,
             directory / "daemon.log",
-            env=daemon_environment(binary),
+            env=daemon_environment(binary, rust_log=rust_log),
         )
         try:
             self.event("daemon_ready")
@@ -426,11 +432,8 @@ class Daemon(Process):
 
 
 def digest(path: Path):
-    value = hashlib.sha256()
     with path.open("rb") as source:
-        for chunk in iter(lambda: source.read(1024 * 1024), b""):
-            value.update(chunk)
-    return value.hexdigest()
+        return hashlib.file_digest(source, "sha256").hexdigest()
 
 
 def network_snapshot():
@@ -515,11 +518,16 @@ def traffic(
             if inject:
                 inject.send()
             while not stop.wait(0.1):
+                try:
+                    daemon_res = resource(daemon.process.pid)
+                    generator_res = resource(tool.process.pid)
+                except FileNotFoundError, ProcessLookupError:
+                    break
                 samples.append(
                     {
                         "seconds": time.monotonic() - started,
-                        "daemon": resource(daemon.process.pid),
-                        "generator": resource(tool.process.pid),
+                        "daemon": daemon_res,
+                        "generator": generator_res,
                     }
                 )
                 if inject:

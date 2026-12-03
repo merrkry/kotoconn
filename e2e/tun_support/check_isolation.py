@@ -247,12 +247,20 @@ def main():
             f"and unchanged host networking: {directory}"
         )
     finally:
-        for child in children:
-            if child.poll() is None:
-                child.send_signal(signal.SIGINT)
-                child.wait(timeout=CLEANUP_TIMEOUT)
-        for log in logs:
-            log.close()
+        try:
+            for child in children:
+                if child.poll() is None:
+                    child.send_signal(signal.SIGINT)
+            for child in children:
+                if child.poll() is None:
+                    try:
+                        child.wait(timeout=CLEANUP_TIMEOUT)
+                    except subprocess.TimeoutExpired:
+                        child.kill()
+                        child.wait(timeout=5)
+        finally:
+            for log in logs:
+                log.close()
 
 
 if __name__ == "__main__":

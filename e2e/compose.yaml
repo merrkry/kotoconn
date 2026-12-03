@@ -5,11 +5,6 @@ services:
     command: [-u, /tests/traffic.py, serve]
     volumes:
       - ./traffic.py:/tests/traffic.py:ro
-    healthcheck:
-      test: [CMD, python, /tests/traffic.py, ready]
-      interval: 1s
-      timeout: 2s
-      retries: 30
   kotoconn:
     image: ${KOTOCONN_IMAGE:?Build the E2E image first}
     volumes:

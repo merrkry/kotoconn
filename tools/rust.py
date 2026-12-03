@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -26,8 +27,29 @@ def zig_target(target: str):
     return target + ".2.28" if target.endswith("-linux-gnu") else target
 
 
-def environment(target: str) -> dict[str, str]:
-    return libnode.environment(target, cronet.environment(target))
+def target_dir() -> Path:
+    configured = os.environ.get("CARGO_TARGET_DIR")
+    return Path(configured).resolve() if configured else ROOT / "target"
+
+
+def ensure_smoltcp():
+    if not (ROOT / "external/smoltcp/Cargo.toml").is_file():
+        raise RuntimeError(
+            "external/smoltcp/Cargo.toml is missing; "
+            "run `git submodule update --init --recursive`"
+        )
+
+
+def environment(
+    target: str,
+    *,
+    needs_libnode: bool = True,
+    needs_cronet: bool = True,
+) -> dict[str, str]:
+    env = cronet.environment(target) if needs_cronet else dict(os.environ)
+    if needs_libnode:
+        env = libnode.environment(target, env)
+    return env
 
 
 def native_libraries(target: str) -> list[Path]:
@@ -64,13 +86,14 @@ def ensure_target(target: str):
 def stage_anytls_interop(target: str):
     target = linux_target(target)
     ensure_target(target)
+    cargo_target = target_dir()
     result = subprocess.run(
         [
             "cargo-zigbuild",
             "test",
             "--locked",
             "--target-dir",
-            str(ROOT / "target"),
+            str(cargo_target),
             "--target",
             zig_target(target),
             "-p",
@@ -82,7 +105,7 @@ def stage_anytls_interop(target: str):
             "--message-format=json-render-diagnostics",
         ],
         cwd=ROOT,
-        env=environment(target),
+        env=environment(target, needs_libnode=False, needs_cronet=False),
         check=True,
         text=True,
         stdout=subprocess.PIPE,
@@ -108,6 +131,7 @@ def main():
     parser.add_argument("command")
     args, extra = parser.parse_known_args()
     target = host_target()
+    ensure_smoltcp()
 
     if args.command == "stage":
         stage = argparse.ArgumentParser()
@@ -115,12 +139,13 @@ def main():
         options = stage.parse_args(extra)
         target = linux_target(target)
         ensure_target(target)
+        cargo_target = target_dir()
         command = [
             "cargo-zigbuild",
             "zigbuild",
             "--locked",
             "--target-dir",
-            str(ROOT / "target"),
+            str(cargo_target),
             "--target",
             zig_target(target),
             "-p",
@@ -136,7 +161,7 @@ def main():
         destination.mkdir(parents=True, exist_ok=True)
         for binary in ("kotoconn", "kotoconn-tun-traffic"):
             shutil.copy2(
-                ROOT / "target" / target / options.profile / binary,
+                cargo_target / target / options.profile / binary,
                 destination / binary,
             )
         for stale in destination.glob("libnode.so.*"):
@@ -148,9 +173,10 @@ def main():
             parser.error("stage-anytls-interop takes no arguments")
         stage_anytls_interop(target)
     else:
+        needs_cronet = "-p" not in extra or "kotoconn-script" not in extra
         run(
             ["cargo-zigbuild", args.command, "--target", zig_target(target), *extra],
-            env=environment(target),
+            env=environment(target, needs_cronet=needs_cronet),
         )
 
 

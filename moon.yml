@@ -1,6 +1,6 @@
 tasks:
   check:
-    deps: [rust:check, typescript:check, python:check]
+    deps: [rust:check, typescript:check, python:check, docker:check-anytls-peer]
   build:
     deps: [rust:build, typescript:build]
   test-e2e:

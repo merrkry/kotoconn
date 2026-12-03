@@ -15,6 +15,12 @@
       "matchManagers": ["gomod"],
       "matchPackageNames": ["anytls"],
       "enabled": false
+    },
+    {
+      "description": "smoltcp is maintained as a submodule fork under external/smoltcp via [patch.crates-io].",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["smoltcp"],
+      "enabled": false
     }
   ]
 }

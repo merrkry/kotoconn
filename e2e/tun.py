@@ -81,14 +81,17 @@ def lifecycle(args: argparse.Namespace):
         )
         try:
             # Cover immediate abort separately from graceful completion.
-            echo.forced = True
+            with echo.lock:
+                echo.forced = True
             for family in (socket.AF_INET, socket.AF_INET6):
                 with client(family, socket.SOCK_STREAM) as sock:
                     assert read_exact(sock, len(BANNER)) == BANNER
                     sock.setsockopt(
                         socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
                     )
-            echo.forced = False
+            echo.wait_handlers()
+            with echo.lock:
+                echo.forced = False
             active = [
                 client(family, socket.SOCK_STREAM)
                 for family in (socket.AF_INET, socket.AF_INET6)
@@ -124,7 +127,8 @@ def lifecycle(args: argparse.Namespace):
             shutdown_timeout=1,
         )
         try:
-            echo.forced = True
+            with echo.lock:
+                echo.forced = True
             with client(socket.AF_INET6, socket.SOCK_STREAM) as active:
                 assert read_exact(active, len(BANNER)) == BANNER
                 daemon.finish(forced=True)

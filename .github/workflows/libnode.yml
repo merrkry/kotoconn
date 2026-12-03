@@ -11,8 +11,7 @@ on:
       - tools/libnode.py
   workflow_dispatch:
 
-permissions:
-  contents: write
+permissions: {}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -21,6 +20,8 @@ jobs:
   release:
     name: Prepare the release
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     outputs:
       tag: ${{ steps.release.outputs.tag }}
     steps:
@@ -44,6 +45,8 @@ jobs:
   build:
     name: Build for ${{ matrix.architecture }}
     needs: release
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -97,7 +100,7 @@ jobs:
             -e SONAME -e ASSET "$IMAGE" bash -euo pipefail -c '
               # Node.js compiles temporal_capi with Rust when Temporal support is enabled.
               curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs \
-                | sh -s -- -y --profile minimal --default-toolchain stable
+                | sh -s -- -y --profile minimal --default-toolchain 1.99.1
               export PATH="$HOME/.cargo/bin:$PATH"
               mapfile -t flags < /out/configure-flags
               ./configure "${flags[@]}"

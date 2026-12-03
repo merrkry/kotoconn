@@ -14,11 +14,15 @@ TRAILER = b"after-half-close\n"
 class TcpEcho:
     def __init__(self):
         self.stop = threading.Event()
-        self.sockets = []
-        self.threads = []
-        self.errors = []
+        self.lock = threading.Lock()
+        self.sockets: list[socket.socket] = []
+        self.acceptors: list[threading.Thread] = []
+        self.handlers: list[threading.Thread] = []
+        self.errors: list[str] = []
         self.forced = False
-        for family, address in zip((socket.AF_INET, socket.AF_INET6), REMOTE):
+        for family, address in zip(
+            (socket.AF_INET, socket.AF_INET6), REMOTE, strict=True
+        ):
             tcp = socket.socket(family, socket.SOCK_STREAM)
             tcp.bind((address, PORT))
             tcp.listen()
@@ -26,7 +30,7 @@ class TcpEcho:
             self.sockets.append(tcp)
             thread = threading.Thread(target=self.accept, args=(tcp,), daemon=True)
             thread.start()
-            self.threads.append(thread)
+            self.acceptors.append(thread)
 
     def accept(self, listener: socket.socket):
         while not self.stop.is_set():
@@ -36,12 +40,15 @@ class TcpEcho:
                 continue
             except OSError:
                 return
-            thread = threading.Thread(target=self.stream, args=(conn,), daemon=True)
-            thread.start()
-            self.threads.append(thread)
+            with self.lock:
+                forced = self.forced
+                thread = threading.Thread(
+                    target=self.stream, args=(conn, forced), daemon=True
+                )
+                thread.start()
+                self.handlers.append(thread)
 
-    def stream(self, conn: socket.socket):
-        forced = self.forced
+    def stream(self, conn: socket.socket, forced: bool):
         with conn:
             try:
                 conn.settimeout(10)
@@ -52,25 +59,40 @@ class TcpEcho:
                 conn.shutdown(socket.SHUT_WR)
             except (ConnectionError, TimeoutError) as error:
                 if not forced:
-                    self.errors.append(str(error))
+                    with self.lock:
+                        self.errors.append(str(error))
             except OSError as error:
                 if not forced or error.errno not in (
                     errno.EPIPE,
                     errno.ECONNRESET,
                     errno.ENOTCONN,
                 ):
-                    self.errors.append(str(error))
+                    with self.lock:
+                        self.errors.append(str(error))
+
+    def wait_handlers(self, timeout: float = 5.0):
+        with self.lock:
+            pending = list(self.handlers)
+        for thread in pending:
+            thread.join(timeout=timeout)
+        with self.lock:
+            self.handlers = [thread for thread in self.handlers if thread.is_alive()]
+        assert all(not thread.is_alive() for thread in pending), (
+            "echo handler did not finish"
+        )
 
     def close(self):
         self.stop.set()
         for sock in self.sockets:
             sock.close()
-        for thread in self.threads:
+        for thread in self.acceptors:
             thread.join(timeout=2)
-        assert all(not thread.is_alive() for thread in self.threads), (
-            "echo worker did not stop"
+        self.wait_handlers(timeout=2)
+        assert all(not thread.is_alive() for thread in self.acceptors), (
+            "echo acceptor did not stop"
         )
-        assert not self.errors, self.errors
+        with self.lock:
+            assert not self.errors, self.errors
 
 
 def client(family: int, kind: int):

@@ -34,7 +34,8 @@ extend-select = [
     "TC",
     "PTH",
     "TD",
-    "NPY",
+    "B",
+    "BLE",
     "FURB",
 ]
 

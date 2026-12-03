@@ -8,6 +8,7 @@ import os
 import shlex
 import shutil
 import signal
+import subprocess
 import time
 import uuid
 from dataclasses import dataclass
@@ -19,7 +20,6 @@ import hysteria2
 from lifecycle import Cancellation, CancelledError, has_event
 
 if TYPE_CHECKING:
-    import subprocess
     from collections.abc import Callable
     from types import FrameType
 
@@ -556,7 +556,7 @@ class Scenario:
                     f"{self.name}: {service} exited before readiness:\n{last_logs}"
                 )
             # Poll external state; readiness is established by the startup event.
-            if self.cancellation.event.wait(0.1):
+            if self.cancellation.event.wait(0.25):
                 raise CancelledError("interrupted")
         self._log(f"# {service} timed out waiting for readiness:\n{last_logs}\n")
         raise TimeoutError(f"{self.name}: {service} did not become ready")
@@ -571,10 +571,10 @@ class Scenario:
             " -noenc -days 1 -subj /CN=kotoconn-e2e-ca"
             " -addext basicConstraints=critical,CA:TRUE"
             " -addext keyUsage=critical,keyCertSign,cRLSign"
-            " -out /tmp/ca.pem -keyout /tmp/ca.key\n"
+            " -out /tmp/ca.pem -keyout /tmp/ca.key 2>/dev/null\n"
             "openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256"
             " -noenc -subj /CN=proxy.test"
-            " -out /tmp/leaf.csr -keyout /tmp/key.pem\n"
+            " -out /tmp/leaf.csr -keyout /tmp/key.pem 2>/dev/null\n"
             "printf '%s\\n'"
             " 'basicConstraints=critical,CA:FALSE'"
             " 'keyUsage=critical,digitalSignature'"
@@ -583,16 +583,19 @@ class Scenario:
             " > /tmp/leaf.ext\n"
             "openssl x509 -req -in /tmp/leaf.csr"
             " -CA /tmp/ca.pem -CAkey /tmp/ca.key -CAcreateserial"
-            " -days 1 -extfile /tmp/leaf.ext -out /tmp/cert.pem\n"
+            " -days 1 -extfile /tmp/leaf.ext -out /tmp/cert.pem 2>/dev/null\n"
+            "python3 -c 'import json; from pathlib import Path; "
+            'print(json.dumps({n: Path("/tmp/" + n).read_text() '
+            'for n in ("ca.pem", "cert.pem", "key.pem")}))\'\n'
         )
-        self.compose("exec", "-T", "echo", "sh", "-c", script)
-        for name in ("ca.pem", "cert.pem", "key.pem"):
-            value = self.compose("exec", "-T", "echo", "cat", f"/tmp/{name}").stdout
+        raw = self.compose("exec", "-T", "echo", "sh", "-c", script, log_output=False)
+        material: dict[str, str] = json.loads(raw.stdout)
+        for name, value in material.items():
             (self.directory / name).write_text(value)
         return TlsMaterial(
-            ca_certificate=(self.directory / "ca.pem").read_text(),
-            certificate=(self.directory / "cert.pem").read_text(),
-            private_key=(self.directory / "key.pem").read_text(),
+            ca_certificate=material["ca.pem"],
+            certificate=material["cert.pem"],
+            private_key=material["key.pem"],
         )
 
     def configure(self, target: str) -> None:
@@ -759,13 +762,17 @@ class Scenario:
                 ).stdout
                 (self.directory / "containers.log").write_text(logs)
             finally:
-                self.compose(
-                    "down",
-                    "--volumes",
-                    "--remove-orphans",
-                    timeout=60,
-                    allow_cancelled=True,
-                )
+                try:
+                    self.compose(
+                        "down",
+                        "--volumes",
+                        "--remove-orphans",
+                        check=False,
+                        timeout=60,
+                        allow_cancelled=True,
+                    )
+                except subprocess.TimeoutExpired as error:
+                    self._log(f"# compose down timed out: {error}\n")
 
 
 def main():
@@ -787,8 +794,8 @@ def main():
     parser.add_argument(
         "--jobs",
         type=int,
-        default=os.cpu_count() or 1,
-        help="Maximum concurrent scenarios, defaults to CPU count or 1 if unknown",
+        default=min(os.cpu_count() or 1, 6),
+        help="Maximum concurrent scenarios, defaults to min(CPU count, 6)",
     )
     parser.add_argument("--output", type=Path, default=ROOT.parent / "target" / "e2e")
     args = parser.parse_args()
