@@ -72,10 +72,43 @@ export interface AutoRoute extends AsyncDisposable {
  * table and every rule at those priorities, regardless of who created them.
  * Manage the returned handle with `await using` or call `close()`.
  */
+const RESERVED_ROUTING_TABLES = new Set([253, 254, 255]);
+
+function isValidInterfaceName(name: string): boolean {
+  if (name.length === 0 || name.startsWith("-")) return false;
+  for (let index = 0; index < name.length; index++) {
+    const code = name.charCodeAt(index);
+    if (code <= 0x20 || code === 0x7f) return false;
+  }
+  return !/\s/.test(name);
+}
+
 export async function autoRoute(options: AutoRouteOptions): Promise<AutoRoute> {
-  if (options.drain !== undefined) durationMilliseconds(options.drain);
-  const table = String(options.table ?? 2022);
+  if (!isValidInterfaceName(options.interface)) {
+    throw new RangeError(
+      "autoRoute interface must be non-empty, not start with '-', and contain no whitespace or control characters",
+    );
+  }
+  if (!Number.isInteger(options.mark) || options.mark < 0 || options.mark > 0xffff_ffff) {
+    throw new RangeError("autoRoute mark must be a 32-bit unsigned integer");
+  }
+  const tableNumber = options.table ?? 2022;
+  if (
+    !Number.isInteger(tableNumber) ||
+    tableNumber < 1 ||
+    tableNumber > 0xffff_ffff ||
+    RESERVED_ROUTING_TABLES.has(tableNumber)
+  ) {
+    throw new RangeError(
+      "autoRoute table must be an integer in [1, 4294967295] excluding reserved tables 253, 254, and 255",
+    );
+  }
   const priority = options.priority ?? 9000;
+  if (!Number.isInteger(priority) || priority < 1 || priority > 32_765) {
+    throw new RangeError("autoRoute priority must be an integer in [1, 32765]");
+  }
+  if (options.drain !== undefined) durationMilliseconds(options.drain);
+  const table = String(tableNumber);
   const rules: [priority: string, selector: string[]][] = [
     [String(priority), ["fwmark", String(options.mark), "lookup", "main"]],
     [String(priority + 1), ["lookup", "main", "suppress_prefixlength", "0"]],
@@ -130,9 +163,13 @@ export async function autoRoute(options: AutoRouteOptions): Promise<AutoRoute> {
       }
     }
   } catch (error) {
-    // Partial routes could send traffic into the TUN without the bypass rules.
-    await remove();
     closed = Promise.resolve();
+    try {
+      // Partial routes could send traffic into the TUN without the bypass rules.
+      await remove();
+    } catch (rollbackError) {
+      throw new SuppressedError(rollbackError, error, "autoRoute rollback failed");
+    }
     throw error;
   }
 

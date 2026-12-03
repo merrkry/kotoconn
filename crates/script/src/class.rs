@@ -1,18 +1,19 @@
 //! Per-environment native classes: Node-API registration, wrapping, and TypeScript
 //! declarations from one member list.
 
-use crate::convert::{IntoJs, Result, invalid};
+use crate::convert::{Result, invalid};
 use crate::host::Host;
+use crate::native::Classes;
 use napi::{
     Env, JsValue, ValueType,
     bindgen_prelude::{FromNapiValue, Function, FunctionRef, ToNapiValue, Unknown},
     sys,
 };
 use std::{
-    any::{Any, TypeId},
+    any::Any,
     cell::Cell,
-    collections::HashMap,
     ffi::{CString, c_void},
+    mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr,
 };
@@ -47,7 +48,7 @@ pub(crate) struct PropertySpec {
     pub callback: unsafe extern "C" fn(sys::napi_env, sys::napi_callback_info) -> sys::napi_value,
 }
 
-pub(crate) trait NativeClass: Clone + 'static {
+pub(crate) trait NativeClass: 'static {
     const NAME: &'static str;
     const TAG: sys::napi_type_tag;
 
@@ -56,96 +57,88 @@ pub(crate) trait NativeClass: Clone + 'static {
     fn ts_declaration(cfg: &ts_rs::Config) -> String;
 }
 
-/// Registered class constructors for one Node.js environment.
-pub(crate) struct Classes {
-    constructors: HashMap<TypeId, FunctionRef<(), ()>>,
-    constructing: Cell<bool>,
+pub(crate) trait RegisteredClass: NativeClass {
+    fn constructor(classes: &Classes) -> &FunctionRef<(), ()>;
 }
 
-impl Classes {
-    pub fn new() -> Self {
-        Self {
-            constructors: HashMap::new(),
-            constructing: Cell::new(false),
-        }
-    }
+/// Defines `T`'s class in `env` and returns its persistent constructor reference and
+/// constructor value in the current handle scope.
+///
+/// # Safety
+/// `constructing` must stay at a stable memory address for the entire lifetime of `env`.
+pub(crate) unsafe fn define_class<'env, T: NativeClass>(
+    env: &'env Env,
+    constructing: *const Cell<bool>,
+) -> Result<(FunctionRef<(), ()>, Unknown<'env>)> {
+    let class_name = CString::new(T::NAME).map_err(|_| invalid("invalid class name"))?;
+    let properties = T::properties();
+    let names = properties
+        .iter()
+        .map(|prop| CString::new(prop.js_name.as_str()).map_err(|_| invalid("invalid property")))
+        .collect::<Result<Vec<_>>>()?;
+    let descriptors = properties
+        .iter()
+        .zip(&names)
+        .map(|(prop, name)| {
+            let (getter, method, attributes) = match prop.kind {
+                PropertyKind::Getter => (
+                    Some(prop.callback),
+                    None,
+                    sys::PropertyAttributes::configurable,
+                ),
+                PropertyKind::Method => (
+                    None,
+                    Some(prop.callback),
+                    sys::PropertyAttributes::writable | sys::PropertyAttributes::configurable,
+                ),
+            };
+            sys::napi_property_descriptor {
+                utf8name: name.as_ptr(),
+                name: ptr::null_mut(),
+                method,
+                getter,
+                setter: None,
+                value: ptr::null_mut(),
+                attributes,
+                data: ptr::null_mut(),
+            }
+        })
+        .collect::<Vec<_>>();
 
-    /// Defines `T`'s class in `env`, stores its constructor reference, and returns
-    /// the constructor value in the current handle scope.
-    pub fn define<'env, T: NativeClass>(&mut self, env: &'env Env) -> Result<Unknown<'env>> {
-        let class_name = CString::new(T::NAME).map_err(|_| invalid("invalid class name"))?;
-        let properties = T::properties();
-        let names = properties
-            .iter()
-            .map(|prop| {
-                CString::new(prop.js_name.as_str()).map_err(|_| invalid("invalid property"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let descriptors = properties
-            .iter()
-            .zip(&names)
-            .map(|(prop, name)| {
-                let (getter, method, attributes) = match prop.kind {
-                    PropertyKind::Getter => (
-                        Some(prop.callback),
-                        None,
-                        sys::PropertyAttributes::configurable,
-                    ),
-                    PropertyKind::Method => (
-                        None,
-                        Some(prop.callback),
-                        sys::PropertyAttributes::writable | sys::PropertyAttributes::configurable,
-                    ),
-                };
-                sys::napi_property_descriptor {
-                    utf8name: name.as_ptr(),
-                    name: ptr::null_mut(),
-                    method,
-                    getter,
-                    setter: None,
-                    value: ptr::null_mut(),
-                    attributes,
-                    data: ptr::null_mut(),
-                }
-            })
-            .collect::<Vec<_>>();
+    let mut constructor = ptr::null_mut();
+    // SAFETY: `env` is active on this thread; `class_name`, `names`, and `descriptors`
+    // live for the entire `napi_define_class` call; `constructing` is guaranteed by the
+    // caller to remain valid at this address for the lifetime of `env`.
+    check(unsafe {
+        sys::napi_define_class(
+            env.raw(),
+            class_name.as_ptr(),
+            T::NAME.len() as isize,
+            Some(construct),
+            constructing.cast_mut().cast(),
+            descriptors.len(),
+            descriptors.as_ptr(),
+            &mut constructor,
+        )
+    })?;
 
-        let mut constructor = ptr::null_mut();
-        // SAFETY: `env` is active on this thread; `class_name`, `names`, and `descriptors`
-        // live for the entire `napi_define_class` call; `constructor` is a valid output slot.
-        check(unsafe {
-            sys::napi_define_class(
-                env.raw(),
-                class_name.as_ptr(),
-                T::NAME.len() as isize,
-                Some(construct),
-                ptr::null_mut(),
-                descriptors.len(),
-                descriptors.as_ptr(),
-                &mut constructor,
-            )
-        })?;
+    // SAFETY: `napi_define_class` returned a constructor function in the current handle scope.
+    let value = unsafe { Unknown::from_raw_unchecked(env.raw(), constructor) };
+    let reference = Function::<(), ()>::from_unknown(value)?.create_ref()?;
 
-        // SAFETY: `napi_define_class` returned a constructor function in the current handle scope.
-        let value = unsafe { Unknown::from_raw_unchecked(env.raw(), constructor) };
-        let reference = Function::<(), ()>::from_unknown(value)?.create_ref()?;
-        self.constructors.insert(TypeId::of::<T>(), reference);
-
-        // SAFETY: `constructor` is still live in the current handle scope.
-        Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), constructor) })
-    }
-
-    pub fn take_constructing(&self) -> bool {
-        self.constructing.replace(false)
-    }
-
-    fn begin_construct(&self) -> ConstructGuard<'_> {
-        self.constructing.set(true);
-        ConstructGuard(&self.constructing)
-    }
+    // SAFETY: `constructor` is still live in the current handle scope.
+    let ctor = unsafe { Unknown::from_raw_unchecked(env.raw(), constructor) };
+    Ok((reference, ctor))
 }
 
-struct ConstructGuard<'a>(&'a Cell<bool>);
+pub(crate) struct ConstructGuard<'a>(&'a Cell<bool>);
+
+impl<'a> ConstructGuard<'a> {
+    pub fn enter(constructing: &'a Cell<bool>) -> Self {
+        constructing.set(true);
+        Self(constructing)
+    }
+}
 
 impl Drop for ConstructGuard<'_> {
     fn drop(&mut self) {
@@ -154,14 +147,9 @@ impl Drop for ConstructGuard<'_> {
 }
 
 /// Wraps `value` into a fresh JS instance of native class `T`.
-pub(crate) fn wrap<'env, T: NativeClass>(env: &'env Env, value: T) -> Result<Unknown<'env>> {
+pub(crate) fn wrap<'env, T: RegisteredClass>(env: &'env Env, value: T) -> Result<Unknown<'env>> {
     let host = Host::get(env)?;
-    let ctor = host
-        .classes
-        .constructors
-        .get(&TypeId::of::<T>())
-        .ok_or_else(|| invalid(format!("native class {} is not registered", T::NAME)))?
-        .borrow_back(env)?;
+    let ctor = T::constructor(&host.classes).borrow_back(env)?;
 
     let mut instance = ptr::null_mut();
     let status = {
@@ -197,10 +185,20 @@ pub(crate) fn wrap<'env, T: NativeClass>(env: &'env Env, value: T) -> Result<Unk
     Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), instance) })
 }
 
+/// Borrows the wrapped native value from `value` for the duration of `f`.
+pub(crate) fn unwrap_with<T: NativeClass, R>(
+    env: &Env,
+    value: Unknown<'_>,
+    f: impl FnOnce(&T) -> R,
+) -> Result<R> {
+    // SAFETY: `value` lives for this call in `env` and the borrowed `&T` does not escape `f`.
+    let inner = unsafe { unwrap_ptr::<T>(env, value.raw())? };
+    Ok(f(inner))
+}
+
 /// Clones the wrapped native value from `value`, rejecting any other JS value.
-pub(crate) fn unwrap_clone<T: NativeClass>(env: &Env, value: Unknown<'_>) -> Result<T> {
-    // SAFETY: `value` lives for this call in `env` and we clone before returning.
-    Ok(unsafe { unwrap_ptr::<T>(env, value.raw())? }.clone())
+pub(crate) fn unwrap_clone<T: NativeClass + Clone>(env: &Env, value: Unknown<'_>) -> Result<T> {
+    unwrap_with(env, value, Clone::clone)
 }
 
 /// Dispatches a Node-API getter or method callback for `T`, unwrapping `this`, converting
@@ -208,10 +206,10 @@ pub(crate) fn unwrap_clone<T: NativeClass>(env: &Env, value: Unknown<'_>) -> Res
 ///
 /// # Safety
 /// Must be called from a Node-API callback with its live `raw_env` and `info`.
-pub(crate) unsafe fn invoke<T: NativeClass, const N: usize, R: IntoJs>(
+pub(crate) unsafe fn invoke<T: NativeClass, const N: usize>(
     raw_env: sys::napi_env,
     info: sys::napi_callback_info,
-    body: impl FnOnce(&T, &Env, usize, &[sys::napi_value; N]) -> Result<R>,
+    body: impl for<'env> FnOnce(&T, &'env Env, &[Unknown<'env>]) -> Result<Unknown<'env>>,
 ) -> sys::napi_value {
     let env = Env::from_raw(raw_env);
     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -235,11 +233,16 @@ pub(crate) unsafe fn invoke<T: NativeClass, const N: usize, R: IntoJs>(
         })?;
         // Node-API writes the actual passed argument count into `argc`, which may exceed `N`.
         let argc = argc.min(N);
+        let mut args = [MaybeUninit::<Unknown<'_>>::uninit(); N];
+        for (slot, &raw) in args[..argc].iter_mut().zip(&argv[..argc]) {
+            // SAFETY: `napi_get_cb_info` populated `argv[..argc]` with live values in `env`.
+            slot.write(unsafe { Unknown::from_raw_unchecked(raw_env, raw) });
+        }
+        // SAFETY: the loop above initialized every element of `args[..argc]`.
+        let args = unsafe { std::slice::from_raw_parts(args.as_ptr().cast::<Unknown<'_>>(), argc) };
         // SAFETY: `this` stays rooted for this callback and `T` is never mutated through `&T`.
         let value = unsafe { unwrap_ptr::<T>(&env, this)? };
-        body(value, &env, argc, &argv)?
-            .into_js(&env)
-            .map(|v| v.raw())
+        body(value, &env, args).map(|v| v.raw())
     }));
     match result {
         Ok(Ok(raw)) => raw,
@@ -254,23 +257,17 @@ pub(crate) unsafe fn invoke<T: NativeClass, const N: usize, R: IntoJs>(
     }
 }
 
-/// Converts positional argument `index` from a callback's `argv`, treating missing arguments
+/// Converts positional argument `index` from a callback's `args`, treating missing arguments
 /// as `undefined`.
-///
-/// # Safety
-/// Every element `argv[..argc.min(argv.len())]` must be a live `napi_value` in `env`.
-pub(crate) unsafe fn cb_arg<T: crate::convert::FromJs>(
-    env: &Env,
-    argc: usize,
-    argv: &[sys::napi_value],
+pub(crate) fn cb_arg<'env, T: crate::convert::FromJs<'env>>(
+    env: &'env Env,
+    args: &[Unknown<'env>],
     index: usize,
     name: &str,
 ) -> Result<T> {
-    let value = if index < argc {
-        // SAFETY: caller guarantees `argv[index]` is live in `env` for `index < argc`.
-        unsafe { Unknown::from_raw_unchecked(env.raw(), argv[index]) }
-    } else {
-        ().into_unknown(env)?
+    let value = match args.get(index) {
+        Some(&value) => value,
+        None => ().into_unknown(env)?,
     };
     T::from_js(env, value)
         .map_err(|error| crate::convert::within(&crate::convert::camel_case(name), error))
@@ -324,11 +321,31 @@ unsafe fn unwrap_ptr<T: NativeClass>(env: &Env, raw: sys::napi_value) -> Result<
     Ok(unsafe { &*wrapped.cast::<T>() })
 }
 
-fn throw(env: &Env, error: napi::Error) -> sys::napi_value {
+/// Returns whether a JavaScript exception is currently pending on `env`.
+pub(crate) fn is_exception_pending(env: &Env) -> bool {
     let mut pending = false;
     // SAFETY: `env` is active on this thread and `pending` is a valid output slot.
-    let checked = unsafe { sys::napi_is_exception_pending(env.raw(), &mut pending) };
-    if checked != sys::Status::napi_ok || !pending {
+    let status = unsafe { sys::napi_is_exception_pending(env.raw(), &mut pending) };
+    status == sys::Status::napi_ok && pending
+}
+
+/// If a JavaScript exception is pending on `env`, clears and returns it.
+pub(crate) fn take_pending_exception<'env>(env: &'env Env) -> Option<Unknown<'env>> {
+    if !is_exception_pending(env) {
+        return None;
+    }
+    let mut exception = ptr::null_mut();
+    // SAFETY: `env` is active on this thread and has a pending exception.
+    let status = unsafe { sys::napi_get_and_clear_last_exception(env.raw(), &mut exception) };
+    if status != sys::Status::napi_ok || exception.is_null() {
+        return None;
+    }
+    // SAFETY: `napi_get_and_clear_last_exception` returned a live value in the current handle scope.
+    Some(unsafe { Unknown::from_raw_unchecked(env.raw(), exception) })
+}
+
+fn throw(env: &Env, error: napi::Error) -> sys::napi_value {
+    if !is_exception_pending(env) {
         match env.create_error(error) {
             Ok(js_error) => {
                 // SAFETY: `js_error` is a newly created Error object in `env`.
@@ -349,6 +366,7 @@ unsafe extern "C" fn construct(
     let env = Env::from_raw(raw_env);
     let result = catch_unwind(AssertUnwindSafe(|| {
         let mut this = ptr::null_mut();
+        let mut data = ptr::null_mut();
         // SAFETY: Node-API invokes `construct` with valid `raw_env` and `info`.
         let status = unsafe {
             sys::napi_get_cb_info(
@@ -357,16 +375,20 @@ unsafe extern "C" fn construct(
                 ptr::null_mut(),
                 ptr::null_mut(),
                 &mut this,
-                ptr::null_mut(),
+                &mut data,
             )
         };
-        if status != sys::Status::napi_ok {
+        if status != sys::Status::napi_ok || data.is_null() {
             return Err(invalid("failed to construct native value"));
         }
 
-        match Host::get(&env) {
-            Ok(host) if host.classes.take_constructing() => Ok(this),
-            _ => Err(invalid("native values cannot be constructed directly")),
+        // SAFETY: `data` points to `Classes::constructing` (`Box<Cell<bool>>`), whose heap
+        // address is stable and lives in `env`'s instance data for the entire JS lifetime.
+        let constructing = unsafe { &*data.cast::<Cell<bool>>() };
+        if constructing.replace(false) {
+            Ok(this)
+        } else {
+            Err(invalid("native values cannot be constructed directly"))
         }
     }));
     match result {
@@ -468,20 +490,23 @@ macro_rules! class_members {
             raw_env: napi::sys::napi_env,
             info: napi::sys::napi_callback_info,
         ) -> napi::sys::napi_value {
-            #[allow(unused_variables)]
-            fn run($this: &$inner, $env: &napi::Env $(, $arg: $ty)*) -> $crate::convert::Result<$ret> $body
+            fn dispatch<'env>(
+                value: &$inner,
+                env: &'env napi::Env,
+                _args: &[napi::bindgen_prelude::Unknown<'env>],
+            ) -> $crate::convert::Result<napi::bindgen_prelude::Unknown<'env>> {
+                #[allow(unused_variables, clippy::needless_lifetimes)]
+                fn run<'env>($this: &$inner, $env: &'env napi::Env $(, $arg: $ty)*) -> $crate::convert::Result<$ret> $body
+                let mut _index = 0usize;
+                $(
+                    let $arg: $ty = $crate::class::cb_arg(env, _args, _index, stringify!($arg))?;
+                    _index += 1;
+                )*
+                $crate::convert::IntoJs::into_js(run(value, env $(, $arg)*)?, env)
+            }
             const ARGC: usize = 0 $(+ { let _ = stringify!($arg); 1 })*;
             // SAFETY: Node-API invokes `callback` with live `raw_env` and `info`.
-            unsafe {
-                $crate::class::invoke::<$inner, ARGC, $ret>(raw_env, info, |value, env, _argc, _argv| {
-                    let mut _index = 0usize;
-                    $(
-                        let $arg: $ty = $crate::class::cb_arg(env, _argc, _argv, _index, stringify!($arg))?;
-                        _index += 1;
-                    )*
-                    run(value, env $(, $arg)*)
-                })
-            }
+            unsafe { $crate::class::invoke::<$inner, ARGC>(raw_env, info, dispatch) }
         }
         $props.push($crate::class::PropertySpec {
             js_name: $crate::class::class_members!(@js_name $name $(as $alias)?),
@@ -509,7 +534,13 @@ macro_rules! class_members {
             "{}readonly {}: {};",
             $crate::class::format_jsdoc(&[$($doc),*]),
             $crate::class::class_members!(@js_name $name $(as $alias)?),
-            <$ret as ts_rs::TS>::name($cfg),
+            {
+                #[allow(clippy::extra_unused_lifetimes)]
+                fn _ret<'env>(cfg: &ts_rs::Config) -> String {
+                    <$ret as ts_rs::TS>::name(cfg)
+                }
+                _ret($cfg)
+            },
         ));
         $crate::class::class_members!(@push_ts $cfg, $members; $($rest)*);
     };
@@ -519,15 +550,25 @@ macro_rules! class_members {
         fn $name:ident $(as $alias:ident)? ($this:ident, $env:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty $body:block
         $($rest:tt)*
     ) => {{
-        let args: Vec<String> = vec![$(
-            <$ty as $crate::convert::Param>::ts_param(stringify!($arg), $cfg)
-        ),*];
+        let args: Vec<String> = vec![$({
+            #[allow(clippy::extra_unused_lifetimes)]
+            fn _param<'env>(name: &str, cfg: &ts_rs::Config) -> String {
+                <$ty as $crate::convert::Param>::ts_param(name, cfg)
+            }
+            _param(stringify!($arg), $cfg)
+        }),*];
         $members.push(format!(
             "{}{}({}): {};",
             $crate::class::format_jsdoc(&[$($doc),*]),
             $crate::class::class_members!(@js_name $name $(as $alias)?),
             args.join(", "),
-            <$ret as ts_rs::TS>::name($cfg),
+            {
+                #[allow(clippy::extra_unused_lifetimes)]
+                fn _ret<'env>(cfg: &ts_rs::Config) -> String {
+                    <$ret as ts_rs::TS>::name(cfg)
+                }
+                _ret($cfg)
+            },
         ));
         $crate::class::class_members!(@push_ts $cfg, $members; $($rest)*);
     }};
@@ -565,14 +606,20 @@ macro_rules! native_class {
             }
         }
 
-        impl $crate::convert::FromJs for $inner {
-            fn from_js(env: &napi::Env, value: napi::bindgen_prelude::Unknown<'_>) -> $crate::convert::Result<Self> {
+        impl<'env> $crate::convert::FromJs<'env> for $inner {
+            fn from_js(
+                env: &'env napi::Env,
+                value: napi::bindgen_prelude::Unknown<'env>,
+            ) -> $crate::convert::Result<Self> {
                 $crate::class::unwrap_clone::<$inner>(env, value)
             }
         }
 
-        impl $crate::convert::IntoJs for $inner {
-            fn into_js(self, env: &napi::Env) -> $crate::convert::Result<napi::bindgen_prelude::Unknown<'_>> {
+        impl<'env> $crate::convert::IntoJs<'env> for $inner {
+            fn into_js(
+                self,
+                env: &'env napi::Env,
+            ) -> $crate::convert::Result<napi::bindgen_prelude::Unknown<'env>> {
                 $crate::class::wrap::<$inner>(env, self)
             }
         }

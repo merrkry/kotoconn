@@ -2,19 +2,24 @@
 
 use crate::api::{Started, Void};
 use crate::class::{
-    Classes, NativeClass, PropertySpec, class_members, native_class, type_tag, unwrap_clone, wrap,
+    ConstructGuard, NativeClass, PropertySpec, RegisteredClass, class_members, define_class,
+    native_class, type_tag, unwrap_with, wrap,
 };
 use crate::convert::{FromJs, IntoJs, Optional, OrUndefined, Result, invalid};
 use crate::data::DrainOptions;
 use crate::dns::{Request, Response};
+use crate::executor::DeferredValue;
 use crate::host::Host;
 use kotoconn_config as config;
 use napi::{
-    Env, JsValue, ValueType,
-    bindgen_prelude::{Array, Unknown},
+    Env, ValueType,
+    bindgen_prelude::{Array, FunctionRef, Unknown},
     sys,
 };
-use std::num::NonZeroU64;
+use std::{
+    cell::{Cell, OnceCell},
+    num::NonZeroU64,
+};
 use ts_rs::TS;
 
 /// A native carrier representing the host network; distinct from `HostNetworkConfig` options.
@@ -27,14 +32,14 @@ pub(crate) struct HostNetwork(pub config::HostNetworkConfig);
 #[ts(type = "IpAddr")]
 pub(crate) struct IpAddr(pub config::IpAddr);
 
-impl FromJs for config::IpAddr {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env> FromJs<'env> for config::IpAddr {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
         IpAddr::from_js(env, value).map(|ip| ip.0)
     }
 }
 
-impl IntoJs for config::IpAddr {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env> IntoJs<'env> for config::IpAddr {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         IpAddr(self).into_js(env)
     }
 }
@@ -64,44 +69,72 @@ pub(crate) enum Decision {
 }
 
 /// A JS function argument validated as a `DnsPolicy` without registering it yet.
-#[derive(TS)]
-#[ts(rename = "DnsPolicy", type = "DnsPolicy")]
-pub(crate) struct DnsPolicyFn(pub sys::napi_value);
+pub(crate) struct DnsPolicyFn<'env>(pub Unknown<'env>);
 
-impl FromJs for DnsPolicyFn {
-    fn from_js(_: &Env, value: Unknown<'_>) -> Result<Self> {
+impl TS for DnsPolicyFn<'_> {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+
+    fn name(_: &ts_rs::Config) -> String {
+        "DnsPolicy".into()
+    }
+
+    fn inline(cfg: &ts_rs::Config) -> String {
+        Self::name(cfg)
+    }
+}
+
+impl<'env> FromJs<'env> for DnsPolicyFn<'env> {
+    fn from_js(_: &'env Env, value: Unknown<'env>) -> Result<Self> {
         if value.get_type()? != ValueType::Function {
             return Err(invalid("expected a function"));
         }
-        Ok(Self(value.raw()))
+        Ok(Self(value))
     }
 }
 
 /// A freshly wrapped JS `Decision` value in the current handle scope.
-#[derive(TS)]
-#[ts(rename = "Decision", type = "Decision")]
-pub(crate) struct JsDecision(pub sys::napi_value);
+pub(crate) struct JsDecision<'env>(pub Unknown<'env>);
 
-impl IntoJs for JsDecision {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
-        // SAFETY: `self.0` was created in the current handle scope of `env`.
-        Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), self.0) })
+impl TS for JsDecision<'_> {
+    type WithoutGenerics = Self;
+    type OptionInnerType = Self;
+
+    fn name(_: &ts_rs::Config) -> String {
+        "Decision".into()
+    }
+
+    fn inline(cfg: &ts_rs::Config) -> String {
+        Self::name(cfg)
     }
 }
 
-impl FromJs for config::RouteDecision {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
-        match unwrap_clone::<Decision>(env, value)? {
-            Decision::ForwardTcp { outbound, to } => {
-                Ok(config::RouteDecision::ForwardTcp { outbound, to })
-            }
-            Decision::ForwardUdp { outbound } => Ok(config::RouteDecision::ForwardUdp { outbound }),
-            Decision::Dns => {
+impl<'env> IntoJs<'env> for JsDecision<'env> {
+    fn into_js(self, _env: &'env Env) -> Result<Unknown<'env>> {
+        Ok(self.0)
+    }
+}
+
+impl<'env> FromJs<'env> for config::RouteDecision {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
+        let decision = unwrap_with::<Decision, _>(env, value, |decision| match decision {
+            Decision::ForwardTcp { outbound, to } => Some(config::RouteDecision::ForwardTcp {
+                outbound: *outbound,
+                to: to.clone(),
+            }),
+            Decision::ForwardUdp { outbound } => Some(config::RouteDecision::ForwardUdp {
+                outbound: *outbound,
+            }),
+            Decision::Reject => Some(config::RouteDecision::Reject),
+            Decision::Dns => None,
+        })?;
+        match decision {
+            Some(decision) => Ok(decision),
+            None => {
                 let answer = Host::get(env)?.get_dns_decision(env, value)?;
                 let answer = config::DnsPolicy::from_js(env, answer)?;
                 Ok(config::RouteDecision::Dns { answer })
             }
-            Decision::Reject => Ok(config::RouteDecision::Reject),
         }
     }
 }
@@ -194,48 +227,28 @@ native_class! {
 pub(crate) trait ResourceIdKind: Copy + Eq + Into<config::ResourceId> + 'static {
     fn raw_id(self) -> NonZeroU64;
     fn from_resource_id(id: config::ResourceId) -> Self;
-}
-
-impl ResourceIdKind for config::OutboundId {
-    fn raw_id(self) -> NonZeroU64 {
-        self.0
-    }
-
-    fn from_resource_id(id: config::ResourceId) -> Self {
-        Self(id.0)
-    }
-}
-
-impl ResourceIdKind for config::InboundId {
-    fn raw_id(self) -> NonZeroU64 {
-        self.0
-    }
-
-    fn from_resource_id(id: config::ResourceId) -> Self {
-        Self(id.0)
-    }
-}
-
-impl ResourceIdKind for config::DnsServiceId {
-    fn raw_id(self) -> NonZeroU64 {
-        self.0
-    }
-
-    fn from_resource_id(id: config::ResourceId) -> Self {
-        Self(id.0)
-    }
+    fn into_deferred(self, label: Option<String>) -> DeferredValue;
 }
 
 /// Native state wrapped inside `Outbound`, `Inbound`, and `DnsServiceRef` JS objects.
-#[derive(Clone)]
 pub(crate) struct ResourceHandle<Id> {
     pub id: Id,
-    pub label: Option<String>,
+    label: OnceCell<Option<String>>,
 }
 
 impl<Id> ResourceHandle<Id> {
     pub fn new(id: Id, label: Option<String>) -> Self {
-        Self { id, label }
+        Self {
+            id,
+            label: OnceCell::from(label),
+        }
+    }
+
+    pub fn lazy(id: Id) -> Self {
+        Self {
+            id,
+            label: OnceCell::new(),
+        }
     }
 }
 
@@ -263,8 +276,16 @@ macro_rules! with_resource_members {
             }
 
             /// Non-unique human-readable label for logs and diagnostics.
-            get label(this, _env) -> OrUndefined<String> {
-                Ok(OrUndefined(this.label.clone()))
+            get label(this, env) -> OrUndefined<String> {
+                let label = match this.label.get() {
+                    Some(label) => label.clone(),
+                    None => {
+                        let resolved = Host::get(env)?.resources.label(this.id.into());
+                        let _ = this.label.set(resolved.clone());
+                        resolved
+                    }
+                };
+                Ok(OrUndefined(label))
             }
 
             /// Stops admission and aborts in-flight work immediately.
@@ -290,7 +311,7 @@ macro_rules! with_resource_members {
             }
 
             /// Resolves once the native resource and all of its accepted work have been released.
-            fn wait(this, env) -> Started<Void> {
+            fn wait(this, env) -> Started<'env, Void> {
                 let host = Host::get(env)?;
                 let released = host.resources.released(this.id.into());
                 host.spawn(
@@ -299,7 +320,7 @@ macro_rules! with_resource_members {
                         released.await;
                         Ok::<_, String>(())
                     },
-                    |_, _| Ok(Void),
+                    |_| Ok(DeferredValue::Void),
                 )
             }
         )
@@ -329,7 +350,21 @@ macro_rules! with_equals_member {
 }
 
 macro_rules! resource_class {
-    ($js_name:ident, $id:ty) => {
+    ($js_name:ident, $id:ty, $deferred:ident) => {
+        impl ResourceIdKind for $id {
+            fn raw_id(self) -> NonZeroU64 {
+                self.0
+            }
+
+            fn from_resource_id(id: config::ResourceId) -> Self {
+                Self(id.0)
+            }
+
+            fn into_deferred(self, label: Option<String>) -> DeferredValue {
+                DeferredValue::$deferred { id: self, label }
+            }
+        }
+
         impl NativeClass for ResourceHandle<$id> {
             const NAME: &'static str = stringify!($js_name);
             const TAG: sys::napi_type_tag = type_tag(stringify!($js_name));
@@ -351,42 +386,87 @@ macro_rules! resource_class {
             }
         }
 
-        impl IntoJs for ResourceHandle<$id> {
-            fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        impl<'env> IntoJs<'env> for ResourceHandle<$id> {
+            fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
                 wrap(env, self)
             }
         }
 
-        impl FromJs for $id {
-            fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
-                unwrap_clone::<ResourceHandle<$id>>(env, value).map(|handle| handle.id)
+        impl<'env> FromJs<'env> for $id {
+            fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
+                unwrap_with::<ResourceHandle<$id>, _>(env, value, |handle| handle.id)
             }
         }
 
-        impl IntoJs for $id {
-            fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
-                let label = Host::get(env)?.resources.label(self.into());
-                wrap(env, ResourceHandle::new(self, label))
+        impl<'env> IntoJs<'env> for $id {
+            fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
+                wrap(env, ResourceHandle::lazy(self))
             }
         }
     };
 }
 
-resource_class!(Outbound, config::OutboundId);
-resource_class!(Inbound, config::InboundId);
-resource_class!(DnsServiceRef, config::DnsServiceId);
+resource_class!(Outbound, config::OutboundId, Outbound);
+resource_class!(Inbound, config::InboundId, Inbound);
+resource_class!(DnsServiceRef, config::DnsServiceId, DnsService);
 
 macro_rules! native_classes {
     (
-        resources: [$($resource:ty),* $(,)?],
-        others: [$($other:ty),* $(,)?],
+        resources: [$($r_field:ident: $resource:ty),* $(,)?],
+        others: [$($o_field:ident: $other:ty),* $(,)?],
     ) => {
+        /// Registered class constructors for one Node.js environment.
+        pub(crate) struct Classes {
+            $($r_field: FunctionRef<(), ()>,)*
+            $($o_field: FunctionRef<(), ()>,)*
+            /// Boxed so its address stays stable across moves into `Host`, allowing
+            /// `napi_define_class` callbacks to check it directly without `Host::get`.
+            constructing: Box<Cell<bool>>,
+        }
+
+        impl Classes {
+            pub fn begin_construct(&self) -> ConstructGuard<'_> {
+                ConstructGuard::enter(&self.constructing)
+            }
+        }
+
+        $(
+            impl RegisteredClass for $resource {
+                fn constructor(classes: &Classes) -> &FunctionRef<(), ()> {
+                    &classes.$r_field
+                }
+            }
+        )*
+
+        $(
+            impl RegisteredClass for $other {
+                fn constructor(classes: &Classes) -> &FunctionRef<(), ()> {
+                    &classes.$o_field
+                }
+            }
+        )*
+
         /// Registers all native classes in `env` and returns the constructors of the
         /// `Resource` classes so bootstrap can install `[Symbol.asyncDispose]`.
         pub(crate) fn register_classes<'env>(env: &'env Env) -> Result<(Classes, Array<'env>)> {
-            let mut classes = Classes::new();
-            let resources = vec![$(classes.define::<$resource>(env)?),*];
-            $(classes.define::<$other>(env)?;)*
+            let constructing = Box::new(Cell::new(false));
+            let constructing_ptr: *const Cell<bool> = &*constructing;
+            let mut resources = Vec::new();
+            $(
+                // SAFETY: `constructing` stays boxed inside `Classes`, which is stored in
+                // `env`'s instance data (`Rc<Host>`) for the entire JS lifetime of `env`.
+                let ($r_field, ctor) = unsafe { define_class::<$resource>(env, constructing_ptr)? };
+                resources.push(ctor);
+            )*
+            $(
+                // SAFETY: as above.
+                let ($o_field, _) = unsafe { define_class::<$other>(env, constructing_ptr)? };
+            )*
+            let classes = Classes {
+                $($r_field,)*
+                $($o_field,)*
+                constructing,
+            };
             Ok((classes, Array::from_vec(env, resources)?))
         }
 
@@ -410,20 +490,20 @@ macro_rules! native_classes {
 
 native_classes! {
     resources: [
-        ResourceHandle<config::OutboundId>,
-        ResourceHandle<config::InboundId>,
-        ResourceHandle<config::DnsServiceId>,
+        outbound: ResourceHandle<config::OutboundId>,
+        inbound: ResourceHandle<config::InboundId>,
+        dns_service: ResourceHandle<config::DnsServiceId>,
     ],
     others: [
-        IpAddr,
-        Cidr,
-        config::Endpoint,
-        Request,
-        Response,
-        Decision,
-        config::DnsHandlerResult,
-        config::InboundImpl,
-        config::OutboundProtocol,
-        HostNetwork,
+        ip_addr: IpAddr,
+        cidr: Cidr,
+        endpoint: config::Endpoint,
+        request: Request,
+        response: Response,
+        decision: Decision,
+        dns_result: config::DnsHandlerResult,
+        inbound_impl: config::InboundImpl,
+        outbound_protocol: config::OutboundProtocol,
+        host_network: HostNetwork,
     ],
 }

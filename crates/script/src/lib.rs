@@ -13,18 +13,14 @@ mod log;
 mod native;
 mod types;
 
-use convert::{FromJs, IntoJs};
-use executor::Executor;
-use host::Host;
+use executor::{Executor, Work};
 use kotoconn_config::*;
-use napi::Env;
 use std::{
     future::Future,
     path::Path,
     pin::Pin,
-    rc::Rc,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -81,6 +77,7 @@ impl From<napi::Error> for Error {
 /// environment.
 pub struct Script {
     executor: watch::Receiver<Option<Executor>>,
+    cached_executor: OnceLock<Executor>,
     ready: watch::Receiver<Option<Result<(), Error>>>,
     done: watch::Receiver<Option<Result<(), Error>>>,
     finished: watch::Receiver<Option<Result<(), Error>>>,
@@ -111,6 +108,7 @@ impl Script {
 
         Ok(Self {
             executor: started.executor,
+            cached_executor: OnceLock::new(),
             ready: started.ready,
             done: started.done,
             finished: started.finished,
@@ -138,7 +136,10 @@ impl Script {
         flow: SessionInfo,
     ) -> Result<RouteDecision, Error> {
         let protocol = flow.protocol;
-        let decision = self.call_policy(handler, flow).await?;
+        let id = handler.id();
+        let decision = self
+            .dispatch(|reply| Work::Route { id, flow, reply })
+            .await?;
 
         match (&decision, protocol) {
             (RouteDecision::ForwardTcp { .. }, TransportProtocol::Udp) => Err(Error(
@@ -152,9 +153,10 @@ impl Script {
     }
 
     pub async fn resolve(&self, handler: &ResolvePolicy, name: &str) -> Result<Vec<IpAddr>, Error> {
-        self.call_policy(handler, name.to_owned())
+        let id = handler.id();
+        let name = name.to_owned();
+        self.dispatch(|reply| Work::Resolve { id, name, reply })
             .await
-            .map(|ips| ips.0.into_iter().map(|ip| ip.0).collect())
     }
 
     pub async fn dns(
@@ -163,28 +165,19 @@ impl Script {
         request: DnsRequest,
         info: Option<DnsRequestInfo>,
     ) -> Result<DnsHandlerResult, Error> {
-        self.call_policy(
-            handler,
-            dns::Request {
-                value: request,
-                info,
-            },
-        )
-        .await
+        let id = handler.id();
+        let request = Box::new(dns::Request {
+            value: request,
+            info,
+        });
+        self.dispatch(|reply| Work::Dns { id, request, reply })
+            .await
     }
 
     /// Starts policy shutdown: aborts `daemon.signal` (resolving `daemon.stopped`) and
     /// waits for the entry function to finish unwinding. Handler calls may run concurrently.
     pub async fn shutdown(&self) -> Result<(), Error> {
-        self.call(|env, host, reply| {
-            host.shutdown(
-                env,
-                Box::new(move |_, result| {
-                    let _ = reply.send(result.map(drop).map_err(Error));
-                }),
-            );
-        })
-        .await
+        self.dispatch(|reply| Work::Shutdown { reply }).await
     }
 
     /// Stops the environment, even while JavaScript runs. Pending calls fail.
@@ -199,46 +192,10 @@ impl Script {
         settled(&self.finished).await
     }
 
-    async fn call_policy<P: handler::PolicyBinding>(
-        &self,
-        handler: &P,
-        input: P::Input,
-    ) -> Result<P::Output, Error> {
-        let id = handler.handler_id();
-        self.call(move |env, host, reply| {
-            if reply.is_closed() {
-                return;
-            }
-            let input = match input.into_js(env) {
-                Ok(input) => input,
-                Err(error) => {
-                    let _ = reply.send(Err(error.into()));
-                    return;
-                }
-            };
-            host.call_handler(
-                env,
-                id,
-                input,
-                Box::new(move |env, result| {
-                    if reply.is_closed() {
-                        return;
-                    }
-                    let output = result
-                        .map_err(Error)
-                        .and_then(|value| P::Output::from_js(env, value).map_err(Error::from));
-                    let _ = reply.send(output);
-                }),
-            );
-        })
-        .await
-    }
-
-    /// Runs `job` on the JavaScript thread and waits for its reply.
-    async fn call<T: Send + 'static>(
-        &self,
-        job: impl FnOnce(&Env, Rc<Host>, oneshot::Sender<Result<T, Error>>) + Send + 'static,
-    ) -> Result<T, Error> {
+    async fn executor(&self) -> Result<&Executor, Error> {
+        if let Some(executor) = self.cached_executor.get() {
+            return Ok(executor);
+        }
         let stopped = || Error("policy environment has stopped".into());
         let executor = self
             .executor
@@ -248,14 +205,19 @@ impl Script {
             .map_err(|_| stopped())?
             .clone()
             .ok_or_else(stopped)?;
+        Ok(self.cached_executor.get_or_init(|| executor))
+    }
+
+    /// Dispatches one work item on the JavaScript thread and waits for its reply.
+    async fn dispatch<T>(
+        &self,
+        make_work: impl FnOnce(oneshot::Sender<Result<T, Error>>) -> Work,
+    ) -> Result<T, Error> {
+        let stopped = || Error("policy environment has stopped".into());
+        let executor = self.executor().await?;
 
         let (reply, result) = oneshot::channel();
-        executor.spawn(move |env| match Host::get(env) {
-            Ok(host) => job(env, host, reply),
-            Err(error) => {
-                let _ = reply.send(Err(error.into()));
-            }
-        });
+        executor.spawn(make_work(reply));
         // Node.js discards jobs still queued when the environment stops without
         // dropping them, so their reply channels never close.
         tokio::select! {

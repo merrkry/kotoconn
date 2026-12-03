@@ -14,7 +14,7 @@ async fn a_rejected_subscription_update_keeps_the_current_dialers() {
             const config = {via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound()};
             let entries = new Map([['a', config]]);
             let reject = false;
-            using subscribed = await subscription(daemon, {
+            await using subscribed = await subscription(daemon, {
                 load: async () => entries, interval: { hours: 1 }, drain: { seconds: 1 },
                 update: () => { if (reject) throw Error('consumer could not apply update'); },
             });
@@ -774,7 +774,7 @@ async fn subscriptions_create_new_dialers_before_draining_removed_ones() {
             const onWarning = (warning) => warnings.push(warning.name);
             process.on('warning', onWarning);
             try {
-                using subscribed = await subscription(daemon, {
+                await using subscribed = await subscription(daemon, {
                     load: async () => entries,
                     // Exceeds Node's 32-bit timer limit (~24.85 days) to verify chunked waits.
                     interval: { days: 30 },
@@ -967,6 +967,7 @@ async fn temporal_durations_are_validated_and_converted() {
                     { years: 1 },
                     { months: 1 },
                     { weeks: 1 },
+                    { nanoseconds: 9_007_199_254_740_992 },
                     'not a duration',
                 ]) {
                     let rejected = false;
@@ -1168,7 +1169,7 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
             await Promise.all([bCreated, cStarted, dStarted]);
             // Flush microtasks so `b` is recorded in the in-flight batch before closing.
             await Promise.resolve();
-            sub.close();
+            const closing = sub.close();
             // `b` must be closed immediately on `close()`, without waiting for `c` or `d`.
             await assertClosed(bOutbound, 'completed sibling outbound stayed open until batch finished');
 
@@ -1180,6 +1181,7 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
 
             releaseD();
             await pending;
+            await closing;
             if (updates !== 1) throw Error(`closed subscription called update: ${updates}`);
             if (sub.outbounds.length !== 1) throw Error('closed subscription replaced outbounds');
             await daemon.serve();
@@ -1196,4 +1198,318 @@ async fn subscription_close_mid_refresh_skips_update_and_closes_new_outbounds() 
     assert_eq!(recorder.ended(id(2)), Some(Ending::Abort));
     assert_eq!(recorder.ended(id(3)), Some(Ending::Abort));
     assert_eq!(recorder.ended(id(4)), Some(Ending::Abort));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn auto_route_validates_inputs_upfront_and_preserves_original_error_on_rollback_failure() {
+    load(
+        r#"
+        import { autoRoute } from '@kotoconn/api';
+        export default async function (daemon) {
+            let calls = 0;
+            const countingExec = async (argv) => {
+                calls++;
+                return { status: argv[3] === 'del' ? 2 : 0, stderr: '' };
+            };
+            const inbound = { drain() {}, async wait() {} };
+
+            const invalidCases = [
+                { interface: '', mark: 1 },
+                { interface: '-tun0', mark: 1 },
+                { interface: 'tun 0', mark: 1 },
+                { interface: 'tun\n0', mark: 1 },
+                { interface: 'tun0', mark: -1 },
+                { interface: 'tun0', mark: 1.5 },
+                { interface: 'tun0', mark: 0x1_0000_0000 },
+                { interface: 'tun0', mark: NaN },
+                { interface: 'tun0', mark: 1, table: 0 },
+                { interface: 'tun0', mark: 1, table: 253 },
+                { interface: 'tun0', mark: 1, table: 254 },
+                { interface: 'tun0', mark: 1, table: 255 },
+                { interface: 'tun0', mark: 1, table: 0x1_0000_0000 },
+                { interface: 'tun0', mark: 1, priority: 0 },
+                { interface: 'tun0', mark: 1, priority: 32766 },
+                { interface: 'tun0', mark: 1, priority: 1.5 },
+            ];
+            for (const options of invalidCases) {
+                let rejected = false;
+                try {
+                    await autoRoute({ ...options, inbound, exec: countingExec });
+                } catch (error) {
+                    rejected = error instanceof RangeError;
+                }
+                if (!rejected || calls !== 0) {
+                    throw Error(`expected RangeError before exec for ${JSON.stringify(options)} (calls=${calls})`);
+                }
+            }
+
+            // When both installation and rollback throw, SuppressedError preserves both errors.
+            let phase = 'cleanup';
+            let caught;
+            try {
+                await autoRoute({
+                    interface: 'testtun0',
+                    mark: 8226,
+                    inbound,
+                    exec: async (argv) => {
+                        if (argv[3] === 'replace') {
+                            phase = 'rollback';
+                            throw new Error('install boom');
+                        }
+                        if (phase === 'rollback') {
+                            throw new Error('rollback boom');
+                        }
+                        return { status: 2, stderr: '' };
+                    },
+                });
+            } catch (error) {
+                caught = error;
+            }
+            if (!(caught instanceof SuppressedError)) {
+                throw Error(`expected SuppressedError, got ${String(caught)}`);
+            }
+            if (!String(caught.suppressed).includes('install boom') || !String(caught.error).includes('rollback boom')) {
+                throw Error(`missing errors on SuppressedError: error=${caught.error}, suppressed=${caught.suppressed}`);
+            }
+
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn groups_validate_options_and_isolate_invalid_health_check_durations() {
+    load(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        import { fallback, fastest, httpCheck } from '@kotoconn/api';
+        export default async function (daemon) {
+            let probeCalled = false;
+            const mockDaemon = {
+                async probe() {
+                    probeCalled = true;
+                    throw Error('should not run');
+                },
+            };
+            let badTimeoutRejected = false;
+            try {
+                httpCheck(mockDaemon, { target: k.domain('check.invalid', 80), timeout: { seconds: -1 } });
+            } catch {
+                badTimeoutRejected = true;
+            }
+            if (!badTimeoutRejected || probeCalled) {
+                throw Error('httpCheck did not eagerly validate timeout');
+            }
+
+            const config = { via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound() };
+            const a = await daemon.outbound(config);
+            const b = await daemon.outbound(config);
+
+            for (const create of [fastest, fallback]) {
+                let zeroIntervalRejected = false;
+                try {
+                    create({
+                        outbounds: [a],
+                        interval: { seconds: 0 },
+                        check: async () => Temporal.Duration.from({ milliseconds: 1 }),
+                    });
+                } catch (error) {
+                    zeroIntervalRejected = error instanceof RangeError;
+                }
+                if (!zeroIntervalRejected) throw Error('accepted zero check interval');
+            }
+
+            // Invalid duration returned by one member fails only that member.
+            using group = fastest({
+                outbounds: [a, b],
+                interval: { hours: 1 },
+                check: async (member) =>
+                    member.equals(a)
+                        ? Temporal.Duration.from({ seconds: -5 })
+                        : Temporal.Duration.from({ milliseconds: 15 }),
+            });
+            await group.check();
+            if (!group.current.equals(b)) {
+                throw Error('invalid duration from one member broke selection of healthy member');
+            }
+
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscription_validates_interval_aborts_load_handles_rollback_errors_and_awaits_retiring() {
+    load(
+        r#"
+        import * as k from '@kotoconn/bindings';
+        import { subscription } from '@kotoconn/api';
+        export default async function (daemon) {
+            const config = (label) => ({ label, via: k.hostNetwork({}), resolveServer: () => [], protocol: k.directOutbound() });
+
+            let zeroIntervalRejected = false;
+            try {
+                await subscription(daemon, {
+                    interval: { seconds: 0 },
+                    load: async () => new Map([['a', config('a')]]),
+                    update: () => {},
+                });
+            } catch (error) {
+                zeroIntervalRejected = error instanceof RangeError;
+            }
+            if (!zeroIntervalRejected) throw Error('accepted zero subscription interval');
+
+            // Update rollback closes every newly created outbound even if one close() throws,
+            // without masking the original update() error.
+            let closedCount = 0;
+            const makeMockOutbound = (id, throwOnClose, waitGate) => ({
+                id,
+                equals: (other) => other.id === id,
+                close() {
+                    closedCount++;
+                    if (throwOnClose) throw new Error('close failed');
+                },
+                drain() {},
+                async wait() {
+                    if (waitGate) await waitGate;
+                },
+            });
+
+            let releaseRetiring;
+            const retiringGate = new Promise((resolve) => { releaseRetiring = resolve; });
+            let nextId = 1;
+            const mockDaemon = {
+                signal: daemon.signal,
+                async outbound(cfg) {
+                    const id = nextId++;
+                    if (cfg.label === 'initial') return makeMockOutbound(id, false, retiringGate);
+                    if (cfg.label === 'throw-close') return makeMockOutbound(id, true);
+                    return makeMockOutbound(id, false);
+                },
+            };
+
+            let loadSignal;
+            let entries = new Map([['a', config('initial')]]);
+            let failUpdate = false;
+            const sub = await subscription(mockDaemon, {
+                interval: { hours: 1 },
+                load: async (signal) => {
+                    loadSignal = signal;
+                    return entries;
+                },
+                update: () => {
+                    if (failUpdate) throw new Error('update boom');
+                },
+            });
+            if (!(loadSignal instanceof AbortSignal) || loadSignal.aborted) {
+                throw Error('load did not receive an active AbortSignal');
+            }
+
+            entries = new Map([['b', config('throw-close')], ['c', config('clean-close')]]);
+            failUpdate = true;
+            let updateError;
+            try {
+                await sub.refresh();
+            } catch (error) {
+                updateError = error;
+            }
+            if (!String(updateError).includes('update boom')) {
+                throw Error(`original update error was masked: ${String(updateError)}`);
+            }
+            if (closedCount !== 2) {
+                throw Error(`expected both created outbounds to be closed, got ${closedCount}`);
+            }
+
+            // Replace initial outbound so it enters retiring state, then verify close() awaits wait().
+            failUpdate = false;
+            entries = new Map([['d', config('steady')]]);
+            await sub.refresh();
+
+            let closeResolved = false;
+            const closing = sub.close().then(() => { closeResolved = true; });
+            if (!loadSignal.aborted) throw Error('close() did not abort load signal');
+            await new Promise((resolve) => setImmediate(resolve));
+            if (closeResolved) throw Error('close() resolved before retiring outbound finished waiting');
+
+            releaseRetiring();
+            await closing;
+            if (!closeResolved) throw Error('close() did not resolve after retiring outbound released');
+
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cell_aborts_and_discards_inflight_replace_on_dispose() {
+    load(
+        r#"
+        import { cell } from '@kotoconn/api';
+        export default async function (daemon) {
+            const events = [];
+            const makeUnit = (name) => ({
+                name,
+                async [Symbol.asyncDispose]() {
+                    events.push(`dispose:${name}`);
+                },
+            });
+
+            let builderEntered;
+            let releaseBuilder;
+            const entered = new Promise((resolve) => { builderEntered = resolve; });
+            const gate = new Promise((resolve) => { releaseBuilder = resolve; });
+            let receivedSignal;
+
+            const slot = await cell((scope, _prev, signal) => {
+                if (!(signal instanceof AbortSignal) || signal.aborted) {
+                    throw Error('initial cell build did not receive active AbortSignal');
+                }
+                return scope.use(makeUnit('v1'));
+            });
+
+            const replacing = slot.replace(async (scope, _prev, signal) => {
+                receivedSignal = signal;
+                scope.use(makeUnit('v2-aborted'));
+                builderEntered();
+                // Deliberately ignore `signal` to test post-await `if (disposed)` rollback.
+                await gate;
+                return makeUnit('v2-unused');
+            });
+
+            await entered;
+            const disposing = slot[Symbol.asyncDispose]();
+            if (!receivedSignal?.aborted) {
+                throw Error('dispose() did not abort in-flight CellBuilder signal');
+            }
+            releaseBuilder();
+
+            let replaceError;
+            try {
+                await replacing;
+            } catch (error) {
+                replaceError = error;
+            }
+            await disposing;
+
+            if (!String(replaceError).includes('cell has been disposed')) {
+                throw Error(`expected replace to reject after dispose, got ${String(replaceError)}`);
+            }
+            if (slot.current.name !== 'v1') {
+                throw Error(`disposed cell swapped current to ${slot.current.name}`);
+            }
+            if (events.join(',') !== 'dispose:v2-aborted,dispose:v1') {
+                throw Error(`unexpected disposal order: ${events.join(',')}`);
+            }
+
+            await daemon.serve();
+        }
+        "#,
+    )
+    .await;
 }

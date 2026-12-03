@@ -74,14 +74,24 @@ macro_rules! api_normalize {
 
         pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
             let functions: Vec<String> = vec![$({
-                let args: Vec<String> = vec![$(
-                    <$ty as $crate::convert::Param>::ts_param(stringify!($arg), cfg)
-                ),*];
+                let args: Vec<String> = vec![$({
+                    #[allow(clippy::extra_unused_lifetimes)]
+                    fn _param<'env>(name: &str, cfg: &ts_rs::Config) -> String {
+                        <$ty as $crate::convert::Param>::ts_param(name, cfg)
+                    }
+                    _param(stringify!($arg), cfg)
+                }),*];
                 format!(
                     "export declare function {}({}): {};",
                     $crate::convert::camel_case(stringify!($name)),
                     args.join(", "),
-                    <$ret as ts_rs::TS>::name(cfg),
+                    {
+                        #[allow(clippy::extra_unused_lifetimes)]
+                        fn _ret<'env>(cfg: &ts_rs::Config) -> String {
+                            <$ret as ts_rs::TS>::name(cfg)
+                        }
+                        _ret(cfg)
+                    },
                 )
             }),*];
 
@@ -98,14 +108,24 @@ macro_rules! api_normalize {
 
         pub(crate) fn $declaration(cfg: &ts_rs::Config) -> String {
             let methods: Vec<String> = vec![$({
-                let args: Vec<String> = vec![$(
-                    <$ty as $crate::convert::Param>::ts_param(stringify!($arg), cfg)
-                ),*];
+                let args: Vec<String> = vec![$({
+                    #[allow(clippy::extra_unused_lifetimes)]
+                    fn _param<'env>(name: &str, cfg: &ts_rs::Config) -> String {
+                        <$ty as $crate::convert::Param>::ts_param(name, cfg)
+                    }
+                    _param(stringify!($arg), cfg)
+                }),*];
                 format!(
                     "{}({}): {};",
                     $crate::convert::camel_case(stringify!($name)),
                     args.join(", "),
-                    <$ret as ts_rs::TS>::name(cfg),
+                    {
+                        #[allow(clippy::extra_unused_lifetimes)]
+                        fn _ret<'env>(cfg: &ts_rs::Config) -> String {
+                            <$ret as ts_rs::TS>::name(cfg)
+                        }
+                        _ret(cfg)
+                    },
                 )
             }),*];
 
@@ -132,17 +152,29 @@ macro_rules! api_install {
                 let function = env.create_function_from_closure::<(), napi::sys::napi_value, _>(
                     &js_name,
                     move |context| {
-                        #[allow(unused_variables)]
-                        fn $name($host: &Host, $env: &napi::Env $(, $arg: $ty)*) -> crate::convert::Result<$ret> $body
+                        #[allow(clippy::needless_lifetimes)]
+                        fn dispatch<'env>(
+                            host: &Host,
+                            env: &'env napi::Env,
+                            context: &napi::bindgen_prelude::FunctionCallContext<'_>,
+                        ) -> crate::convert::Result<napi::sys::napi_value> {
+                            #[allow(unused_variables, clippy::needless_lifetimes)]
+                            fn $name<'env>(
+                                $host: &Host,
+                                $env: &'env napi::Env $(, $arg: $ty)*
+                            ) -> crate::convert::Result<$ret> $body
 
-                        let mut _index = 0;
-                        $(
-                            let $arg: $ty = crate::api::argument(&context, _index, stringify!($arg))?;
-                            _index += 1;
-                        )*
+                            let _ = context;
+                            let mut _index = 0;
+                            $(
+                                let $arg: $ty = crate::api::argument(env, context, _index, stringify!($arg))?;
+                                _index += 1;
+                            )*
+                            let result = $name(host, env $(, $arg)*)?;
+                            crate::api::returned(env, result)
+                        }
                         let env: &napi::Env = &*context.env;
-                        let result = $name(&host, env $(, $arg)*)?;
-                        crate::api::returned(env, result)
+                        dispatch(&host, env, &context)
                     },
                 )?;
                 napi::bindgen_prelude::JsObjectValue::set_named_property(object, &js_name, function)?;
@@ -156,21 +188,21 @@ pub(crate) use api;
 pub(crate) use api_install;
 pub(crate) use api_normalize;
 
-pub(crate) fn argument<T: FromJs>(
+pub(crate) fn argument<'env, T: FromJs<'env>>(
+    env: &'env Env,
     context: &FunctionCallContext<'_>,
     index: usize,
     name: &str,
 ) -> Result<T> {
-    let env: &Env = &*context.env;
     let value = if index < context.length() {
-        context.get::<Unknown>(index)?
+        context.get::<Unknown<'env>>(index)?
     } else {
         ().into_unknown(env)?
     };
     T::from_js(env, value).map_err(|error| within(&camel_case(name), error))
 }
 
-pub(crate) fn returned(env: &Env, value: impl IntoJs) -> Result<sys::napi_value> {
+pub(crate) fn returned<'env>(env: &'env Env, value: impl IntoJs<'env>) -> Result<sys::napi_value> {
     Ok(value.into_js(env)?.raw())
 }
 
@@ -190,29 +222,28 @@ impl TS for Void {
     }
 }
 
-impl IntoJs for Void {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env> IntoJs<'env> for Void {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         crate::convert::Undefined.into_js(env)
     }
 }
 
 /// A promise for native work that started when the method was called.
-pub(crate) struct Started<T> {
-    promise: sys::napi_value,
+pub(crate) struct Started<'env, T> {
+    promise: Unknown<'env>,
     marker: PhantomData<fn() -> T>,
 }
 
-impl<T> Started<T> {
-    /// `promise` must belong to the current handle scope, and resolve to a `T`.
-    pub fn new(promise: Unknown<'_>) -> Self {
+impl<'env, T> Started<'env, T> {
+    pub fn new(promise: Unknown<'env>) -> Self {
         Self {
-            promise: promise.raw(),
+            promise,
             marker: PhantomData,
         }
     }
 }
 
-impl<T: TS> TS for Started<T> {
+impl<T: TS> TS for Started<'_, T> {
     type WithoutGenerics = Self;
     type OptionInnerType = Self;
 
@@ -225,10 +256,8 @@ impl<T: TS> TS for Started<T> {
     }
 }
 
-impl<T> IntoJs for Started<T> {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
-        // SAFETY: `new` requires the promise to live in the current handle scope, which
-        // outlives the native call that returns it.
-        Ok(unsafe { Unknown::from_raw_unchecked(env.raw(), self.promise) })
+impl<'env, T> IntoJs<'env> for Started<'env, T> {
+    fn into_js(self, _env: &'env Env) -> Result<Unknown<'env>> {
+        Ok(self.promise)
     }
 }

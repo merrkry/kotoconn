@@ -13,7 +13,11 @@ export interface CellScope {
   defer(onDispose: () => void | PromiseLike<void>): void;
 }
 
-export type CellBuilder<T> = (scope: CellScope, prev: T | undefined) => T | PromiseLike<T>;
+export type CellBuilder<T> = (
+  scope: CellScope,
+  prev: T | undefined,
+  signal: AbortSignal,
+) => T | PromiseLike<T>;
 
 /**
  * Holds a live value whose underlying resources can be swapped with make-before-break
@@ -44,6 +48,7 @@ async function disposeResource(resource: DisposableResource): Promise<void> {
 export async function cell<T>(build: CellBuilder<T>): Promise<Cell<T>> {
   const refs = new Map<DisposableResource, number>();
   const retiring = new Set<Promise<void>>();
+  const controller = new AbortController();
   let disposed = false;
   let queue = Promise.resolve();
 
@@ -80,9 +85,13 @@ export async function cell<T>(build: CellBuilder<T>): Promise<Cell<T>> {
   const initial = createGeneration();
   let current: T;
   try {
-    current = await build(initial.scope, undefined);
+    current = await build(initial.scope, undefined, controller.signal);
   } catch (error) {
-    await initial.stack.disposeAsync();
+    try {
+      await initial.stack.disposeAsync();
+    } catch (disposeError) {
+      throw new SuppressedError(disposeError, error, "cell initial build rollback failed");
+    }
     throw error;
   }
   let currentStack = initial.stack;
@@ -93,19 +102,34 @@ export async function cell<T>(build: CellBuilder<T>): Promise<Cell<T>> {
       const next = createGeneration();
       let value: T;
       try {
-        value = await nextBuild(next.scope, current);
+        value = await nextBuild(next.scope, current, controller.signal);
       } catch (error) {
-        await next.stack.disposeAsync();
+        try {
+          await next.stack.disposeAsync();
+        } catch (disposeError) {
+          throw new SuppressedError(disposeError, error, "cell replace rollback failed");
+        }
         throw error;
+      }
+      if (disposed) {
+        await next.stack.disposeAsync();
+        throw new Error("cell has been disposed");
       }
       const previous = currentStack;
       current = value;
       currentStack = next.stack;
-      const retirement = previous.disposeAsync().catch((error) => {
-        log("warn", `cell previous generation disposal failed: ${String(error)}`);
-      });
+      const disposing = previous.disposeAsync();
+      let retirement: Promise<void> | undefined;
+      retirement = (async () => {
+        try {
+          await disposing;
+        } catch (error) {
+          log("warn", `cell previous generation disposal failed: ${String(error)}`);
+        } finally {
+          if (retirement !== undefined) retiring.delete(retirement);
+        }
+      })();
       retiring.add(retirement);
-      void retirement.finally(() => retiring.delete(retirement));
     });
     queue = applied.catch(() => {});
     return applied;
@@ -114,6 +138,9 @@ export async function cell<T>(build: CellBuilder<T>): Promise<Cell<T>> {
   let disposal: Promise<void> | undefined;
   const dispose = (): Promise<void> => {
     disposed = true;
+    if (!controller.signal.aborted) {
+      controller.abort(new Error("cell has been disposed"));
+    }
     disposal ??= (async () => {
       await queue;
       try {

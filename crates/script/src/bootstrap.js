@@ -4,7 +4,7 @@
 // readiness, completion, unhandled errors and shutdown to native code.
 
 const { createRequire, registerHooks } = require("node:module");
-const { readFileSync } = require("node:fs");
+const { existsSync, readFileSync } = require("node:fs");
 const { fileURLToPath, pathToFileURL } = require("node:url");
 const {
   types: { isPromise },
@@ -76,8 +76,9 @@ const {
   internal,
   resources,
 } = binding.start({
-  invoke,
+  awaitThenable,
   shutdown,
+  describe,
   parseDuration,
   makeDuration,
   setDnsAnswer,
@@ -192,12 +193,39 @@ function resolveApiModule(specifier, parentURL) {
   return Object.hasOwn(internal.api, target) ? target : undefined;
 }
 
+function resolveTsSibling(specifier, parentURL) {
+  if (
+    typeof parentURL !== "string" ||
+    !parentURL.startsWith("file:") ||
+    (!specifier.startsWith("./") && !specifier.startsWith("../"))
+  ) {
+    return undefined;
+  }
+  if (!/\.m?ts$/.test(new URL(parentURL).pathname)) return undefined;
+  const resolved = new URL(specifier, parentURL);
+  if (resolved.protocol !== "file:") return undefined;
+  let tsPathname;
+  if (resolved.pathname.endsWith(".js")) {
+    tsPathname = `${resolved.pathname.slice(0, -3)}.ts`;
+  } else if (resolved.pathname.endsWith(".mjs")) {
+    tsPathname = `${resolved.pathname.slice(0, -4)}.mts`;
+  } else {
+    return undefined;
+  }
+  if (existsSync(fileURLToPath(resolved))) return undefined;
+  const candidate = new URL(resolved);
+  candidate.pathname = tsPathname;
+  return existsSync(fileURLToPath(candidate)) ? candidate.href : undefined;
+}
+
 registerHooks({
   resolve(specifier, context, next) {
     if (specifier === "@kotoconn/bindings") return { url: BINDINGS, shortCircuit: true };
     const apiUrl = resolveApiModule(specifier, context.parentURL);
     if (apiUrl !== undefined) return { url: apiUrl, shortCircuit: true };
     if (specifier === LOADER) return { url: LOADER, format: "commonjs", shortCircuit: true };
+    const tsUrl = resolveTsSibling(specifier, context.parentURL);
+    if (tsUrl !== undefined) return { url: tsUrl, shortCircuit: true };
     return next(specifier, context);
   },
   load(url, context, next) {
@@ -235,23 +263,8 @@ function describe(value) {
   }
 }
 
-/** Calls a policy function and reports its settled result for `call`. */
-function invoke(fn, input, call) {
-  let result;
-  let then;
-  try {
-    result = fn(input);
-    if (result !== null && (typeof result === "object" || typeof result === "function")) {
-      then = result.then;
-    }
-  } catch (error) {
-    internal.settle(call, false, describe(error));
-    return;
-  }
-  if (typeof then !== "function") {
-    internal.settle(call, true, result);
-    return;
-  }
+/** Awaits a thenable whose `.then` property was already read once and reports its settled result. */
+function awaitThenable(result, then, call) {
   const onFulfilled = (value) => internal.settle(call, true, value);
   const onRejected = (error) => internal.settle(call, false, describe(error));
   if (isPromise(result) && then === promiseThen) {
@@ -313,23 +326,26 @@ const mainDone = run().then(
     await reportDone(undefined);
   },
   async (error) => {
+    const wasShuttingDown = shuttingDown;
     if (readyTimer !== undefined) {
       clearImmediate(readyTimer);
       readyTimer = undefined;
     }
-    await nextImmediate();
     if (!readySettled) {
-      flushStartupFailures();
-      if (shuttingDown) {
-        reportShutdownFailure(error);
-        reportReady("policy stopped during startup");
-      } else {
-        reportReady(describe(error));
+      await nextImmediate();
+      if (!readySettled) {
+        flushStartupFailures();
+        if (wasShuttingDown) {
+          reportShutdownFailure(error);
+          reportReady("policy stopped during startup");
+        } else {
+          reportReady(describe(error));
+        }
+        await reportDone(undefined);
+        return;
       }
-      await reportDone(undefined);
-      return;
     }
-    if (shuttingDown) {
+    if (wasShuttingDown) {
       reportShutdownFailure(error);
       await reportDone(undefined);
     } else {

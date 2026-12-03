@@ -14,6 +14,8 @@ use ts_rs::TS;
 
 pub(crate) type Result<T> = napi::Result<T>;
 
+pub(crate) const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
+
 /// The error that JavaScript sees for an invalid argument or result.
 pub(crate) fn invalid(message: impl Into<String>) -> napi::Error {
     napi::Error::new(napi::Status::InvalidArg, message.into())
@@ -42,12 +44,12 @@ pub(crate) fn camel_case(name: &str) -> String {
     out
 }
 
-pub(crate) trait FromJs: Sized {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self>;
+pub(crate) trait FromJs<'env>: Sized {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self>;
 }
 
-pub(crate) trait IntoJs {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>>;
+pub(crate) trait IntoJs<'env> {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>>;
 }
 
 /// Formats one function or method parameter in TypeScript syntax.
@@ -64,8 +66,8 @@ impl<T: TS> Param for T {
 /// An optional trailing argument (`name?: T` in TypeScript).
 pub(crate) struct Optional<T>(pub Option<T>);
 
-impl<T: FromJs> FromJs for Optional<T> {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env, T: FromJs<'env>> FromJs<'env> for Optional<T> {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
         Option::<T>::from_js(env, value).map(Self)
     }
 }
@@ -79,8 +81,8 @@ impl<T: TS> Param for Optional<T> {
 /// An absent-or-present output value (`T | undefined` in TypeScript).
 pub(crate) struct OrUndefined<T>(pub Option<T>);
 
-impl<T: IntoJs> IntoJs for OrUndefined<T> {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env, T: IntoJs<'env>> IntoJs<'env> for OrUndefined<T> {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         self.0.into_js(env)
     }
 }
@@ -101,14 +103,14 @@ impl<T: TS> TS for OrUndefined<T> {
 // Node-API checks these types without coercion.
 macro_rules! through_napi {
     ($($from:ty),* ; $($into:ty),*) => {
-        $(impl FromJs for $from {
-            fn from_js(_: &Env, value: Unknown<'_>) -> Result<Self> {
+        $(impl<'env> FromJs<'env> for $from {
+            fn from_js(_: &'env Env, value: Unknown<'env>) -> Result<Self> {
                 <$from as FromNapiValue>::from_unknown(value)
             }
         })*
 
-        $(impl IntoJs for $into {
-            fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+        $(impl<'env> IntoJs<'env> for $into {
+            fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
                 ToNapiValue::into_unknown(self, env)
             }
         })*
@@ -120,8 +122,8 @@ through_napi!(String, bool, f64; String, &str, bool, f64, u8, u16, u32, i32);
 // JavaScript numbers are doubles, so validate unsigned integers before narrowing.
 macro_rules! unsigned_int {
     ($($ty:ty),* $(,)?) => {
-        $(impl FromJs for $ty {
-            fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+        $(impl<'env> FromJs<'env> for $ty {
+            fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
                 let number =
                     f64::from_js(env, value).map_err(|_| invalid("expected a number"))?;
                 if !number.is_finite()
@@ -142,21 +144,21 @@ unsigned_int!(u8, u16, u32);
 /// The result of a function that returns no value.
 pub(crate) struct Undefined;
 
-impl IntoJs for Undefined {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env> IntoJs<'env> for Undefined {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         ().into_unknown(env)
     }
 }
 
-impl FromJs for Undefined {
-    fn from_js(_: &Env, _: Unknown<'_>) -> Result<Self> {
+impl<'env> FromJs<'env> for Undefined {
+    fn from_js(_: &'env Env, _: Unknown<'env>) -> Result<Self> {
         Ok(Self)
     }
 }
 
 /// `undefined` and `null` are absent.
-impl<T: FromJs> FromJs for Option<T> {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env, T: FromJs<'env>> FromJs<'env> for Option<T> {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
         match value.get_type()? {
             ValueType::Undefined | ValueType::Null => Ok(None),
             _ => T::from_js(env, value).map(Some),
@@ -165,8 +167,8 @@ impl<T: FromJs> FromJs for Option<T> {
 }
 
 /// Absent values are `undefined`.
-impl<T: IntoJs> IntoJs for Option<T> {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env, T: IntoJs<'env>> IntoJs<'env> for Option<T> {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         match self {
             Some(value) => value.into_js(env),
             None => Undefined.into_js(env),
@@ -174,8 +176,8 @@ impl<T: IntoJs> IntoJs for Option<T> {
     }
 }
 
-impl<T: FromJs> FromJs for Vec<T> {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env, T: FromJs<'env>> FromJs<'env> for Vec<T> {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
         if !value.is_array()? {
             return Err(invalid("expected an array"));
         }
@@ -183,7 +185,7 @@ impl<T: FromJs> FromJs for Vec<T> {
         (0..array.len())
             .map(|index| {
                 let element = array
-                    .get::<Unknown>(index)?
+                    .get::<Unknown<'env>>(index)?
                     .ok_or_else(|| invalid("hole"))?;
                 T::from_js(env, element).map_err(|error| within(&format!("[{index}]"), error))
             })
@@ -191,8 +193,8 @@ impl<T: FromJs> FromJs for Vec<T> {
     }
 }
 
-impl<T: IntoJs> IntoJs for Vec<T> {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env, T: IntoJs<'env>> IntoJs<'env> for Vec<T> {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         let values = self
             .into_iter()
             .map(|value| value.into_js(env))
@@ -201,11 +203,17 @@ impl<T: IntoJs> IntoJs for Vec<T> {
     }
 }
 
-/// Returned to JavaScript as an array and declared as `readonly T[]` in TypeScript.
+/// Exchanged with JavaScript as an array and declared as `readonly T[]` in TypeScript.
 pub(crate) struct ReadonlyVec<T>(pub Vec<T>);
 
-impl<T: IntoJs> IntoJs for ReadonlyVec<T> {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env, T: FromJs<'env>> FromJs<'env> for ReadonlyVec<T> {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
+        Vec::<T>::from_js(env, value).map(Self)
+    }
+}
+
+impl<'env, T: IntoJs<'env>> IntoJs<'env> for ReadonlyVec<T> {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         self.0.into_js(env)
     }
 }
@@ -228,8 +236,8 @@ impl<T: TS> TS for ReadonlyVec<T> {
 #[ts(rename = "Uint8Array", type = "Uint8Array")]
 pub(crate) struct Bytes(pub Vec<u8>);
 
-impl FromJs for Bytes {
-    fn from_js(_: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env> FromJs<'env> for Bytes {
+    fn from_js(_: &'env Env, value: Unknown<'env>) -> Result<Self> {
         if !value.is_typedarray()? {
             return Err(invalid("expected a Uint8Array"));
         }
@@ -239,47 +247,51 @@ impl FromJs for Bytes {
     }
 }
 
-impl IntoJs for Bytes {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env> IntoJs<'env> for Bytes {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         Uint8Array::new(self.0).into_unknown(env)
     }
 }
 
-impl FromJs for Duration {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env> FromJs<'env> for Duration {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
         Host::get(env)?.parse_duration(env, value)
     }
 }
 
-impl IntoJs for Duration {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env> IntoJs<'env> for Duration {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         Host::get(env)?.make_duration(env, self)
     }
 }
 
-impl FromJs for std::net::SocketAddr {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env> FromJs<'env> for std::net::SocketAddr {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
         crate::data::SocketAddr::from_js(env, value).map(Self::from)
     }
 }
 
-impl IntoJs for std::net::SocketAddr {
-    fn into_js(self, env: &Env) -> Result<Unknown<'_>> {
+impl<'env> IntoJs<'env> for std::net::SocketAddr {
+    fn into_js(self, env: &'env Env) -> Result<Unknown<'env>> {
         crate::data::SocketAddr::from(self).into_js(env)
     }
 }
 
-impl<K> FromJs for config::Handler<K> {
-    fn from_js(env: &Env, value: Unknown<'_>) -> Result<Self> {
+impl<'env, K> FromJs<'env> for config::Handler<K> {
+    fn from_js(env: &'env Env, value: Unknown<'env>) -> Result<Self> {
         let callback = Callback::from_js(env, value)?;
         Host::get(env)?.register(callback)
     }
 }
 
 /// Reads a property of an options object; the error names the property.
-pub(crate) fn property<T: FromJs>(env: &Env, object: &Object<'_>, name: &str) -> Result<T> {
+pub(crate) fn property<'env, T: FromJs<'env>>(
+    env: &'env Env,
+    object: &Object<'env>,
+    name: &str,
+) -> Result<T> {
     let value = object
-        .get_named_property::<Unknown>(name)
+        .get_named_property::<Unknown<'env>>(name)
         .map_err(|error| within(name, error))?;
     T::from_js(env, value).map_err(|error| within(name, error))
 }
@@ -315,11 +327,11 @@ macro_rules! js_object {
     (@impls [] $name:path, { $($field:ident),* }) => {};
 
     (@from $name:path, { $($field:ident),* }) => {
-        impl $crate::convert::FromJs for $name {
+        impl<'env> $crate::convert::FromJs<'env> for $name {
             #[allow(unused_variables)]
             fn from_js(
-                env: &napi::Env,
-                value: napi::bindgen_prelude::Unknown<'_>,
+                env: &'env napi::Env,
+                value: napi::bindgen_prelude::Unknown<'env>,
             ) -> $crate::convert::Result<Self> {
                 let object = $crate::convert::object(value)?;
                 Ok(Self {
@@ -337,11 +349,11 @@ macro_rules! js_object {
     };
 
     (@into $name:path, { $($field:ident),* }) => {
-        impl $crate::convert::IntoJs for $name {
+        impl<'env> $crate::convert::IntoJs<'env> for $name {
             fn into_js(
                 self,
-                env: &napi::Env,
-            ) -> $crate::convert::Result<napi::bindgen_prelude::Unknown<'_>> {
+                env: &'env napi::Env,
+            ) -> $crate::convert::Result<napi::bindgen_prelude::Unknown<'env>> {
                 let Self { $($field),* } = self;
                 #[allow(unused_mut)]
                 let mut object = napi::bindgen_prelude::Object::new(env)?;
@@ -401,10 +413,10 @@ macro_rules! js_string_enum {
     };
 
     ($name:path { $($variant:ident = $text:literal),* $(,)? }) => {
-        impl $crate::convert::FromJs for $name {
+        impl<'env> $crate::convert::FromJs<'env> for $name {
             fn from_js(
-                env: &napi::Env,
-                value: napi::bindgen_prelude::Unknown<'_>,
+                env: &'env napi::Env,
+                value: napi::bindgen_prelude::Unknown<'env>,
             ) -> $crate::convert::Result<Self> {
                 let text = <String as $crate::convert::FromJs>::from_js(env, value)?;
                 match text.as_str() {
@@ -416,11 +428,11 @@ macro_rules! js_string_enum {
             }
         }
 
-        impl $crate::convert::IntoJs for $name {
+        impl<'env> $crate::convert::IntoJs<'env> for $name {
             fn into_js(
                 self,
-                env: &napi::Env,
-            ) -> $crate::convert::Result<napi::bindgen_prelude::Unknown<'_>> {
+                env: &'env napi::Env,
+            ) -> $crate::convert::Result<napi::bindgen_prelude::Unknown<'env>> {
                 let text = match self { $(Self::$variant => $text),* };
                 $crate::convert::IntoJs::into_js(text, env)
             }
