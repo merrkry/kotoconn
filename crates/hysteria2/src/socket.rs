@@ -10,7 +10,10 @@ use std::{
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll, ready},
 };
 
@@ -18,8 +21,11 @@ use std::{
 /// A full carrier queue drops a datagram, just like a full kernel UDP send queue;
 /// Quinn remains responsible for congestion feedback and reliable retransmission.
 pub struct CarrierSocket {
-    tx: queue::Sender<Packet>,
-    transport: Mutex<Datagram>,
+    tx: Mutex<Option<queue::Sender<Packet>>>,
+    rx: Mutex<queue::Receiver<Packet>>,
+    _close: Mutex<Option<kotoconn_protocol::CloseScope>>,
+    sent: Arc<tokio::sync::Notify>,
+    sent_count: AtomicU64,
     scope: Scope,
     pool: Pool,
     server: Endpoint,
@@ -38,12 +44,14 @@ impl CarrierSocket {
             }
         };
 
-        let tx = transport.tx.clone();
-        let scope = transport.scope.clone();
+        let parts = transport.into_parts();
         Self {
-            tx,
-            transport: Mutex::new(transport),
-            scope,
+            tx: Mutex::new(Some(parts.tx)),
+            rx: Mutex::new(parts.rx),
+            _close: Mutex::new(Some(parts.close)),
+            sent: Arc::new(tokio::sync::Notify::new()),
+            sent_count: AtomicU64::new(0),
+            scope: parts.scope,
             pool: Pool::shared(),
             server,
             peer,
@@ -53,6 +61,22 @@ impl CarrierSocket {
     /// The address Quinn uses for the server.
     pub fn peer(&self) -> SocketAddr {
         self.peer
+    }
+
+    pub fn sent(&self) -> Arc<tokio::sync::Notify> {
+        self.sent.clone()
+    }
+
+    pub fn sent_count(&self) -> u64 {
+        self.sent_count.load(Ordering::Acquire)
+    }
+
+    /// Drop the outbound sender without aborting the carrier scope so queued
+    /// packets (such as QUIC CONNECTION_CLOSE) flush before teardown.
+    pub fn close_tx(&self) {
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
     }
 }
 
@@ -88,13 +112,27 @@ impl AsyncUdpSocket for CarrierSocket {
         if self.scope.is_closed() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
-        match self.tx.try_send(Packet {
-            target: self.server.clone(),
-            payload: self.pool.copy(transmit.contents),
-        }) {
-            Ok(()) | Err(queue::Error::Full) => Ok(()),
-            Err(queue::Error::Closed) => Err(io::ErrorKind::BrokenPipe.into()),
+        let result = {
+            let guard = self
+                .tx
+                .lock()
+                .map_err(|_| io::Error::other("carrier socket poisoned"))?;
+            let Some(tx) = guard.as_ref() else {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            };
+            match tx.try_send(Packet {
+                target: self.server.clone(),
+                payload: self.pool.copy(transmit.contents),
+            }) {
+                Ok(()) | Err(queue::Error::Full) => Ok(()),
+                Err(queue::Error::Closed) => Err(io::ErrorKind::BrokenPipe.into()),
+            }
+        };
+        if result.is_ok() {
+            self.sent_count.fetch_add(1, Ordering::Release);
+            self.sent.notify_waiters();
         }
+        result
     }
 
     fn poll_recv(
@@ -103,8 +141,8 @@ impl AsyncUdpSocket for CarrierSocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        let mut transport = self
-            .transport
+        let mut rx = self
+            .rx
             .lock()
             .map_err(|_| io::Error::other("carrier socket poisoned"))?;
         let limit = bufs.len().min(meta.len());
@@ -114,12 +152,12 @@ impl AsyncUdpSocket for CarrierSocket {
         let mut filled = 0;
         for _ in 0..32 {
             let packet = if filled == 0 {
-                match ready!(transport.rx.poll_recv(cx)) {
+                match ready!(rx.poll_recv(cx)) {
                     Some(packet) => packet,
                     None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                 }
             } else {
-                match transport.rx.try_recv() {
+                match rx.try_recv() {
                     Ok(packet) => packet,
                     Err(_) => return Poll::Ready(Ok(filled)),
                 }
@@ -292,41 +330,72 @@ impl AsyncUdpSocket for Salamander {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        if bufs.is_empty() || meta.is_empty() {
+        const MAX_BATCH: usize = 32;
+        let limit = bufs.len().min(meta.len()).min(MAX_BATCH);
+        if limit == 0 {
             return Poll::Ready(Ok(0));
         }
-        // GRO is disabled at the wrapper boundary. A larger scratch buffer keeps
+        // GRO is disabled at the wrapper boundary. Larger per-slot scratch keeps
         // the salt from truncating a maximum-sized QUIC datagram.
+        let max_buf = bufs[..limit].iter().map(|buf| buf.len()).max().unwrap_or(0);
+        let slot_len = max_buf + 8;
+        let needed = slot_len * limit;
         let mut buffer = self
             .receive_buffer
             .lock()
             .map_err(|_| io::Error::other("Salamander receive buffer poisoned"))?;
-        buffer.resize(bufs[0].len() + 8, 0);
-        let mut metadata = [RecvMeta::default()];
+        if buffer.len() < needed {
+            buffer.resize(needed, 0);
+        }
+        let mut metadata = [RecvMeta::default(); MAX_BATCH];
         for _ in 0..32 {
-            let count = ready!(self.inner.poll_recv(
-                cx,
-                &mut [IoSliceMut::new(&mut buffer)],
-                &mut metadata
-            ))?;
+            let count = {
+                let mut scratch_slices: [IoSliceMut<'_>; MAX_BATCH] =
+                    std::array::from_fn(|_| IoSliceMut::new(&mut []));
+                for (dst, chunk) in scratch_slices[..limit]
+                    .iter_mut()
+                    .zip(buffer[..needed].chunks_exact_mut(slot_len))
+                {
+                    *dst = IoSliceMut::new(chunk);
+                }
+                ready!(self.inner.poll_recv(
+                    cx,
+                    &mut scratch_slices[..limit],
+                    &mut metadata[..limit]
+                ))?
+            };
             if count == 0 {
                 continue;
             }
-            let info = metadata[0];
-            // A GRO aggregate cannot be represented by one deobfuscated packet.
-            // Disable GRO on the native socket when constructing this wrapper.
-            if info.len < 8 || info.len > buffer.len() || info.stride < info.len {
-                continue;
+            let mut written = 0;
+            for (slot_index, info) in metadata[..count.min(limit)].iter().copied().enumerate() {
+                // A GRO aggregate cannot be represented by one deobfuscated packet.
+                // Disable GRO on the native socket when constructing this wrapper.
+                if info.len < 8 || info.len > slot_len || info.stride < info.len {
+                    continue;
+                }
+                let raw = &buffer[slot_index * slot_len..slot_index * slot_len + info.len];
+                let (salt, payload) = raw.split_at(8);
+                if payload.len() > bufs[written].len() {
+                    continue;
+                }
+                let mask = self.digest(salt);
+                xor_copy(
+                    self.level,
+                    &mut bufs[written][..payload.len()],
+                    payload,
+                    &mask,
+                );
+                meta[written] = RecvMeta {
+                    len: payload.len(),
+                    stride: payload.len(),
+                    ..info
+                };
+                written += 1;
             }
-            let (salt, payload) = buffer[..info.len].split_at(8);
-            let mask = self.digest(salt);
-            xor_copy(self.level, &mut bufs[0][..payload.len()], payload, &mask);
-            meta[0] = RecvMeta {
-                len: payload.len(),
-                stride: payload.len(),
-                ..info
-            };
-            return Poll::Ready(Ok(1));
+            if written > 0 {
+                return Poll::Ready(Ok(written));
+            }
         }
         cx.waker().wake_by_ref();
         Poll::Pending
@@ -431,6 +500,54 @@ mod tests {
                 allocation
             );
         }
+    }
+
+    #[tokio::test]
+    async fn salamander_poll_recv_deobfuscates_batches() {
+        let scope = kotoconn_protocol::Scope::new();
+        let (transport, mut peer) = kotoconn_protocol::packet_pair(scope);
+        let address = "127.0.0.1:443".parse().unwrap();
+        let socket = Salamander::new(
+            Arc::new(CarrierSocket::new(
+                transport,
+                kotoconn_protocol::target(address),
+            )),
+            b"password",
+        );
+
+        let payloads = [b"first".as_slice(), b"second-packet", b""];
+        for payload in payloads {
+            socket
+                .try_send(&Transmit {
+                    destination: address,
+                    ecn: None,
+                    contents: payload,
+                    segment_size: None,
+                    src_ip: None,
+                })
+                .unwrap();
+            let encoded = peer.rx.recv().await.unwrap();
+            peer.tx.send(encoded).await.unwrap();
+        }
+
+        let mut b0 = [0u8; 64];
+        let mut b1 = [0u8; 64];
+        let mut b2 = [0u8; 64];
+        let mut meta = [RecvMeta::default(); 3];
+        let count = std::future::poll_fn(|cx| {
+            let mut slices = [
+                IoSliceMut::new(&mut b0),
+                IoSliceMut::new(&mut b1),
+                IoSliceMut::new(&mut b2),
+            ];
+            socket.poll_recv(cx, &mut slices, &mut meta)
+        })
+        .await
+        .unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(&b0[..meta[0].len], payloads[0]);
+        assert_eq!(&b1[..meta[1].len], payloads[1]);
+        assert_eq!(&b2[..meta[2].len], payloads[2]);
     }
 }
 

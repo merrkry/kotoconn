@@ -50,15 +50,17 @@ impl ServerRole {
         self.stopping.clone()
     }
 
-    async fn alert(state: &State, message: &'static str) -> Result<()> {
-        state
-            .send_control(&[Frame::Alert(Bytes::from_static(message.as_bytes()))])
-            .await?;
+    async fn alert(state: &mut State, message: &'static str) -> Result<()> {
+        state.queue_control(&[Frame::Alert(Bytes::from_static(message.as_bytes()))])?;
         // The writer ends with the session; a lost alert must not hide the cause.
         let (flushed, complete) = oneshot::channel();
-        if state.control.send(Write::Flushed(flushed)).await.is_ok() {
-            let _ = complete.await;
+        state.queue_control_write(Write::Flushed(flushed))?;
+        while let Some(item) = state.pending_control.pop_front() {
+            if state.control.send(item).await.is_err() {
+                break;
+            }
         }
+        let _ = complete.await;
         bail!("AnyTLS peer rejected: {message}");
     }
 
@@ -80,7 +82,7 @@ impl ServerRole {
                 }
                 replies.push(Frame::ServerSettings(Bytes::from_static(b"v=2")));
                 self.settings = true;
-                state.send_control(&replies).await
+                state.queue_control(&replies)
             }
             Frame::Syn(_) if !self.settings => {
                 Self::alert(state, "client did not send its settings").await
@@ -93,22 +95,16 @@ impl ServerRole {
                 state.last_sid = sid.get();
                 if draining {
                     let error = Bytes::from_static(b"server stopping");
-                    return state
-                        .send_control(&[Frame::SynAck(sid, error), Frame::Fin(sid)])
-                        .await;
+                    return state.queue_control(&[Frame::SynAck(sid, error), Frame::Fin(sid)]);
                 }
                 if state.entries.len() >= MAX_STREAMS {
                     let error = Bytes::from_static(b"stream limit reached");
-                    return state
-                        .send_control(&[Frame::SynAck(sid, error), Frame::Fin(sid)])
-                        .await;
+                    return state.queue_control(&[Frame::SynAck(sid, error), Frame::Fin(sid)]);
                 }
 
                 // Acknowledge on admission; routing failures close the stream.
                 let stream = state.stream(sid, None);
-                state
-                    .send_control(&[Frame::SynAck(sid, Bytes::new())])
-                    .await?;
+                state.queue_control(&[Frame::SynAck(sid, Bytes::new())])?;
                 (self.incoming)(Box::pin(stream))
             }
             frame => {

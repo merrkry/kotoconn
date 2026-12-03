@@ -748,6 +748,8 @@ async fn routing_passes_dns_flows_to_a_handler_over_udp_and_tcp() -> Result<()> 
         assert_eq!(answered.metadata.id, 8);
         assert_eq!(answered.metadata.response_code, ResponseCode::Refused);
 
+        drop(datagrams);
+        drop(stream);
         assert_eq!(daemon.shutdown().await?, Shutdown::Drained);
         Ok(())
     })

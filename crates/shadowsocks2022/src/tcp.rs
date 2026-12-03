@@ -43,8 +43,12 @@ pub(super) async fn connect(
     let start = header.len();
     header.resize(start + usize::from(padding), 0);
     rand::rng().fill_bytes(&mut header[start..]);
-    stream.write_all(&header).await?;
-    stream.flush().await?;
+    kotoconn_protocol::with_handshake_timeout(async {
+        stream.write_all(&header).await?;
+        stream.flush().await?;
+        Ok(())
+    })
+    .await?;
 
     Ok(Box::pin(Buffered::new(stream)))
 }

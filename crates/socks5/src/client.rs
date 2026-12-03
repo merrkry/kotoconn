@@ -29,11 +29,15 @@ impl p::OutboundAdapter for Client {
                 .carrier
                 .tcp_scoped(self.endpoint.target(carrier).await?, scope.clone())
                 .await?;
-            let mut protocol = Socks5Stream::use_stream(stream, None, Default::default()).await?;
-            protocol
-                .request(Socks5Command::TCPConnect, address(destination))
-                .await?;
-            Ok(protocol.get_socket())
+            with_handshake_timeout(async {
+                let mut protocol =
+                    Socks5Stream::use_stream(stream, None, Default::default()).await?;
+                protocol
+                    .request(Socks5Command::TCPConnect, address(destination))
+                    .await?;
+                Ok(protocol.get_socket())
+            })
+            .await
         })
     }
 
@@ -46,13 +50,18 @@ impl p::OutboundAdapter for Client {
                 .carrier
                 .tcp_scoped(endpoint.clone(), scope.clone())
                 .await?;
-            let mut protocol = Socks5Stream::use_stream(stream, None, Default::default()).await?;
-            let relay = protocol
-                .request(
-                    Socks5Command::UDPAssociate,
-                    address(p::target("0.0.0.0:0".parse()?)),
-                )
-                .await?;
+            let (protocol, relay) = with_handshake_timeout(async {
+                let mut protocol =
+                    Socks5Stream::use_stream(stream, None, Default::default()).await?;
+                let relay = protocol
+                    .request(
+                        Socks5Command::UDPAssociate,
+                        address(p::target(SocketAddr::from(([0, 0, 0, 0], 0)))),
+                    )
+                    .await?;
+                Ok((protocol, relay))
+            })
+            .await?;
             // An unspecified relay address means the server's own address.
             let relay = match from_address(relay) {
                 Endpoint::Ip { address, port } if address.is_unspecified() => match endpoint {
@@ -74,6 +83,8 @@ impl p::OutboundAdapter for Client {
 
             scope.spawn(async move {
                 let mut byte = [0];
+                let mut scratch = Vec::new();
+                let pool = pool::Pool::shared();
 
                 let mut received_batch = Vec::with_capacity(32);
                 let mut outgoing_batch = Vec::with_capacity(32);
@@ -98,22 +109,21 @@ impl p::OutboundAdapter for Client {
                         count = driver.rx.recv_many(&mut outgoing_batch, 32) => {
                             if count == 0 { return Ok(()); };
                             for packet in outgoing_batch.drain(..) {
-
-                            match encode(packet) {
-                                Ok(payload) => {
-                                    let result = transport.tx.try_send(Packet {
-                                        target: relay.clone(),
-                                        payload: payload.into(),
-                                    });
-                                    if matches!(
-                                        result,
-                                        Err(kotoconn_protocol::queue::Error::Closed)
-                                    ) {
-                                        return Ok(());
+                                match encode_into(&packet, &mut scratch) {
+                                    Ok(()) => {
+                                        let result = transport.tx.try_send(Packet {
+                                            target: relay.clone(),
+                                            payload: pool.copy(&scratch),
+                                        });
+                                        if matches!(
+                                            result,
+                                            Err(kotoconn_protocol::queue::Error::Closed)
+                                        ) {
+                                            return Ok(());
+                                        }
                                     }
-                                },
-                                Err(error) => tracing::warn!(error = %format_args!("{error:#}"), "SOCKS UDP drop"),
-                            }
+                                    Err(error) => tracing::warn!(error = %format_args!("{error:#}"), "SOCKS UDP drop"),
+                                }
                             }
                         }
                     }

@@ -101,6 +101,7 @@ impl InboundHandler for Echo {
 
 struct Fixture {
     scope: Scope,
+    stopping: tokio_util::sync::CancellationToken,
     pool: Scope,
     carrier: Arc<SocketCarrier>,
     options: NaiveOutboundConfig,
@@ -112,6 +113,7 @@ struct Fixture {
 impl Fixture {
     async fn new() -> Result<Self> {
         let scope = Scope::new();
+        let stopping = tokio_util::sync::CancellationToken::new();
         let pool = scope.child();
         let cert = certificate()?;
         let (send, targets) = mpsc::unbounded_channel();
@@ -130,7 +132,7 @@ impl Fixture {
                 ServerContext {
                     handler: Arc::new(Echo(send)),
                     scope: scope.clone(),
-                    stopping: Default::default(),
+                    stopping: stopping.clone(),
                     udp_idle_timeout: Duration::from_secs(30),
                 },
             )
@@ -162,6 +164,7 @@ impl Fixture {
         };
         Ok(Self {
             scope,
+            stopping,
             pool,
             carrier,
             options,
@@ -509,4 +512,132 @@ async fn closing_during_resolver_wait_finishes_native_setup_and_carrier_work() -
         fixture.stop().await;
         Ok::<_, anyhow::Error>(())
     }).await?
+}
+
+#[tokio::test]
+async fn client_rejects_invalid_pem_at_construction_and_drains_idle_connections() -> Result<()> {
+    tokio::time::timeout(LIMIT, async {
+        let fixture = Fixture::new().await?;
+        let mut bad = fixture.options.clone();
+        bad.tls.as_mut().unwrap().certificate = Some("not valid pem".into());
+        assert!(
+            Client::new(
+                bad,
+                fixture.endpoint.clone(),
+                fixture.carrier.clone(),
+                fixture.pool.clone(),
+            )
+            .is_err()
+        );
+
+        let client = fixture.client()?;
+        let first_scope = fixture.pool.child();
+        let mut active = client.tcp(destination(), first_scope.clone()).await?;
+        let mut hello = [0u8; 5];
+        active.read_exact(&mut hello).await?;
+        assert_eq!(&hello, b"hello");
+
+        // Drain while active must not break the in-flight tunnel.
+        client.drain();
+        active.write_all(b"still-alive").await?;
+        active.shutdown().await?;
+        let mut rest = Vec::new();
+        active.read_to_end(&mut rest).await?;
+        assert_eq!(rest, b"still-aliveafter FIN");
+        drop(active);
+        first_scope.wait().await;
+
+        // Accepted work can still open a stream after drain.
+        let mut next = client.tcp(destination(), fixture.pool.child()).await?;
+        next.read_exact(&mut hello).await?;
+        assert_eq!(&hello, b"hello");
+        drop(next);
+
+        fixture.stop().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn server_drain_finishes_active_connect_and_rejects_new_streams() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use bytes::Bytes;
+    use tokio_rustls::{
+        TlsConnector,
+        rustls::{
+            self,
+            pki_types::{CertificateDer, pem::PemObject},
+        },
+    };
+
+    tokio::time::timeout(LIMIT, async {
+        let mut fixture = Fixture::new().await?;
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from_pem_slice(
+            fixture
+                .options
+                .tls
+                .as_ref()
+                .unwrap()
+                .certificate
+                .as_ref()
+                .unwrap()
+                .as_bytes(),
+        )?)?;
+        let mut tls = rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let io = TlsConnector::from(Arc::new(tls))
+            .connect(
+                "proxy.test".try_into()?,
+                TcpStream::connect(fixture.carrier.destination).await?,
+            )
+            .await?;
+        let (mut sender, connection) = h2::client::handshake(io).await?;
+        fixture.scope.spawn(async move {
+            let _ = connection.await;
+            Ok(())
+        })?;
+
+        let auth = format!("Basic {}", STANDARD.encode("user:secret"));
+        let req1 = http::Request::builder()
+            .method("CONNECT")
+            .uri("target.invalid:443")
+            .header("proxy-authorization", &auth)
+            .body(())?;
+        let (resp1, mut upload1) = sender.send_request(req1, false)?;
+        let resp1 = resp1.await?;
+        assert_eq!(resp1.status(), 200);
+        assert_eq!(fixture.targets.recv().await, Some(destination()));
+
+        // Enter drain: server sends GOAWAY and must not admit new CONNECT streams.
+        fixture.stopping.cancel();
+
+        let req2 = http::Request::builder()
+            .method("CONNECT")
+            .uri("target.invalid:443")
+            .header("proxy-authorization", &auth)
+            .body(())?;
+        if let Ok((resp2, _)) = sender.send_request(req2, false) {
+            assert!(resp2.await.is_err());
+        }
+        assert!(fixture.targets.try_recv().is_err());
+
+        // Existing stream still completes cleanly while draining.
+        upload1.send_data(Bytes::from_static(b"draining"), true)?;
+        let mut body1 = resp1.into_body();
+        let mut received = Vec::new();
+        while let Some(bytes) = body1.data().await {
+            let bytes = bytes?;
+            body1.flow_control().release_capacity(bytes.len())?;
+            received.extend_from_slice(&bytes);
+        }
+        assert_eq!(received, b"hellodrainingafter FIN");
+
+        fixture.stop().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
 }

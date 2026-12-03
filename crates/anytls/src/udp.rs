@@ -1,9 +1,11 @@
 use crate::wire;
 use anyhow::{Result, bail, ensure};
+use bytes::Bytes;
 use kotoconn_protocol::{BoxStream, Datagram, Endpoint, Packet, Scope, packet_pair, pool::Pool};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 
 const SENTINEL: &str = "sp.v2.udp-over-tcp.arpa";
+const TX_FLUSH_THRESHOLD: usize = 16 * 1024;
 
 pub(crate) fn sentinel() -> Endpoint {
     Endpoint::Domain {
@@ -37,14 +39,13 @@ pub(crate) fn start(
     let (mut user, driver) = packet_pair(scope.clone());
     user.single_target = destination.clone();
     scope.spawn(async move {
-        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (reader, mut writer) = tokio::io::split(stream);
+        let mut reader = BufReader::new(reader);
         let mut driver = driver;
         let read = async {
-            let mut buffer = Vec::new();
             let pool = Pool::shared();
             loop {
-                let packet =
-                    read_packet(&mut reader, destination.as_ref(), &mut buffer, &pool).await?;
+                let packet = read_packet(&mut reader, destination.as_ref(), &pool).await?;
                 // An association has no per-packet acknowledgement; preserve the
                 // runtime's drop-on-overflow policy without blocking other flows.
                 let _ = driver.tx.try_send(packet);
@@ -52,17 +53,31 @@ pub(crate) fn start(
         };
         let write = async {
             let mut buffer = Vec::new();
-            while let Some(packet) = driver.rx.recv().await {
-                if destination
-                    .as_ref()
-                    .is_some_and(|target| *target != packet.target)
-                {
-                    tracing::warn!("UoT packet target differs from connected destination");
-                    continue;
+            let mut batch = Vec::with_capacity(32);
+            loop {
+                let count = driver.rx.recv_many(&mut batch, 32).await;
+                if count == 0 {
+                    return Ok(());
                 }
-                write_packet(&mut writer, &packet, destination.is_some(), &mut buffer).await?;
+                for packet in batch.drain(..) {
+                    if destination
+                        .as_ref()
+                        .is_some_and(|target| *target != packet.target)
+                    {
+                        tracing::warn!("UoT packet target differs from connected destination");
+                        continue;
+                    }
+                    encode_packet(&packet, destination.is_some(), &mut buffer)?;
+                    if buffer.len() >= TX_FLUSH_THRESHOLD {
+                        writer.write_all(&buffer).await?;
+                        buffer.clear();
+                    }
+                }
+                if !buffer.is_empty() {
+                    writer.write_all(&buffer).await?;
+                    buffer.clear();
+                }
             }
-            Ok(())
         };
         tokio::select! {
             result = read => result,
@@ -75,7 +90,6 @@ pub(crate) fn start(
 async fn read_packet(
     reader: &mut (impl AsyncRead + Unpin),
     connected: Option<&Endpoint>,
-    buffer: &mut Vec<u8>,
     pool: &Pool,
 ) -> Result<Packet> {
     let target = if let Some(destination) = connected {
@@ -92,22 +106,18 @@ async fn read_packet(
         wire::read_target_family(reader, family).await?
     };
     let length = usize::from(reader.read_u16().await?);
-    buffer.resize(length, 0);
-    reader.read_exact(buffer).await?;
-    Ok(Packet {
-        target,
-        payload: pool.copy(buffer),
-    })
+    let payload = if length == 0 {
+        Bytes::new()
+    } else {
+        let mut lease = pool.acquire(length);
+        reader.read_exact(&mut lease.as_mut()[..length]).await?;
+        lease.freeze(length)
+    };
+    Ok(Packet { target, payload })
 }
 
-async fn write_packet(
-    writer: &mut (impl AsyncWrite + Unpin),
-    packet: &Packet,
-    connected: bool,
-    buffer: &mut Vec<u8>,
-) -> Result<()> {
+fn encode_packet(packet: &Packet, connected: bool, buffer: &mut Vec<u8>) -> Result<()> {
     let length = u16::try_from(packet.payload.len())?;
-    buffer.clear();
     if !connected {
         let start = buffer.len();
         kotoconn_protocol::socks5_addr::encode(&packet.target, buffer)?;
@@ -122,6 +132,5 @@ async fn write_packet(
     }
     buffer.extend_from_slice(&length.to_be_bytes());
     buffer.extend_from_slice(&packet.payload);
-    writer.write_all(buffer).await?;
     Ok(())
 }

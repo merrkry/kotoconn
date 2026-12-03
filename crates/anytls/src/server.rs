@@ -49,14 +49,14 @@ impl p::Server for Server {
                         let padding = padding.clone();
                         let context = connection_context.clone();
                         async move {
-                            let handshake = tokio::time::timeout(crate::HANDSHAKE_TIMEOUT, async {
+                            let Some(tls) = accept_handshake(&context.stopping, async {
                                 let mut tls = acceptor.accept(stream).await?;
                                 wire::authenticate(&mut tls, &password).await?;
-                                Ok::<_, anyhow::Error>(tls)
-                            });
-                            let tls = tokio::select! {
-                                _ = context.stopping.cancelled() => return Ok(()),
-                                result = handshake => result??,
+                                Ok(tls)
+                            })
+                            .await?
+                            else {
+                                return Ok(());
                             };
                             let streams = scope.clone();
                             let stopping = context.stopping.clone();
@@ -73,26 +73,26 @@ impl p::Server for Server {
                                     let stopping = context.stopping.clone();
                                     let work_scope = scope.clone();
                                     scope.spawn(async move {
-                                        let request = tokio::time::timeout(
-                                            crate::HANDSHAKE_TIMEOUT,
+                                        let Some(destination) = accept_handshake(
+                                            &stopping,
                                             wire::read_target(&mut stream),
-                                        );
-                                        let destination = tokio::select! {
-                                            _ = stopping.cancelled() => return Ok(()),
-                                            result = request => result??,
+                                        )
+                                        .await?
+                                        else {
+                                            return Ok(());
                                         };
                                         if udp::is_sentinel(&destination) {
-                                            let destination = tokio::time::timeout(
-                                                crate::HANDSHAKE_TIMEOUT,
+                                            let Some(destination) = accept_handshake(
+                                                &stopping,
                                                 udp::read_request(&mut stream),
                                             )
-                                            .await??;
+                                            .await?
+                                            else {
+                                                return Ok(());
+                                            };
                                             let association =
                                                 udp::start(stream, destination, work_scope)?;
-                                            tokio::select! {
-                                                _ = stopping.cancelled() => Ok(()),
-                                                result = handler.udp(peer, association) => result,
-                                            }
+                                            handler.udp(peer, association).await
                                         } else {
                                             handler.tcp(peer, destination, stream, work_scope).await
                                         }

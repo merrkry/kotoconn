@@ -1,15 +1,16 @@
 use crate::{
     authorization,
     padding::{self, Padding},
-    parse_authority,
 };
 use anyhow::{Result, ensure};
-use bytes::{Buf, Bytes};
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 use h2::{RecvStream, SendStream};
 use http::{Method, Response, StatusCode};
 use kotoconn_config::NaiveInboundConfig;
-use kotoconn_protocol::{self as p, BoundServer, BoxStream, ServerContext, tls};
+use kotoconn_protocol::{
+    self as p, BoundServer, BoxStream, ChunkReader, ServerContext, accept_handshake, authority, tls,
+};
 use std::{
     io,
     net::SocketAddr,
@@ -52,13 +53,7 @@ async fn handshake(
 
     // Bound TLS and HTTP/2 peer I/O, and release unadmitted connections as soon
     // as the listener stops instead of retaining them through the drain period.
-    tokio::select! {
-        biased;
-        _ = stopping.cancelled() => Ok(None),
-        result = tokio::time::timeout(std::time::Duration::from_secs(15), handshake) => {
-            Ok(Some(result??))
-        }
-    }
+    accept_handshake(stopping, handshake).await
 }
 
 pub struct Server {
@@ -126,6 +121,10 @@ impl p::Server for Server {
                                     break;
                                 };
                                 let (request, mut response) = request?;
+                                if draining {
+                                    response.send_reset(h2::Reason::REFUSED_STREAM);
+                                    continue;
+                                }
                                 let authenticated = request
                                     .headers()
                                     .get(http::header::PROXY_AUTHORIZATION)
@@ -146,7 +145,7 @@ impl p::Server for Server {
                                     .uri()
                                     .authority()
                                     .filter(|_| request.method() == Method::CONNECT)
-                                    .and_then(|value| parse_authority(value.as_str()).ok());
+                                    .and_then(|value| authority::parse(value.as_str()).ok());
                                 let Some(destination) = destination else {
                                     response.send_response(
                                         Response::builder()
@@ -186,8 +185,7 @@ impl p::Server for Server {
 struct H2Io {
     recv: RecvStream,
     send: SendStream<Bytes>,
-    pending: Bytes,
-    lent: usize,
+    reader: ChunkReader,
     eof: bool,
     shutdown: bool,
 }
@@ -197,52 +195,50 @@ impl H2Io {
         Self {
             recv,
             send,
-            pending: Bytes::new(),
-            lent: 0,
+            reader: ChunkReader::new(),
             eof: false,
             shutdown: false,
         }
     }
 
-    fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<bool>> {
-        if self.eof {
-            return Poll::Ready(Ok(false));
+    fn poll_next_chunk(
+        recv: &mut RecvStream,
+        eof: &mut bool,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<Bytes>>> {
+        if *eof {
+            return Poll::Ready(Ok(None));
         }
-        for _ in 0..32 {
-            if !self.pending.is_empty() {
-                return Poll::Ready(Ok(true));
-            }
-            match ready!(self.recv.poll_data(cx)) {
-                Some(Ok(bytes)) => self.pending = bytes,
-                Some(Err(error)) => return Poll::Ready(Err(io::Error::other(error))),
-                None => {
-                    self.eof = true;
-                    return Poll::Ready(Ok(false));
-                }
+        match ready!(recv.poll_data(cx)) {
+            Some(Ok(bytes)) => Poll::Ready(Ok(Some(bytes))),
+            Some(Err(error)) => Poll::Ready(Err(io::Error::other(error))),
+            None => {
+                *eof = true;
+                Poll::Ready(Ok(None))
             }
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 
 impl AsyncRead for H2Io {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        debug_assert_eq!(self.lent, 0);
-        if out.remaining() == 0 || !ready!(self.poll_fill(cx))? {
-            return Poll::Ready(Ok(()));
+        let this = self.get_mut();
+        let recv = &mut this.recv;
+        let eof = &mut this.eof;
+        let n = ready!(
+            this.reader
+                .poll_read(cx, out, |cx| { Self::poll_next_chunk(recv, eof, cx) })
+        )?;
+        if n > 0 {
+            this.recv
+                .flow_control()
+                .release_capacity(n)
+                .map_err(io::Error::other)?;
         }
-        let n = out.remaining().min(self.pending.len());
-        out.put_slice(&self.pending[..n]);
-        self.pending.advance(n);
-        self.recv
-            .flow_control()
-            .release_capacity(n)
-            .map_err(io::Error::other)?;
         Poll::Ready(Ok(()))
     }
 }
@@ -293,24 +289,22 @@ impl AsyncWrite for H2Io {
 
 impl p::Stream for H2Io {
     fn poll_read_chunk(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         _buffer: &mut p::ChunkBuffer,
     ) -> Poll<io::Result<Bytes>> {
-        debug_assert_eq!(self.lent, 0);
-        if !ready!(self.poll_fill(cx))? {
-            return Poll::Ready(Ok(Bytes::new()));
-        }
-        self.lent = self.pending.len();
-        Poll::Ready(Ok(self.pending.clone()))
+        let this = self.get_mut();
+        let recv = &mut this.recv;
+        let eof = &mut this.eof;
+        this.reader
+            .poll_read_chunk(cx, |cx| Self::poll_next_chunk(recv, eof, cx))
     }
 
-    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
-        debug_assert!(bytes <= self.lent);
-        self.lent -= bytes;
-        self.pending.advance(bytes);
+    fn consume_chunk(self: Pin<&mut Self>, bytes: usize) {
+        let this = self.get_mut();
+        this.reader.consume_chunk(bytes);
         if bytes > 0 {
-            let _ = self.recv.flow_control().release_capacity(bytes);
+            let _ = this.recv.flow_control().release_capacity(bytes);
         }
     }
 

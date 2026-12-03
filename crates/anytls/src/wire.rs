@@ -20,9 +20,13 @@ pub(crate) async fn authenticate(
         "AnyTLS authentication failed"
     );
 
-    let length = io.read_u16().await?;
-    let mut padding = vec![0; usize::from(length)];
-    io.read_exact(&mut padding).await?;
+    let mut remaining = usize::from(io.read_u16().await?);
+    let mut discard = [0u8; 1024];
+    while remaining > 0 {
+        let chunk = remaining.min(discard.len());
+        io.read_exact(&mut discard[..chunk]).await?;
+        remaining -= chunk;
+    }
     Ok(())
 }
 

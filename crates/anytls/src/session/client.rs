@@ -67,6 +67,12 @@ impl Handle {
     }
 }
 
+struct PendingOpen {
+    sid: Sid,
+    work: WorkGuard,
+    complete: oneshot::Sender<Result<LogicalStream>>,
+}
+
 pub(super) struct ClientRole {
     /// Shared with later sessions of the same client, as the protocol requires.
     padding: watch::Sender<PaddingScheme>,
@@ -78,6 +84,7 @@ pub(super) struct ClientRole {
     /// SYNACK arrives, which also keeps a single stream awaiting it. While a
     /// stuck writer holds up the run loop, its write timeout ends the session.
     unacknowledged: Option<(Sid, Instant)>,
+    pending_open: Option<PendingOpen>,
 }
 
 impl ClientRole {
@@ -92,6 +99,7 @@ impl ClientRole {
             started: false,
             opens,
             unacknowledged: None,
+            pending_open: None,
         }
     }
 
@@ -104,14 +112,33 @@ impl ClientRole {
     }
 
     pub(super) fn notify_idle(&self, state: &State) {
-        if state.entries.is_empty() && self.unacknowledged.is_none() {
+        if state.entries.is_empty() && self.unacknowledged.is_none() && self.pending_open.is_none()
+        {
             (self.idle)();
         }
     }
 
-    pub(super) async fn open(&mut self, state: &mut State, open: Open) -> Result<()> {
+    pub(super) fn has_pending_open(&self) -> bool {
+        self.pending_open.is_some()
+    }
+
+    pub(super) fn publish_pending(&mut self, state: &mut State) {
+        let Some(pending) = self.pending_open.take() else {
+            return;
+        };
+        self.unacknowledged = Some((
+            pending.sid,
+            Instant::now() + kotoconn_protocol::OUTBOUND_HANDSHAKE_TIMEOUT,
+        ));
+        let stream = state.stream(pending.sid, Some(pending.work));
+        // A cancelled opener drops its stream, queuing normal cleanup.
+        let _ = pending.complete.send(Ok(stream));
+    }
+
+    pub(super) fn open(&mut self, state: &mut State, open: Open) -> Result<()> {
         ensure!(state.entries.is_empty(), "AnyTLS session is busy");
         debug_assert!(self.unacknowledged.is_none(), "pooled before SYNACK");
+        debug_assert!(self.pending_open.is_none(), "duplicate pending open");
         debug_assert!(state.pending_writes.is_empty());
 
         let mut frames = Vec::with_capacity(3);
@@ -132,18 +159,35 @@ impl ClientRole {
         let sid = Sid::new(state.last_sid).expect("nonzero stream ID");
         frames.push(Frame::Syn(sid));
         frames.push(Frame::Push(sid, open.address));
-        self.unacknowledged = Some((sid, Instant::now() + crate::HANDSHAKE_TIMEOUT));
 
         // Settings, SYN and the target address form the first counted packet.
-        state
-            .writes
-            .send(Write::Control(State::encode_control(&frames)))
-            .await
-            .map_err(|_| anyhow::anyhow!("AnyTLS writer closed"))?;
-        let stream = state.stream(sid, Some(open.work));
-        // A cancelled opener drops its stream, queuing normal cleanup.
-        let _ = open.complete.send(Ok(stream));
-        Ok(())
+        // Publish the stream only once these opening frames enter `state.writes`,
+        // so PSH frames from LogicalStream::poll_write can never overtake SYN.
+        let opening = Write::Control(State::encode_control(&frames));
+        match state.writes.try_send(opening) {
+            Ok(()) => {
+                self.unacknowledged = Some((
+                    sid,
+                    Instant::now() + kotoconn_protocol::OUTBOUND_HANDSHAKE_TIMEOUT,
+                ));
+                let stream = state.stream(sid, Some(open.work));
+                // A cancelled opener drops its stream, queuing normal cleanup.
+                let _ = open.complete.send(Ok(stream));
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(opening)) => {
+                state.pending_writes.push_back(opening);
+                self.pending_open = Some(PendingOpen {
+                    sid,
+                    work: open.work,
+                    complete: open.complete,
+                });
+                Ok(())
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                anyhow::bail!("AnyTLS writer closed");
+            }
+        }
     }
 
     pub(super) fn received(&mut self, state: &mut State, frame: Frame) -> Result<()> {

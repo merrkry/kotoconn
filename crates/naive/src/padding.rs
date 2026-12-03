@@ -1,5 +1,5 @@
 use bytes::{Buf, Bytes, BytesMut};
-use kotoconn_protocol::{ChunkBuffer, Stream};
+use kotoconn_protocol::{ChunkBuffer, ChunkReader, Stream};
 use rand::Rng;
 use std::{
     io,
@@ -36,8 +36,7 @@ pub(crate) struct Padding<T> {
     io: T,
     read_remaining: u8,
     read_buf: BytesMut,
-    read_payload: Bytes,
-    read_lent: usize,
+    read_chunk: ChunkReader,
     write_remaining: u8,
     write_buf: BytesMut,
 }
@@ -49,8 +48,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Padding<T> {
             io,
             read_remaining: remaining,
             read_buf: BytesMut::new(),
-            read_payload: Bytes::new(),
-            read_lent: 0,
+            read_chunk: ChunkReader::new(),
             write_remaining: remaining,
             write_buf: BytesMut::new(),
         }
@@ -150,13 +148,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for Padding<T> {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        debug_assert_eq!(self.read_lent, 0);
+        debug_assert!(!self.read_chunk.is_lent());
         if out.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if !self.read_payload.is_empty() {
-            let n = out.remaining().min(self.read_payload.len());
-            out.put_slice(&self.read_payload.split_to(n));
+        if self.read_chunk.has_pending() {
+            ready!(
+                self.read_chunk
+                    .poll_read(cx, out, |_| Poll::Ready(Ok(None)))
+            )?;
             return Poll::Ready(Ok(()));
         }
         if self.read_remaining == 0 && self.read_buf.is_empty() {
@@ -168,11 +168,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for Padding<T> {
             }
             return Poll::Ready(Ok(()));
         };
-        let n = out.remaining().min(bytes.len());
-        out.put_slice(&bytes[..n]);
-        if n < bytes.len() {
-            self.read_payload = bytes.slice(n..);
-        }
+        self.read_chunk.set_pending(bytes);
+        ready!(
+            self.read_chunk
+                .poll_read(cx, out, |_| Poll::Ready(Ok(None)))
+        )?;
         Poll::Ready(Ok(()))
     }
 }
@@ -215,10 +215,11 @@ impl<T: Stream + Unpin> Stream for Padding<T> {
         cx: &mut Context<'_>,
         buffer: &mut ChunkBuffer,
     ) -> Poll<io::Result<Bytes>> {
-        debug_assert_eq!(self.read_lent, 0);
-        if !self.read_payload.is_empty() {
-            self.read_lent = self.read_payload.len();
-            return Poll::Ready(Ok(self.read_payload.clone()));
+        debug_assert!(!self.read_chunk.is_lent());
+        if self.read_chunk.has_pending() {
+            return self
+                .read_chunk
+                .poll_read_chunk(cx, |_| Poll::Ready(Ok(None)));
         }
         if self.read_remaining == 0 && self.read_buf.is_empty() {
             return Pin::new(&mut self.io).poll_read_chunk(cx, buffer);
@@ -229,16 +230,14 @@ impl<T: Stream + Unpin> Stream for Padding<T> {
             }
             return Poll::Ready(Ok(Bytes::new()));
         };
-        self.read_payload = bytes;
-        self.read_lent = self.read_payload.len();
-        Poll::Ready(Ok(self.read_payload.clone()))
+        self.read_chunk.set_pending(bytes);
+        self.read_chunk
+            .poll_read_chunk(cx, |_| Poll::Ready(Ok(None)))
     }
 
     fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
-        if self.read_lent > 0 {
-            debug_assert!(bytes <= self.read_lent);
-            self.read_lent -= bytes;
-            self.read_payload.advance(bytes);
+        if self.read_chunk.is_lent() {
+            self.read_chunk.consume_chunk(bytes);
         } else {
             Pin::new(&mut self.io).consume_chunk(bytes);
         }

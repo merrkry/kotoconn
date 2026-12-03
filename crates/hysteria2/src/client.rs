@@ -12,7 +12,10 @@ use kotoconn_protocol::{
     ServerEndpoint,
 };
 use std::{
+    future::Future,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::Poll,
     time::Duration,
 };
 use tokio::{
@@ -39,11 +42,14 @@ struct Lease {
     _released: Released,
 }
 
-struct Released(mpsc::Sender<()>);
+struct Released {
+    generation: u64,
+    tx: mpsc::UnboundedSender<u64>,
+}
 
 impl Drop for Released {
     fn drop(&mut self) {
-        let _ = self.0.try_send(());
+        let _ = self.tx.send(self.generation);
     }
 }
 
@@ -59,9 +65,39 @@ struct Settings {
 struct Session {
     connection: quinn::Connection,
     udp: Option<mpsc::Sender<udp::Registration>>,
+    carrier_socket: Arc<CarrierSocket>,
+    carrier_scope: Scope,
     _endpoint: quinn::Endpoint,
     _close_connection: CloseConnection,
     _close_scope: CloseScope,
+}
+
+async fn retire_session(session: Arc<Session>) {
+    if session.connection.close_reason().is_none() {
+        let sent = session.carrier_socket.sent();
+        let before_tx = session.carrier_socket.sent_count();
+        let before_close = session.connection.stats().frame_tx.connection_close;
+        session.connection.close(0u32.into(), b"");
+        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+            loop {
+                let notified = sent.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                // Wait until Quinn both generated CONNECTION_CLOSE and pushed it
+                // into CarrierSocket's outbound queue before closing tx.
+                if session.connection.stats().frame_tx.connection_close > before_close
+                    && session.carrier_socket.sent_count() > before_tx
+                {
+                    break;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+    session.carrier_socket.close_tx();
+    let _ = tokio::time::timeout(Duration::from_millis(100), session.carrier_scope.wait()).await;
+    drop(session);
 }
 
 impl Client {
@@ -72,15 +108,15 @@ impl Client {
     ) -> Result<Self> {
         carrier.capabilities().require(Capabilities::UDP)?;
         let tls = tls::client(options)?;
-        let server_name = options
-            .tls
-            .as_ref()
-            .and_then(|tls| tls.server_name.clone())
-            .unwrap_or_else(|| match &endpoint.address {
-                Endpoint::Domain { name, .. } => name.clone(),
-                Endpoint::Ip { address, .. } => address.to_string(),
-            });
-        rustls::pki_types::ServerName::try_from(server_name.as_str())?;
+        let server_name = p::tls::server_name(
+            options
+                .tls
+                .as_ref()
+                .and_then(|tls| tls.server_name.as_deref()),
+            &endpoint.address,
+        )?
+        .to_str()
+        .into_owned();
         let scope = carrier.scope().child();
         Ok(Self {
             scope,
@@ -171,8 +207,6 @@ impl p::OutboundAdapter for Client {
                         let mut stream = stream::open(&session.connection).await?;
                         wire::request(&mut stream, &target).await?;
                         wire::read_response(&mut stream).await?;
-                        // Keep the session alive until the stream is handed to its caller.
-                        tokio::io::AsyncWriteExt::flush(&mut stream).await?;
                         Ok::<_, anyhow::Error>(stream)
                     })
                     .await??;
@@ -202,45 +236,53 @@ impl p::OutboundAdapter for Client {
     }
 }
 
-async fn session_closed(session: &Option<Arc<Session>>) {
-    match session {
-        Some(session) => {
-            let _ = session.connection.closed().await;
-        }
-        None => std::future::pending().await,
+type ConnectFuture = Pin<Box<dyn Future<Output = Result<Session>> + Send>>;
+
+enum State {
+    Disconnected,
+    Connecting {
+        connecting: ConnectFuture,
+        waiters: Vec<Request>,
+    },
+    Active {
+        session: Arc<Session>,
+        generation: u64,
+        leases: usize,
+    },
+    Idle {
+        session: Arc<Session>,
+        generation: u64,
+        deadline: Instant,
+    },
+}
+
+fn start_connect(settings: &Arc<Settings>, scope: &Scope, first: Request) -> State {
+    let settings = settings.clone();
+    let session_scope = scope.child();
+    let connecting: ConnectFuture = Box::pin(async move {
+        tokio::time::timeout(tls::IO_TIMEOUT, connect(&settings, session_scope)).await?
+    });
+    State::Connecting {
+        connecting,
+        waiters: vec![first],
     }
 }
 
-fn check_idle(
-    session: &Option<Arc<Session>>,
-    draining: &CancellationToken,
-    idle: &mut bool,
-    mut idle_sleep: std::pin::Pin<&mut tokio::time::Sleep>,
-    idle_timeout: Duration,
-) -> bool {
-    if session
-        .as_ref()
-        .is_some_and(|value| Arc::strong_count(value) > 1)
-    {
-        return false;
-    }
-    if draining.is_cancelled()
-        || session
-            .as_ref()
-            .is_none_or(|value| value.connection.close_reason().is_some())
-    {
-        return true;
-    }
-    if !*idle {
-        debug_assert!(
-            session
-                .as_ref()
-                .is_some_and(|value| Arc::strong_count(value) == 1)
-        );
-        *idle = true;
-        idle_sleep.as_mut().reset(Instant::now() + idle_timeout);
-    }
-    false
+async fn all_waiters_closed(waiters: &mut [Request]) {
+    std::future::poll_fn(|cx| {
+        let mut any_open = false;
+        for waiter in waiters.iter_mut() {
+            if waiter.poll_closed(cx).is_pending() {
+                any_open = true;
+            }
+        }
+        if any_open {
+            Poll::Pending
+        } else {
+            Poll::Ready(())
+        }
+    })
+    .await;
 }
 
 async fn manage(
@@ -250,69 +292,223 @@ async fn manage(
     draining: CancellationToken,
     idle_timeout: Duration,
 ) -> Result<()> {
-    let mut session: Option<Arc<Session>> = None;
-    let (released, mut releases) = mpsc::channel(1);
-    let mut idle = false;
-    let idle_sleep = tokio::time::sleep_until(Instant::now());
-    tokio::pin!(idle_sleep);
+    let (released, mut releases) = mpsc::unbounded_channel();
+    let mut generation = 0u64;
+    let mut state = State::Disconnected;
+
     loop {
-        let mut reply = tokio::select! {
-            biased;
-            _ = draining.cancelled(), if idle => return Ok(()),
-            reply = requests.recv() => {
-                let Some(reply) = reply else { return Ok(()); };
-                reply
-            }
-            _ = releases.recv() => {
-                if check_idle(&session, &draining, &mut idle, idle_sleep.as_mut(), idle_timeout) {
+        state = match state {
+            State::Disconnected => {
+                let Some(reply) = requests.recv().await else {
                     return Ok(());
-                }
-                continue;
-            }
-            _ = session_closed(&session), if idle => return Ok(()),
-            () = &mut idle_sleep, if idle => return Ok(()),
-        };
-        if reply.is_closed() {
-            if check_idle(
-                &session,
-                &draining,
-                &mut idle,
-                idle_sleep.as_mut(),
-                idle_timeout,
-            ) {
-                return Ok(());
-            }
-            continue;
-        }
-        idle = false;
-        if session
-            .as_ref()
-            .is_some_and(|value| value.connection.close_reason().is_some())
-        {
-            session = None;
-        }
-        if session.is_none() {
-            let connected = tokio::select! {
-                _ = reply.closed() => return Ok(()),
-                result = tokio::time::timeout(tls::IO_TIMEOUT, connect(&settings, scope.child())) => result,
-            };
-            match connected
-                .map_err(anyhow::Error::from)
-                .and_then(|result| result)
-            {
-                Ok(value) => session = Some(Arc::new(value)),
-                Err(error) => {
-                    let _ = reply.send(Err(error));
-                    return Ok(());
+                };
+                if reply.is_closed() {
+                    if draining.is_cancelled() {
+                        return Ok(());
+                    }
+                    State::Disconnected
+                } else {
+                    start_connect(&settings, &scope, reply)
                 }
             }
-        }
-        // SAFETY: A connection error returns above; otherwise session is populated.
-        let lease = Lease {
-            session: session.as_ref().expect("connected session").clone(),
-            _released: Released(released.clone()),
+            State::Connecting {
+                mut connecting,
+                mut waiters,
+            } => {
+                enum Event {
+                    Request(Option<Request>),
+                    AllClosed,
+                    Connected(Result<Session>),
+                    StaleRelease,
+                }
+                let event = tokio::select! {
+                    biased;
+                    result = &mut connecting => Event::Connected(result),
+                    request = requests.recv() => Event::Request(request),
+                    _ = all_waiters_closed(&mut waiters) => Event::AllClosed,
+                    Some(_) = releases.recv() => Event::StaleRelease,
+                };
+                match event {
+                    Event::Request(Some(reply)) => {
+                        if !reply.is_closed() {
+                            waiters.push(reply);
+                        }
+                        State::Connecting {
+                            connecting,
+                            waiters,
+                        }
+                    }
+                    Event::Request(None) => {
+                        // Client dropped; scope closes concurrently.
+                        return Ok(());
+                    }
+                    Event::AllClosed => {
+                        waiters.clear();
+                        while let Ok(reply) = requests.try_recv() {
+                            if !reply.is_closed() {
+                                waiters.push(reply);
+                            }
+                        }
+                        if waiters.is_empty() {
+                            drop(connecting);
+                            return Ok(());
+                        }
+                        State::Connecting {
+                            connecting,
+                            waiters,
+                        }
+                    }
+                    Event::StaleRelease => State::Connecting {
+                        connecting,
+                        waiters,
+                    },
+                    Event::Connected(Ok(session)) => {
+                        while let Ok(reply) = requests.try_recv() {
+                            waiters.push(reply);
+                        }
+                        let session = Arc::new(session);
+                        generation += 1;
+                        let mut leases = 0usize;
+                        for waiter in waiters {
+                            if waiter.is_closed() {
+                                continue;
+                            }
+                            let lease = Lease {
+                                session: session.clone(),
+                                _released: Released {
+                                    generation,
+                                    tx: released.clone(),
+                                },
+                            };
+                            leases += 1;
+                            let _ = waiter.send(Ok(lease));
+                        }
+                        if leases > 0 {
+                            State::Active {
+                                session,
+                                generation,
+                                leases,
+                            }
+                        } else if draining.is_cancelled()
+                            || session.connection.close_reason().is_some()
+                        {
+                            retire_session(session).await;
+                            return Ok(());
+                        } else {
+                            State::Idle {
+                                session,
+                                generation,
+                                deadline: Instant::now() + idle_timeout,
+                            }
+                        }
+                    }
+                    Event::Connected(Err(error)) => {
+                        requests.close();
+                        while let Ok(reply) = requests.try_recv() {
+                            waiters.push(reply);
+                        }
+                        let message = format!("{error:#}");
+                        let mut open: Vec<_> =
+                            waiters.into_iter().filter(|w| !w.is_closed()).collect();
+                        if let Some(last) = open.pop() {
+                            for waiter in open {
+                                let _ = waiter.send(Err(anyhow::anyhow!("{message}")));
+                            }
+                            let _ = last.send(Err(error));
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            State::Active {
+                session,
+                generation: active_gen,
+                mut leases,
+            } => {
+                tokio::select! {
+                    biased;
+                    reply = requests.recv() => {
+                        let Some(reply) = reply else { return Ok(()); };
+                        if reply.is_closed() {
+                            State::Active { session, generation: active_gen, leases }
+                        } else if session.connection.close_reason().is_some() {
+                            start_connect(&settings, &scope, reply)
+                        } else {
+                            let lease = Lease {
+                                session: session.clone(),
+                                _released: Released {
+                                    generation: active_gen,
+                                    tx: released.clone(),
+                                },
+                            };
+                            leases += 1;
+                            let _ = reply.send(Ok(lease));
+                            State::Active { session, generation: active_gen, leases }
+                        }
+                    }
+                    Some(rel_gen) = releases.recv() => {
+                        if rel_gen == active_gen {
+                            debug_assert!(leases > 0);
+                            leases -= 1;
+                        }
+                        if leases > 0 {
+                            State::Active { session, generation: active_gen, leases }
+                        } else if draining.is_cancelled() || session.connection.close_reason().is_some() {
+                            retire_session(session).await;
+                            return Ok(());
+                        } else {
+                            State::Idle {
+                                session,
+                                generation: active_gen,
+                                deadline: Instant::now() + idle_timeout,
+                            }
+                        }
+                    }
+                }
+            }
+            State::Idle {
+                session,
+                generation: idle_gen,
+                deadline,
+            } => {
+                tokio::select! {
+                    biased;
+                    _ = draining.cancelled() => {
+                        retire_session(session).await;
+                        return Ok(());
+                    }
+                    reply = requests.recv() => {
+                        let Some(reply) = reply else {
+                            retire_session(session).await;
+                            return Ok(());
+                        };
+                        if reply.is_closed() {
+                            State::Idle { session, generation: idle_gen, deadline }
+                        } else if session.connection.close_reason().is_some() {
+                            start_connect(&settings, &scope, reply)
+                        } else {
+                            let lease = Lease {
+                                session: session.clone(),
+                                _released: Released {
+                                    generation: idle_gen,
+                                    tx: released.clone(),
+                                },
+                            };
+                            let _ = reply.send(Ok(lease));
+                            State::Active { session, generation: idle_gen, leases: 1 }
+                        }
+                    }
+                    _ = session.connection.closed() => return Ok(()),
+                    _ = tokio::time::sleep_until(deadline) => {
+                        retire_session(session).await;
+                        return Ok(());
+                    }
+                    Some(_) = releases.recv() => {
+                        State::Idle { session, generation: idle_gen, deadline }
+                    }
+                }
+            }
         };
-        let _ = reply.send(Ok(lease));
     }
 }
 
@@ -322,13 +518,14 @@ async fn connect(settings: &Settings, scope: Scope) -> Result<Session> {
         .endpoint
         .target(settings.carrier.capabilities())
         .await?;
+    let carrier_scope = scope.child();
     let transport = settings
         .carrier
-        .udp_scoped(server.clone(), scope.clone())
+        .udp_scoped(server.clone(), carrier_scope.clone())
         .await?;
-    let carrier_socket = CarrierSocket::new(transport, server);
+    let carrier_socket = Arc::new(CarrierSocket::new(transport, server));
     let peer = carrier_socket.peer();
-    let socket = Salamander::wrap(Arc::new(carrier_socket), settings.obfs.as_deref());
+    let socket = Salamander::wrap(carrier_socket.clone(), settings.obfs.as_deref());
     let mut endpoint = quinn::Endpoint::new_with_abstract_socket(
         Default::default(),
         None,
@@ -380,6 +577,8 @@ async fn connect(settings: &Settings, scope: Scope) -> Result<Session> {
     Ok(Session {
         connection,
         udp,
+        carrier_socket,
+        carrier_scope,
         _endpoint: endpoint,
         _close_connection: close_connection,
         _close_scope: close_scope,

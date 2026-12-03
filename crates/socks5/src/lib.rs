@@ -23,15 +23,16 @@ fn from_address(value: TargetAddr) -> Endpoint {
     }
 }
 
-fn encode(packet: Packet) -> Result<Vec<u8>> {
+fn encode_into(packet: &Packet, scratch: &mut Vec<u8>) -> Result<()> {
     let header_len = 3 + socks5_addr::encoded_len(&packet.target)?;
     let total = header_len + packet.payload.len();
     ensure!(total <= 65507, "SOCKS datagram too large");
-    let mut wire = Vec::with_capacity(total);
-    wire.extend_from_slice(&[0, 0, 0]);
-    socks5_addr::encode(&packet.target, &mut wire)?;
-    wire.extend_from_slice(&packet.payload);
-    Ok(wire)
+    scratch.clear();
+    scratch.reserve(total);
+    scratch.extend_from_slice(&[0, 0, 0]);
+    socks5_addr::encode(&packet.target, scratch)?;
+    scratch.extend_from_slice(&packet.payload);
+    Ok(())
 }
 
 fn decode_header(wire: &[u8]) -> Result<(Endpoint, usize)> {
@@ -51,6 +52,7 @@ mod tests {
 
     #[test]
     fn udp_encode_decode_round_trips_all_address_types() {
+        let mut wire = Vec::new();
         for target in [
             Endpoint::Ip {
                 address: "127.0.0.1".parse().unwrap(),
@@ -65,10 +67,13 @@ mod tests {
                 port: 8080,
             },
         ] {
-            let wire = encode(Packet {
-                target: target.clone(),
-                payload: b"hello".as_slice().into(),
-            })
+            encode_into(
+                &Packet {
+                    target: target.clone(),
+                    payload: b"hello".as_slice().into(),
+                },
+                &mut wire,
+            )
             .unwrap();
             let (decoded, offset) = decode_header(&wire).unwrap();
             assert_eq!(decoded, target);

@@ -1,34 +1,57 @@
 //! Async I/O adaptation only. Cronet implements TLS, H2, H3 and flow control.
-use crate::padding::Padding;
-use cronet::{
-    BidirectionalStream, BidirectionalStreamHandle, BidirectionalStreamHandler, Engine, Header,
+use crate::{
+    client::{EngineHandle, StreamLease},
+    padding::Padding,
 };
-use kotoconn_protocol::{BoxStream, Scope, Stream};
+use anyhow::ensure;
+use bytes::Bytes;
+use cronet::{BidirectionalStream, BidirectionalStreamHandle, BidirectionalStreamHandler, Header};
+use kotoconn_protocol::{BoxStream, ChunkBuffer, Scope, Stream, with_handshake_timeout};
 use std::{
     cell::UnsafeCell,
     future::poll_fn,
     io,
+    ops::Range,
     pin::Pin,
-    sync::{Arc, Condvar, Mutex, MutexGuard},
-    task::{Context, Poll, Waker, ready},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Waker},
 };
-use tokio::{
-    io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
-    sync::oneshot,
-};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 const BUFFER: usize = 65536;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamPhase {
+    Starting,
+    Ready,
+    Canceling,
+    Terminal,
+}
+
+enum ReadState {
+    Idle,
+    Reading,
+    Buffered(Range<usize>),
+    Eof,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteState {
+    Idle,
+    Writing,
+    ShuttingDown,
+    Shutdown,
+}
+
 struct State {
-    ready: bool,
+    phase: StreamPhase,
     headers: Option<Vec<Header>>,
-    terminal: bool,
     error: Option<String>,
-    reading: bool,
-    available: std::ops::Range<usize>,
-    eof: bool,
-    writing: bool,
-    shutdown: bool,
+    read: ReadState,
+    write: WriteState,
     reader: Option<Waker>,
     writer: Option<Waker>,
     control: Option<Waker>,
@@ -37,15 +60,11 @@ struct State {
 impl Default for State {
     fn default() -> Self {
         Self {
-            ready: false,
+            phase: StreamPhase::Starting,
             headers: None,
-            terminal: false,
             error: None,
-            reading: false,
-            available: 0..0,
-            eof: false,
-            writing: false,
-            shutdown: false,
+            read: ReadState::Idle,
+            write: WriteState::Idle,
             reader: None,
             writer: None,
             control: None,
@@ -56,17 +75,17 @@ impl Default for State {
 struct Shared {
     state: Mutex<State>,
     finished: Condvar,
-    /// Stable heap buffers handed to Cronet across FFI. `state.reading` and
-    /// `state.writing` strictly arbitrate exclusive access between Rust (under
-    /// `state`) and Cronet (while an operation is in flight).
+    /// Stable heap buffers handed to Cronet across FFI. `ReadState::Reading` and
+    /// `WriteState::{Writing, ShuttingDown}` strictly arbitrate exclusive access
+    /// between Rust (under `state`) and Cronet (while an operation is in flight).
     read_buf: UnsafeCell<Box<[u8]>>,
     write_buf: UnsafeCell<Box<[u8]>>,
 }
 
 // SAFETY: `read_buf` and `write_buf` are exclusively accessed either by Rust
-// while holding `state` with `reading`/`writing == false`, or by Cronet while
-// `reading`/`writing == true`. `Session::drop` waits for `terminal` before
-// releasing `Shared`.
+// while holding `state` with no in-flight Cronet read/write, or by Cronet while
+// `ReadState::Reading` or `WriteState::{Writing, ShuttingDown}` is active.
+// `OwnedSession::drop` waits for `StreamPhase::Terminal` before releasing `Shared`.
 unsafe impl Sync for Shared {}
 
 impl Default for Shared {
@@ -94,16 +113,19 @@ impl Shared {
     }
 
     fn terminal(&self, error: Option<String>) {
-        // Terminal completion must always set `terminal = true` and wake
-        // `Session::drop` so native buffers are never freed while Cronet runs.
+        // Terminal completion must always set `StreamPhase::Terminal` and wake
+        // `OwnedSession::drop` so native buffers are never freed while Cronet runs.
         let mut state = self.lock_unpoisoned();
-        state.terminal = true;
+        state.phase = StreamPhase::Terminal;
         if state.error.is_none() {
             state.error = error;
         }
-        state.reading = false;
-        state.writing = false;
-        state.eof = true;
+        if state.error.is_some() || !matches!(state.read, ReadState::Buffered(_)) {
+            state.read = ReadState::Eof;
+        }
+        if matches!(state.write, WriteState::Writing | WriteState::ShuttingDown) {
+            state.write = WriteState::Shutdown;
+        }
         wake(&mut state.reader);
         wake(&mut state.writer);
         wake(&mut state.control);
@@ -131,7 +153,9 @@ impl BidirectionalStreamHandler for Callbacks {
         let Ok(mut state) = self.0.state.lock() else {
             return;
         };
-        state.ready = true;
+        if state.phase == StreamPhase::Starting {
+            state.phase = StreamPhase::Ready;
+        }
         wake(&mut state.reader);
         wake(&mut state.writer);
     }
@@ -153,15 +177,20 @@ impl BidirectionalStreamHandler for Callbacks {
         let Ok(mut state) = self.0.state.lock() else {
             return;
         };
-        debug_assert!(state.reading);
-        state.reading = false;
+        debug_assert!(matches!(state.read, ReadState::Reading));
         if let Ok(n) = usize::try_from(n)
             && n <= BUFFER
         {
-            state.available = 0..n;
-            state.eof = n == 0;
+            state.read = if n == 0 {
+                ReadState::Eof
+            } else {
+                ReadState::Buffered(0..n)
+            };
         } else {
-            state.error = Some("Cronet returned an invalid read length".into());
+            state.read = ReadState::Eof;
+            if state.error.is_none() {
+                state.error = Some("Cronet returned an invalid read length".into());
+            }
         }
         wake(&mut state.reader);
     }
@@ -170,8 +199,13 @@ impl BidirectionalStreamHandler for Callbacks {
         let Ok(mut state) = self.0.state.lock() else {
             return;
         };
-        debug_assert!(state.writing);
-        state.writing = false;
+        match state.write {
+            WriteState::Writing => state.write = WriteState::Idle,
+            WriteState::ShuttingDown => state.write = WriteState::Shutdown,
+            WriteState::Idle | WriteState::Shutdown => {
+                debug_assert!(false, "unexpected Cronet write completion");
+            }
+        }
         wake(&mut state.writer);
     }
 
@@ -189,22 +223,64 @@ impl BidirectionalStreamHandler for Callbacks {
     }
 }
 
-/// Keeps buffers alive until native cancellation has finished, including when
-/// Tokio drops the task during runtime shutdown.
-struct Session<'a> {
-    stream: BidirectionalStream<'a>,
+/// Owns a Cronet bidirectional stream paired with its `EngineHandle` and FFI
+/// buffers. Field drop order ensures `stream` is destroyed before `_engine`.
+struct OwnedSession {
+    stream: BidirectionalStream<'static>,
     shared: Arc<Shared>,
-    started: bool,
+    started: AtomicBool,
+    _engine: Arc<EngineHandle>,
 }
 
-impl Session<'_> {
+impl OwnedSession {
+    fn new(engine: Arc<EngineHandle>, shared: Arc<Shared>) -> Self {
+        let stream = engine
+            .engine()
+            .create_bidirectional_stream(Callbacks(shared.clone()));
+        // SAFETY: `BidirectionalStream<'engine>` only carries `PhantomData<&'engine Engine>`,
+        // `engine` is heap-allocated behind `Arc<EngineHandle>`, and `_engine` is declared
+        // after `stream` so Rust always drops `stream` before `_engine`.
+        let stream: BidirectionalStream<'static> = unsafe { std::mem::transmute(stream) };
+        Self {
+            stream,
+            shared,
+            started: AtomicBool::new(false),
+            _engine: engine,
+        }
+    }
+
+    fn start(&self, url: &str, headers: &[Header]) -> bool {
+        let ok = self.stream.start("CONNECT", url, headers, 0, false);
+        if ok {
+            self.started.store(true, Ordering::Release);
+        }
+        ok
+    }
+
     async fn finish(&self) {
-        if !self.shared.lock_unpoisoned().terminal {
+        if !self.started.load(Ordering::Acquire) {
+            return;
+        }
+        let need_cancel = {
+            let mut state = self.shared.lock_unpoisoned();
+            match state.phase {
+                StreamPhase::Terminal => return,
+                StreamPhase::Canceling => false,
+                StreamPhase::Starting | StreamPhase::Ready => {
+                    state.phase = StreamPhase::Canceling;
+                    wake(&mut state.reader);
+                    wake(&mut state.writer);
+                    wake(&mut state.control);
+                    true
+                }
+            }
+        };
+        if need_cancel {
             self.stream.cancel();
         }
         poll_fn(|cx| {
             let mut state = self.shared.lock_unpoisoned();
-            if state.terminal {
+            if state.phase == StreamPhase::Terminal {
                 Poll::Ready(())
             } else {
                 state.control = Some(cx.waker().clone());
@@ -215,16 +291,29 @@ impl Session<'_> {
     }
 }
 
-impl Drop for Session<'_> {
+impl Drop for OwnedSession {
     fn drop(&mut self) {
-        if !self.started || self.shared.lock_unpoisoned().terminal {
+        if !self.started.load(Ordering::Acquire) {
             return;
         }
-        self.stream.cancel();
+        let need_cancel = {
+            let mut state = self.shared.lock_unpoisoned();
+            match state.phase {
+                StreamPhase::Terminal => return,
+                StreamPhase::Canceling => false,
+                StreamPhase::Starting | StreamPhase::Ready => {
+                    state.phase = StreamPhase::Canceling;
+                    true
+                }
+            }
+        };
+        if need_cancel {
+            self.stream.cancel();
+        }
         // Native callbacks run on Cronet's thread. Outbound hooks never wait for
-        // Tokio, so this fallback also works after the runtime has stopped.
+        // Tokio, so this fallback also works if the runtime stops abruptly.
         let mut state = self.shared.lock_unpoisoned();
-        while !state.terminal {
+        while state.phase != StreamPhase::Terminal {
             state = self
                 .shared
                 .finished
@@ -234,11 +323,11 @@ impl Drop for Session<'_> {
     }
 }
 
-struct NativeIo<'a, 'engine> {
-    session: &'a Session<'engine>,
+struct NativeIo {
+    session: Arc<OwnedSession>,
 }
 
-impl AsyncRead for NativeIo<'_, '_> {
+impl AsyncRead for NativeIo {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -249,47 +338,65 @@ impl AsyncRead for NativeIo<'_, '_> {
         }
         let mut state = self.session.shared.lock()?;
         failure(&state)?;
-        if !state.available.is_empty() {
-            debug_assert!(!state.reading);
-            let n = out.remaining().min(state.available.len());
-            let start = state.available.start;
-            // SAFETY: `state.reading` is false and we hold `state`, so Cronet
-            // is not accessing `read_buf`.
-            let read_buf = unsafe { &*self.session.shared.read_buf.get() };
-            out.put_slice(&read_buf[start..start + n]);
-            state.available.start += n;
-            return Poll::Ready(Ok(()));
-        }
-        if state.eof {
-            return Poll::Ready(Ok(()));
+        match &mut state.read {
+            ReadState::Buffered(range) => {
+                let n = out.remaining().min(range.len());
+                let start = range.start;
+                // SAFETY: `ReadState::Buffered` proves Cronet is not writing `read_buf`,
+                // and we hold `state`.
+                let read_buf = unsafe { &*self.session.shared.read_buf.get() };
+                out.put_slice(&read_buf[start..start + n]);
+                range.start += n;
+                if range.start == range.end {
+                    state.read = ReadState::Idle;
+                }
+                return Poll::Ready(Ok(()));
+            }
+            ReadState::Eof => return Poll::Ready(Ok(())),
+            ReadState::Reading => {
+                state.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            ReadState::Idle => {}
         }
 
-        state.reader = Some(cx.waker().clone());
-        if state.ready && !state.reading {
-            state.reading = true;
-            // SAFETY: `state.reading` is now true so no Rust code accesses
-            // `read_buf` until the read or terminal callback fires. Release
-            // `state` before calling Cronet to avoid AB-BA lock inversion with
-            // Cronet's internal mutex and callbacks. `Session` waits for a
-            // terminal callback before destroying the stream or freeing `Shared`.
-            let buf_ptr = unsafe { (*self.session.shared.read_buf.get()).as_mut_ptr() };
-            drop(state);
-            let started = unsafe {
-                let slice = std::slice::from_raw_parts_mut(buf_ptr, BUFFER);
-                self.session.stream.read(slice)
-            };
-            if started == 0 {
-                if let Ok(mut state) = self.session.shared.state.lock() {
-                    state.reading = false;
+        match state.phase {
+            StreamPhase::Terminal => Poll::Ready(Ok(())),
+            StreamPhase::Starting | StreamPhase::Canceling => {
+                state.reader = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            StreamPhase::Ready => {
+                state.read = ReadState::Reading;
+                state.reader = Some(cx.waker().clone());
+                // SAFETY: `ReadState::Reading` is now active so no Rust code accesses
+                // `read_buf` until `on_read_completed` or a terminal callback fires.
+                // Release `state` before calling Cronet to avoid AB-BA lock inversion.
+                // `OwnedSession` waits for `StreamPhase::Terminal` before freeing `Shared`.
+                let buf_ptr = unsafe { (*self.session.shared.read_buf.get()).as_mut_ptr() };
+                drop(state);
+                // SAFETY: `buf_ptr` points to `Shared::read_buf` of length `BUFFER`,
+                // `ReadState::Reading` excludes Rust access until Cronet completes,
+                // and `OwnedSession` waits for `StreamPhase::Terminal` before freeing `Shared`.
+                let started = unsafe {
+                    let slice = std::slice::from_raw_parts_mut(buf_ptr, BUFFER);
+                    self.session.stream.read(slice)
+                };
+                if started == 0 {
+                    if let Ok(mut state) = self.session.shared.state.lock()
+                        && matches!(state.read, ReadState::Reading)
+                    {
+                        state.read = ReadState::Idle;
+                    }
+                    return Poll::Ready(Err(io::Error::other("Cronet rejected read")));
                 }
-                return Poll::Ready(Err(io::Error::other("Cronet rejected read")));
+                Poll::Pending
             }
         }
-        Poll::Pending
     }
 }
 
-impl AsyncWrite for NativeIo<'_, '_> {
+impl AsyncWrite for NativeIo {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -297,38 +404,42 @@ impl AsyncWrite for NativeIo<'_, '_> {
     ) -> Poll<io::Result<usize>> {
         let mut state = self.session.shared.lock()?;
         failure(&state)?;
-        if state.shutdown || state.terminal {
+        if matches!(state.phase, StreamPhase::Terminal | StreamPhase::Canceling)
+            || matches!(state.write, WriteState::ShuttingDown | WriteState::Shutdown)
+        {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         if bytes.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        if !state.ready || state.writing {
+        if state.phase != StreamPhase::Ready || state.write != WriteState::Idle {
             state.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
 
         let n = bytes.len().min(BUFFER);
-        // SAFETY: `state.writing` is false and we hold `state`, so Cronet is
-        // not reading `write_buf`.
+        // SAFETY: `WriteState::Idle` proves Cronet is not reading `write_buf`,
+        // and we hold `state`.
         let buf_ptr = unsafe {
             let write_buf = &mut *self.session.shared.write_buf.get();
             write_buf[..n].copy_from_slice(&bytes[..n]);
             write_buf.as_ptr()
         };
-        state.writing = true;
+        state.write = WriteState::Writing;
         // Release `state` before calling Cronet to prevent AB-BA deadlock.
         drop(state);
-        // SAFETY: `state.writing` is true, so Rust will not mutate `write_buf`
-        // until the write or terminal callback clears it. `Session` waits for
-        // native completion even when the Rust task is dropped.
+        // SAFETY: `WriteState::Writing` is active, so Rust will not mutate `write_buf`
+        // until `on_write_completed` or a terminal callback clears it. `OwnedSession`
+        // waits for `StreamPhase::Terminal` before releasing `Shared`.
         let started = unsafe {
             let slice = std::slice::from_raw_parts(buf_ptr, n);
             self.session.stream.write(slice, false)
         };
         if started == 0 {
-            if let Ok(mut state) = self.session.shared.state.lock() {
-                state.writing = false;
+            if let Ok(mut state) = self.session.shared.state.lock()
+                && state.write == WriteState::Writing
+            {
+                state.write = WriteState::Idle;
             }
             return Poll::Ready(Err(io::Error::other("Cronet rejected write")));
         }
@@ -338,54 +449,57 @@ impl AsyncWrite for NativeIo<'_, '_> {
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = self.session.shared.lock()?;
         failure(&state)?;
-        if state.writing {
-            state.writer = Some(cx.waker().clone());
-            Poll::Pending
-        } else {
-            Poll::Ready(Ok(()))
+        match state.write {
+            WriteState::Writing | WriteState::ShuttingDown => {
+                state.writer = Some(cx.waker().clone());
+                Poll::Pending
+            }
+            WriteState::Idle | WriteState::Shutdown => Poll::Ready(Ok(())),
         }
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.as_mut().poll_flush(cx))?;
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let mut state = self.session.shared.lock()?;
-        if state.shutdown {
-            return Poll::Ready(Ok(()));
-        }
-        if !state.ready {
-            state.writer = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
-        state.shutdown = true;
-        state.writing = true;
-        state.writer = Some(cx.waker().clone());
-        // SAFETY: `state` is held and `writing` was false (`poll_flush` checked it
-        // above), so Cronet is not accessing `write_buf`.
-        let buf_ptr = unsafe { (*self.session.shared.write_buf.get()).as_ptr() };
-        drop(state);
-        // SAFETY: The empty slice points into `Shared`'s stable `write_buf`
-        // while `state.writing` is true until the EOS write or terminal callback.
-        let started = unsafe {
-            let slice = std::slice::from_raw_parts(buf_ptr, 0);
-            self.session.stream.write(slice, true)
-        };
-        if started == 0 {
-            if let Ok(mut state) = self.session.shared.state.lock() {
-                state.writing = false;
-                state.shutdown = false;
+        failure(&state)?;
+        match (state.phase, state.write) {
+            (StreamPhase::Terminal, _) | (_, WriteState::Shutdown) => Poll::Ready(Ok(())),
+            (StreamPhase::Canceling | StreamPhase::Starting, _)
+            | (_, WriteState::Writing | WriteState::ShuttingDown) => {
+                state.writer = Some(cx.waker().clone());
+                Poll::Pending
             }
-            return Poll::Ready(Err(io::Error::other("Cronet rejected end of stream")));
+            (StreamPhase::Ready, WriteState::Idle) => {
+                state.write = WriteState::ShuttingDown;
+                state.writer = Some(cx.waker().clone());
+                // SAFETY: `WriteState::Idle` was verified under `state`, so Cronet
+                // is not accessing `write_buf`.
+                let buf_ptr = unsafe { (*self.session.shared.write_buf.get()).as_ptr() };
+                drop(state);
+                // SAFETY: The empty slice points into `Shared`'s stable `write_buf`
+                // while `WriteState::ShuttingDown` is active until EOS or terminal callback.
+                let started = unsafe {
+                    let slice = std::slice::from_raw_parts(buf_ptr, 0);
+                    self.session.stream.write(slice, true)
+                };
+                if started == 0 {
+                    if let Ok(mut state) = self.session.shared.state.lock()
+                        && state.write == WriteState::ShuttingDown
+                    {
+                        state.write = WriteState::Idle;
+                    }
+                    return Poll::Ready(Err(io::Error::other("Cronet rejected end of stream")));
+                }
+                Poll::Pending
+            }
         }
-        Poll::Pending
     }
 }
 
-impl Stream for NativeIo<'_, '_> {}
+impl Stream for NativeIo {}
 
 struct Tunnel {
-    io: DuplexStream,
+    io: Padding<NativeIo>,
     scope: Scope,
-    error: Arc<Mutex<Option<String>>>,
 }
 
 impl AsyncRead for Tunnel {
@@ -394,18 +508,7 @@ impl AsyncRead for Tunnel {
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let before = out.filled().len();
-        ready!(Pin::new(&mut self.io).poll_read(cx, out))?;
-        if out.filled().len() == before
-            && out.remaining() != 0
-            && let Some(error) = &*self
-                .error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        {
-            return Poll::Ready(Err(io::Error::other(error.clone())));
-        }
-        Poll::Ready(Ok(()))
+        Pin::new(&mut self.io).poll_read(cx, out)
     }
 }
 
@@ -427,7 +530,27 @@ impl AsyncWrite for Tunnel {
     }
 }
 
-impl Stream for Tunnel {}
+impl Stream for Tunnel {
+    fn poll_read_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ChunkBuffer,
+    ) -> Poll<io::Result<Bytes>> {
+        Pin::new(&mut self.io).poll_read_chunk(cx, buffer)
+    }
+
+    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
+        Pin::new(&mut self.io).consume_chunk(bytes);
+    }
+
+    fn poll_write_chunk(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &mut Bytes,
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.io).poll_write_chunk(cx, bytes)
+    }
+}
 
 impl Drop for Tunnel {
     fn drop(&mut self) {
@@ -436,102 +559,63 @@ impl Drop for Tunnel {
 }
 
 pub(crate) async fn connect(
-    engine: Arc<Engine>,
+    engine: Arc<EngineHandle>,
     url: String,
     headers: Vec<Header>,
     scope: Scope,
+    lease: StreamLease,
 ) -> anyhow::Result<BoxStream> {
-    let scope = scope.child();
-    let guard = scope.track()?;
-    let (io, mut relay) = tokio::io::duplex(BUFFER);
-    let error = Arc::new(Mutex::new(None));
-    let tunnel = Tunnel {
-        io,
-        scope: scope.clone(),
-        error: error.clone(),
-    };
-    let (started, ready) = oneshot::channel();
+    let stream_scope = scope.child();
+    let guard = stream_scope.track()?;
+    let shared = Arc::new(Shared::default());
+    let session = Arc::new(OwnedSession::new(engine, shared.clone()));
+    ensure!(
+        session.start(&url, &headers),
+        "Cronet rejected CONNECT parameters"
+    );
 
+    // Lightweight async cleanup task: awaits cancellation of `stream_scope` (from
+    // caller scope close or `Tunnel::drop`), asynchronously cancels and finishes
+    // Cronet without blocking Tokio workers, then releases the lease and guard.
+    let close_on_err = stream_scope.clone().close_on_drop();
+    let cleanup_scope = stream_scope.clone();
+    let cleanup_session = session.clone();
     tokio::spawn(async move {
         let _guard = guard;
-        let shared = Arc::new(Shared::default());
-        let mut session = Session {
-            stream: engine.create_bidirectional_stream(Callbacks(shared.clone())),
-            shared: shared.clone(),
-            started: false,
-        };
-        if !session.stream.start("CONNECT", &url, &headers, 0, false) {
-            let _ = started.send(Err(io::Error::other("Cronet rejected CONNECT parameters")));
-            return;
-        }
-        session.started = true;
-        let mut started = Some(started);
-
-        let work = async {
-            let negotiated = poll_fn(|cx| {
-                let mut state = shared.lock()?;
-                failure(&state)?;
-                if let Some(headers) = state.headers.take() {
-                    Poll::Ready(Ok::<_, io::Error>(headers))
-                } else {
-                    state.control = Some(cx.waker().clone());
-                    Poll::Pending
-                }
-            })
-            .await?;
-            if !negotiated
-                .iter()
-                .any(|h| h.name == ":status" && h.value == "200")
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    "Naive CONNECT was rejected",
-                ));
-            }
-            let padded = negotiated
-                .iter()
-                .any(|h| h.name.eq_ignore_ascii_case("padding"));
-            // SAFETY: Only this handshake consumes the sender, once.
-            started
-                .take()
-                .expect("CONNECT handshake sender")
-                .send(Ok(()))
-                .map_err(|_| io::Error::from(io::ErrorKind::ConnectionAborted))?;
-
-            let mut native = Padding::new(NativeIo { session: &session }, padded);
-            tokio::io::copy_bidirectional_with_sizes(&mut relay, &mut native, BUFFER, BUFFER)
-                .await?;
-            Ok::<_, io::Error>(())
-        };
-        let result = tokio::select! {
-            biased;
-            _ = scope.cancelled() => Ok(()),
-            result = work => result,
-        };
-        if let Err(failure) = result {
-            *error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(failure.to_string());
-            if let Some(started) = started.take() {
-                let _ = started.send(Err(failure));
-            }
-        }
-        session.finish().await;
-        drop(session);
-        drop(engine);
+        let _lease = lease;
+        cleanup_scope.cancelled().await;
+        cleanup_session.finish().await;
     });
 
-    match ready.await {
-        Ok(result) => result?,
-        Err(_) => {
-            let message = tunnel
-                .error
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .clone()
-                .unwrap_or_else(|| "Naive CONNECT canceled".into());
-            anyhow::bail!(message);
+    let negotiated = with_handshake_timeout(poll_fn(|cx| {
+        let mut state = shared.lock()?;
+        failure(&state)?;
+        if let Some(headers) = state.headers.take() {
+            Poll::Ready(Ok::<_, anyhow::Error>(headers))
+        } else if matches!(state.phase, StreamPhase::Terminal | StreamPhase::Canceling) {
+            Poll::Ready(Err(anyhow::anyhow!(
+                "Cronet stream closed before CONNECT response"
+            )))
+        } else {
+            state.control = Some(cx.waker().clone());
+            Poll::Pending
         }
-    }
-    Ok(Box::pin(tunnel))
+    }))
+    .await?;
+
+    ensure!(
+        negotiated
+            .iter()
+            .any(|h| h.name == ":status" && h.value == "200"),
+        "Naive CONNECT was rejected"
+    );
+    let padded = negotiated
+        .iter()
+        .any(|h| h.name.eq_ignore_ascii_case("padding"));
+
+    close_on_err.disarm();
+    Ok(Box::pin(Tunnel {
+        io: Padding::new(NativeIo { session }, padded),
+        scope: stream_scope,
+    }))
 }

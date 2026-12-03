@@ -138,9 +138,7 @@ impl Client {
     async fn open(&self, address: Bytes, scope: Scope) -> Result<BoxStream> {
         let work = scope.track()?;
         scope
-            .run(async {
-                tokio::time::timeout(crate::HANDSHAKE_TIMEOUT, self.connect(address, work)).await?
-            })
+            .run(with_handshake_timeout(self.connect(address, work)))
             .await
     }
 

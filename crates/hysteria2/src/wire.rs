@@ -1,6 +1,6 @@
 use anyhow::{Result, bail, ensure};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use kotoconn_protocol::{Endpoint, Packet};
+use bytes::{Buf, Bytes, BytesMut};
+use kotoconn_protocol::{Endpoint, Packet, authority, pool::Pool};
 use quinn::VarInt;
 use quinn_proto::coding::Codec;
 use rand::{Rng, distr::Alphanumeric};
@@ -25,37 +25,14 @@ pub fn padding() -> String {
 }
 
 pub fn address(target: &Endpoint) -> Result<String> {
-    let value = match target {
-        Endpoint::Ip { address, port } => SocketAddr::new(*address, *port).to_string(),
-        Endpoint::Domain { name, port } => {
-            ensure!(
-                !name.is_empty() && !name.contains([':', '[', ']', '\0']),
-                "invalid Hysteria domain"
-            );
-            format!("{name}:{port}")
-        }
-    };
+    let value = authority::format(target)?;
     ensure!(value.len() <= MAX_ADDRESS, "Hysteria address too long");
     Ok(value)
 }
 
 pub fn parse_address(value: &str) -> Result<Endpoint> {
     ensure!(value.len() <= MAX_ADDRESS, "Hysteria address too long");
-    if let Ok(address) = value.parse::<SocketAddr>() {
-        return Ok(kotoconn_protocol::target(address));
-    }
-
-    let (name, port) = value
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow::anyhow!("missing Hysteria port"))?;
-    ensure!(
-        !name.is_empty() && !name.contains([':', '[', ']', '\0']),
-        "invalid Hysteria domain"
-    );
-    Ok(Endpoint::Domain {
-        name: name.into(),
-        port: port.parse()?,
-    })
+    authority::parse(value)
 }
 
 pub fn put_varint(out: &mut Vec<u8>, value: u64) -> Result<()> {
@@ -79,6 +56,18 @@ async fn read_field(input: &mut (impl AsyncRead + Unpin), max: usize) -> Result<
     Ok(bytes)
 }
 
+async fn discard_field(input: &mut (impl AsyncRead + Unpin), max: usize) -> Result<()> {
+    let mut remaining = read_varint(input).await?;
+    ensure!(remaining <= max as u64, "oversized Hysteria field");
+    let mut discard = [0u8; 512];
+    while remaining > 0 {
+        let chunk = (remaining as usize).min(discard.len());
+        input.read_exact(&mut discard[..chunk]).await?;
+        remaining -= chunk as u64;
+    }
+    Ok(())
+}
+
 fn put_field(out: &mut Vec<u8>, value: &[u8]) -> Result<()> {
     put_varint(out, value.len() as u64)?;
     out.extend_from_slice(value);
@@ -98,7 +87,7 @@ pub async fn request(output: &mut (impl AsyncWrite + Unpin), target: &Endpoint) 
 pub async fn read_request(input: &mut (impl AsyncRead + Unpin)) -> Result<Endpoint> {
     let bytes = read_field(input, MAX_ADDRESS).await?;
     let target = parse_address(std::str::from_utf8(&bytes)?)?;
-    read_field(input, MAX_PADDING).await?;
+    discard_field(input, MAX_PADDING).await?;
     Ok(target)
 }
 
@@ -113,7 +102,7 @@ pub async fn response(output: &mut (impl AsyncWrite + Unpin)) -> Result<()> {
 pub async fn read_response(input: &mut (impl AsyncRead + Unpin)) -> Result<()> {
     let status = input.read_u8().await?;
     let message = read_field(input, MAX_ADDRESS).await?;
-    read_field(input, MAX_PADDING).await?;
+    discard_field(input, MAX_PADDING).await?;
     ensure!(
         status == 0,
         "Hysteria TCP rejected: {}",
@@ -161,7 +150,14 @@ impl Fragment {
     }
 }
 
-pub fn fragments(session: u32, packet: u16, value: &Packet, mtu: usize) -> Result<Vec<Bytes>> {
+pub fn for_each_fragment(
+    session: u32,
+    packet: u16,
+    value: &Packet,
+    mtu: usize,
+    pool: &Pool,
+    mut emit: impl FnMut(Bytes),
+) -> Result<()> {
     use std::io::Write as _;
 
     ensure!(value.payload.len() <= MAX_PAYLOAD, "oversized UDP payload");
@@ -169,29 +165,27 @@ pub fn fragments(session: u32, packet: u16, value: &Packet, mtu: usize) -> Resul
     let addr_owned;
     let addr_bytes: &[u8] = match &value.target {
         Endpoint::Ip { address, port } => {
+            ensure!(*port != 0, "authority requires a nonzero port");
             let mut cursor = std::io::Cursor::new(&mut addr_stack[..]);
             write!(cursor, "{}", SocketAddr::new(*address, *port))?;
             let len = cursor.position() as usize;
             &addr_stack[..len]
         }
-        Endpoint::Domain { name, port } => {
-            ensure!(
-                !name.is_empty() && !name.contains([':', '[', ']', '\0']),
-                "invalid Hysteria domain"
-            );
-            addr_owned = format!("{name}:{port}");
+        Endpoint::Domain { .. } => {
+            addr_owned = authority::format(&value.target)?;
             addr_owned.as_bytes()
         }
     };
     ensure!(addr_bytes.len() <= MAX_ADDRESS, "Hysteria address too long");
 
     let addr_varint = VarInt::from_u64(addr_bytes.len() as u64)?;
-    let varint_size = match addr_bytes.len() {
-        0..=63 => 1,
-        64..=16383 => 2,
-        _ => 4,
+    let mut varint_buf = [0u8; 8];
+    let varint_len = {
+        let mut slice = &mut varint_buf[..];
+        addr_varint.encode(&mut slice);
+        8 - slice.len()
     };
-    let header_len = 8 + varint_size + addr_bytes.len();
+    let header_len = 8 + varint_len + addr_bytes.len();
     ensure!(
         mtu > header_len,
         "QUIC datagram cannot fit Hysteria address"
@@ -200,37 +194,38 @@ pub fn fragments(session: u32, packet: u16, value: &Packet, mtu: usize) -> Resul
     let count = value.payload.len().div_ceil(capacity).max(1);
     ensure!(count <= u8::MAX as usize, "too many Hysteria fragments");
 
+    let write_header = |buf: &mut [u8], index: u8| {
+        buf[0..4].copy_from_slice(&session.to_be_bytes());
+        buf[4..6].copy_from_slice(&packet.to_be_bytes());
+        buf[6] = index;
+        buf[7] = count as u8;
+        buf[8..8 + varint_len].copy_from_slice(&varint_buf[..varint_len]);
+        buf[8 + varint_len..header_len].copy_from_slice(addr_bytes);
+    };
+
     if count == 1 {
-        let mut bytes = BytesMut::with_capacity(header_len + value.payload.len());
-        bytes.put_u32(session);
-        bytes.put_u16(packet);
-        bytes.put_slice(&[0, 1]);
-        addr_varint.encode(&mut bytes);
-        bytes.put_slice(addr_bytes);
-        bytes.put_slice(&value.payload);
-        debug_assert!(bytes.len() <= mtu);
-        return Ok(vec![bytes.freeze()]);
+        let total = header_len + value.payload.len();
+        debug_assert!(total <= mtu);
+        let bytes = pool.fill(total, |buf| {
+            write_header(buf, 0);
+            buf[header_len..].copy_from_slice(&value.payload);
+        });
+        emit(bytes);
+        return Ok(());
     }
 
-    let mut header = Vec::with_capacity(header_len);
-    header.put_u32(session);
-    header.put_u16(packet);
-    header.extend_from_slice(&[0, count as u8]);
-    addr_varint.encode(&mut header);
-    header.extend_from_slice(addr_bytes);
-
-    let mut result = Vec::with_capacity(count);
     for index in 0..count {
-        header[6] = index as u8;
         let start = index * capacity;
         let end = (start + capacity).min(value.payload.len());
-        let mut bytes = BytesMut::with_capacity(header.len() + end - start);
-        bytes.extend_from_slice(&header);
-        bytes.extend_from_slice(&value.payload[start..end]);
-        debug_assert!(bytes.len() <= mtu);
-        result.push(bytes.freeze());
+        let total = header_len + (end - start);
+        debug_assert!(total <= mtu);
+        let bytes = pool.fill(total, |buf| {
+            write_header(buf, index as u8);
+            buf[header_len..].copy_from_slice(&value.payload[start..end]);
+        });
+        emit(bytes);
     }
-    Ok(result)
+    Ok(())
 }
 
 struct Pending {
@@ -347,6 +342,13 @@ impl Reassembly {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fragments(session: u32, packet: u16, value: &Packet, mtu: usize) -> Result<Vec<Bytes>> {
+        let pool = Pool::shared();
+        let mut out = Vec::new();
+        for_each_fragment(session, packet, value, mtu, &pool, |bytes| out.push(bytes))?;
+        Ok(out)
+    }
 
     #[tokio::test]
     async fn framing_accepts_nonminimal_varints_and_preserves_payload() {

@@ -117,6 +117,7 @@ impl InboundHandler for Echo {
 
 struct Fixture {
     scope: Scope,
+    stopping: CancellationToken,
     network: Arc<Network>,
     options: AnyTlsOutboundConfig,
     targets: mpsc::UnboundedReceiver<Endpoint>,
@@ -137,6 +138,7 @@ impl Fixture {
         let certificate = cert.cert.pem();
         let private_key = cert.signing_key.serialize_pem();
         let scope = Scope::new();
+        let stopping = CancellationToken::new();
         let (targets, receive) = mpsc::unbounded_channel();
         let server = Server::new(&AnyTlsInboundConfig {
             listen: "127.0.0.1:0".parse()?,
@@ -153,7 +155,7 @@ impl Fixture {
             ServerContext {
                 handler: handler(targets),
                 scope: scope.clone(),
-                stopping: CancellationToken::new(),
+                stopping: stopping.clone(),
                 udp_idle_timeout: Duration::from_secs(60),
             },
         )
@@ -177,6 +179,7 @@ impl Fixture {
         });
         Ok(Self {
             scope,
+            stopping,
             network,
             options,
             targets: receive,
@@ -643,6 +646,73 @@ async fn transport_close_after_fin_still_delivers_queued_bytes() -> Result<()> {
         let received = payloads.try_recv().ok();
         fixture.close().await;
         assert_eq!(received.as_deref(), Some(&b"complete request"[..]));
+        Ok(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn admitted_uot_drains_while_unadmitted_uot_aborts_on_stopping() -> Result<()> {
+    tokio::time::timeout(LIMIT, async {
+        let mut fixture = Fixture::new(None).await?;
+        let client = fixture.client()?;
+        let destination = Endpoint::Domain {
+            name: "dns.example".into(),
+            port: 53,
+        };
+        let mut active = client
+            .udp(destination.clone(), fixture.scope.child())
+            .await?;
+        active
+            .tx
+            .send(Packet {
+                target: destination.clone(),
+                payload: Bytes::from_static(b"before-drain"),
+            })
+            .await?;
+        let first = active.rx.recv().await.unwrap();
+        assert_eq!(first.payload.as_ref(), b"before-drain");
+        assert_eq!(fixture.targets.recv().await, Some(destination.clone()));
+
+        // Open a second raw connection whose stream sends only the UoT sentinel,
+        // stalling before `udp::read_request` finishes.
+        let (reader, mut writer) = tokio::io::split(fixture.raw().await?);
+        let mut frames = FrameReader::new(reader);
+        let settings = format!("v=2\npadding-md5={}", PaddingScheme::default().md5());
+        writer
+            .write_all(&encode(&[
+                Frame::Settings(settings.into()),
+                Frame::Syn(sid(1)),
+                Frame::Push(sid(1), Bytes::from(wire::address(&udp::sentinel())?)),
+            ]))
+            .await?;
+        assert!(matches!(
+            frames.next().await?,
+            Some(Frame::ServerSettings(_))
+        ));
+        assert_eq!(
+            frames.next().await?,
+            Some(Frame::SynAck(sid(1), Bytes::new()))
+        );
+
+        // Drain: the stalled UoT handshake aborts promptly with FIN, while the
+        // already-admitted UoT session keeps forwarding packets until closed.
+        fixture.stopping.cancel();
+        assert_eq!(frames.next().await?, Some(Frame::Fin(sid(1))));
+
+        active
+            .tx
+            .send(Packet {
+                target: destination.clone(),
+                payload: Bytes::from_static(b"during-drain"),
+            })
+            .await?;
+        let second = active.rx.recv().await.unwrap();
+        assert_eq!(second.payload.as_ref(), b"during-drain");
+
+        drop(active);
+        drop(client);
+        fixture.close().await;
         Ok(())
     })
     .await?

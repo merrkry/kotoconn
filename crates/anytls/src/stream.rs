@@ -1,6 +1,8 @@
 use crate::{frame::Sid, session::Write};
-use bytes::{Buf, Bytes};
-use kotoconn_protocol::{ChunkBuffer, PeerStoppedReading, Stream, WorkGuard, pool::Pool};
+use bytes::Bytes;
+use kotoconn_protocol::{
+    ChunkBuffer, ChunkReader, PeerStoppedReading, Stream, WorkGuard, pool::Pool,
+};
 use std::{
     future::Future,
     io,
@@ -55,18 +57,11 @@ impl Status {
     }
 }
 
-/// Received bytes not yet accepted by the reader, holding their receive credit.
-struct Held {
-    bytes: Bytes,
-    _credit: OwnedSemaphorePermit,
-    /// Bytes handed out by `poll_read_chunk` and awaiting `consume_chunk`.
-    lent: usize,
-}
-
 pub(crate) struct LogicalStream {
     sid: Sid,
     incoming: mpsc::UnboundedReceiver<Received>,
-    held: Option<Held>,
+    reader: ChunkReader,
+    credit: Option<OwnedSemaphorePermit>,
     outgoing: PollSender<Write>,
     closing: mpsc::UnboundedSender<Closed>,
     work: Option<WorkGuard>,
@@ -89,7 +84,8 @@ impl LogicalStream {
         Self {
             sid,
             incoming,
-            held: None,
+            reader: ChunkReader::new(),
+            credit: None,
             outgoing: PollSender::new(outgoing),
             closing,
             work,
@@ -101,24 +97,21 @@ impl LogicalStream {
         }
     }
 
-    /// Received bytes are buffered until the peer's FIN; then end of stream follows.
-    fn poll_held(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<&mut Held>>> {
-        if self.held.is_none() {
-            match ready!(self.incoming.poll_recv(cx)) {
-                Some(Received { bytes, credit }) => {
-                    self.held = Some(Held {
-                        bytes,
-                        _credit: credit,
-                        lent: 0,
-                    });
-                }
-                None if self.status.error.get().is_some() => {
-                    return Poll::Ready(Err(self.status.error()));
-                }
-                None => return Poll::Ready(Ok(None)),
+    fn poll_next_chunk(
+        incoming: &mut mpsc::UnboundedReceiver<Received>,
+        credit: &mut Option<OwnedSemaphorePermit>,
+        status: &Status,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<Option<Bytes>>> {
+        *credit = None;
+        match ready!(incoming.poll_recv(cx)) {
+            Some(Received { bytes, credit: c }) => {
+                *credit = Some(c);
+                Poll::Ready(Ok(Some(bytes)))
             }
+            None if status.error.get().is_some() => Poll::Ready(Err(status.error())),
+            None => Poll::Ready(Ok(None)),
         }
-        Poll::Ready(Ok(self.held.as_mut()))
     }
 
     fn poll_reserve(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -167,21 +160,19 @@ impl Drop for LogicalStream {
 
 impl AsyncRead for LogicalStream {
     fn poll_read(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        if out.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let Some(held) = ready!(self.poll_held(cx))? else {
-            return Poll::Ready(Ok(()));
-        };
-        debug_assert_eq!(held.lent, 0);
-        let length = out.remaining().min(held.bytes.len());
-        out.put_slice(&held.bytes.split_to(length));
-        if held.bytes.is_empty() {
-            self.held = None;
+        let this = self.get_mut();
+        let incoming = &mut this.incoming;
+        let credit = &mut this.credit;
+        let status = &this.status;
+        ready!(this.reader.poll_read(cx, out, |cx| {
+            Self::poll_next_chunk(incoming, credit, status, cx)
+        }))?;
+        if !this.reader.has_pending() {
+            this.credit = None;
         }
         Poll::Ready(Ok(()))
     }
@@ -247,30 +238,24 @@ impl AsyncWrite for LogicalStream {
 
 impl Stream for LogicalStream {
     fn poll_read_chunk(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         _buffer: &mut ChunkBuffer,
     ) -> Poll<io::Result<Bytes>> {
-        let Some(held) = ready!(self.poll_held(cx))? else {
-            return Poll::Ready(Ok(Bytes::new()));
-        };
-        debug_assert_eq!(held.lent, 0);
-        held.lent = held.bytes.len();
-        Poll::Ready(Ok(held.bytes.clone()))
+        let this = self.get_mut();
+        let incoming = &mut this.incoming;
+        let credit = &mut this.credit;
+        let status = &this.status;
+        this.reader
+            .poll_read_chunk(cx, |cx| Self::poll_next_chunk(incoming, credit, status, cx))
     }
 
-    fn consume_chunk(mut self: Pin<&mut Self>, bytes: usize) {
-        let Some(held) = &mut self.held else {
-            debug_assert_eq!(bytes, 0, "consumed bytes that were never read");
-            return;
-        };
-        debug_assert!(bytes <= held.lent);
-        held.lent -= bytes;
-        held.bytes.advance(bytes);
-        if held.bytes.is_empty() {
-            // Dropping the chunk returns its credit to the session reader.
-            debug_assert_eq!(held.lent, 0);
-            self.held = None;
+    fn consume_chunk(self: Pin<&mut Self>, bytes: usize) {
+        let this = self.get_mut();
+        this.reader.consume_chunk(bytes);
+        if !this.reader.has_pending() {
+            // Dropping the permit returns its credit to the session reader.
+            this.credit = None;
         }
     }
 

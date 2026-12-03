@@ -126,11 +126,12 @@ async fn serve(
         .await?;
 
     let tcp_scope = context.scope.child();
-    let udp_context = context.clone();
+    let udp_scope = context.scope.child();
+    let mut udp_context = context.clone();
+    udp_context.scope = udp_scope.clone();
     let udp_connection = connection.clone();
     let udp_authenticated = authenticated.clone();
-    context
-        .scope
+    udp_scope
         .spawn(async move { udp::server(udp_connection, udp_context, udp_authenticated).await })?;
     let deadline = tokio::time::sleep(tls::IO_TIMEOUT);
     tokio::pin!(deadline);
@@ -139,9 +140,11 @@ async fn serve(
         tokio::select! {
             biased;
             _ = context.stopping.cancelled() => {
-                // Keep Quinn alive for already admitted TCP sessions while the
-                // daemon drains them. Its shutdown deadline cancels this scope.
-                tcp_scope.wait().await;
+                drop(incoming);
+                // Do not send HTTP/3 GOAWAY here: Hysteria2 proxy streams live outside
+                // h3, so GOAWAY causes the client's h3 driver to close the shared QUIC
+                // connection while already-admitted TCP streams are still draining.
+                tokio::join!(tcp_scope.wait(), udp_scope.wait());
                 return Ok(());
             }
             _ = &mut deadline, if !authenticated.load(Ordering::Acquire) => {
@@ -180,17 +183,22 @@ async fn serve(
             stream = incoming.recv() => {
                 let Some(mut stream) = stream else { return Ok(()); };
                 let handler = context.handler.clone();
+                let stopping = context.stopping.clone();
                 let scope = tcp_scope.child();
                 let connection_scope = scope.clone();
                 let peer = connection.remote_address();
 
                 scope.spawn(async move {
                     let _close = connection_scope.clone().close_on_drop();
-                    let target = tokio::time::timeout(tls::IO_TIMEOUT, async {
+                    let Some(target) = p::accept_handshake(&stopping, async {
                         let target = wire::read_request(&mut stream).await?;
                         wire::response(&mut stream).await?;
-                        Ok::<_, anyhow::Error>(target)
-                    }).await??;
+                        Ok(target)
+                    })
+                    .await?
+                    else {
+                        return Ok(());
+                    };
 
                     handler.tcp(peer, target, Box::pin(stream), connection_scope).await
                 })?;

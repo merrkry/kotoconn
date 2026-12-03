@@ -1,24 +1,54 @@
 //! Adapt the configured carrier to Cronet-owned file descriptors. Hooks return
 //! immediately; policy resolution and carrier I/O run on the Tokio executor.
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use cronet::{NetworkHooks, UdpDialResult};
 use kotoconn_protocol::{
-    Connector, Packet, Scope, ServerEndpoint, UdpSession, from_server, pool::Pool,
+    BoxStream, Connector, Packet, Scope, ServerEndpoint, UdpSession, copy_bidirectional,
+    from_server, pool::Pool, queue,
 };
 use std::{
     io,
     net::{TcpListener, TcpStream, UdpSocket},
     os::fd::IntoRawFd,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::runtime::Handle;
 
 const ADDRESS: &str = "192.0.2.1";
 const UDP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const BRIDGE_ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
+const MAX_STRAY_PEERS: usize = 16;
 
 pub(crate) fn resolver_rules(host: &str) -> String {
     format!("MAP {host} {ADDRESS}, MAP * ~NOTFOUND")
+}
+
+fn accept_loopback_peer(
+    listener: &TcpListener,
+    expected: std::net::SocketAddr,
+) -> Result<TcpStream> {
+    listener.set_nonblocking(true)?;
+    let deadline = Instant::now() + BRIDGE_ACCEPT_TIMEOUT;
+    let mut stray = 0usize;
+    loop {
+        match listener.accept() {
+            Ok((local, peer)) if peer == expected => return Ok(local),
+            Ok((_stray, _)) => {
+                stray += 1;
+                if stray >= MAX_STRAY_PEERS {
+                    bail!("unexpected Cronet bridge peer limit exceeded");
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    bail!("timed out accepting Cronet loopback bridge");
+                }
+                std::thread::yield_now();
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 pub(crate) fn hooks(
@@ -50,13 +80,12 @@ pub(crate) fn hooks(
             // remain on loopback; only the carrier can reach the proxy server.
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let native = TcpStream::connect(listener.local_addr()?)?;
-            let (local, peer) = listener.accept()?;
-            ensure!(peer == native.local_addr()?, "unexpected Cronet bridge peer");
+            let local = accept_loopback_peer(&listener, native.local_addr()?)?;
             native.set_nodelay(true)?;
             local.set_nodelay(true)?;
             local.set_nonblocking(true)?;
             let _enter = tcp_runtime.enter();
-            let mut local = tokio::net::TcpStream::from_std(local)?;
+            let mut local: BoxStream = Box::pin(tokio::net::TcpStream::from_std(local)?);
             let carrier = tcp_carrier.clone();
             let endpoint = tcp_endpoint.clone();
             let connection = tcp_scope.child();
@@ -65,7 +94,7 @@ pub(crate) fn hooks(
             connection.spawn(async move {
                 let target = endpoint.target(carrier.capabilities()).await?;
                 let mut remote = carrier.tcp_scoped(target, work_scope).await?;
-                tokio::io::copy_bidirectional_with_sizes(&mut local, &mut remote, 65536, 65536).await?;
+                copy_bidirectional(&mut local, &mut remote).await?;
                 Ok(())
             })?;
             // Cronet now owns this descriptor; the relay owns its other end.
@@ -102,27 +131,46 @@ pub(crate) fn hooks(
                         let target = endpoint.target(carrier.capabilities()).await?;
                         let mut remote = carrier.udp_scoped(target.clone(), work_scope).await?;
                         let mut buffer = vec![0; 65536];
+                        let mut batch = Vec::with_capacity(32);
                         let pool = Pool::shared();
                         loop {
                             tokio::select! {
                                 result = local.recv(&mut buffer) => {
-                                    let n = result?;
+                                    let n = match result {
+                                        Ok(n) => n,
+                                        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                                            return Ok(());
+                                        }
+                                        Err(error) => return Err(error.into()),
+                                    };
                                     activity.record();
-                                    remote
-                                        .tx
-                                        .send(Packet {
+                                    if matches!(
+                                        remote.tx.try_send(Packet {
                                             target: target.clone(),
                                             payload: pool.copy(&buffer[..n]),
-                                        })
-                                        .await?;
+                                        }),
+                                        Err(queue::Error::Closed)
+                                    ) {
+                                        return Ok(());
+                                    }
                                 }
-                                packet = remote.rx.recv() => {
-                                    let Some(packet) = packet else { return Ok(()); };
-                                    if from_server(&target, &packet.target) {
-                                        activity.record();
-                                        let n = local.send(&packet.payload).await?;
-                                        if n != packet.payload.len() {
-                                            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                                count = remote.rx.recv_many(&mut batch, 32) => {
+                                    if count == 0 {
+                                        return Ok(());
+                                    }
+                                    for packet in batch.drain(..) {
+                                        if from_server(&target, &packet.target) {
+                                            activity.record();
+                                            match local.send(&packet.payload).await {
+                                                Ok(n) if n == packet.payload.len() => {}
+                                                Ok(_) => {
+                                                    return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+                                                }
+                                                Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                                                    return Ok(());
+                                                }
+                                                Err(error) => return Err(error.into()),
+                                            }
                                         }
                                     }
                                 }
@@ -142,4 +190,19 @@ pub(crate) fn hooks(
             UdpDialResult { fd: -104, local_address: String::new(), local_port: 0 }
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_bridge_rejects_stray_peer_and_accepts_expected_socket() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _stray = TcpStream::connect(addr).unwrap();
+        let native = TcpStream::connect(addr).unwrap();
+        let accepted = accept_loopback_peer(&listener, native.local_addr().unwrap()).unwrap();
+        assert_eq!(accepted.peer_addr().unwrap(), native.local_addr().unwrap());
+    }
 }
