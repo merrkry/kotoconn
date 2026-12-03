@@ -1,6 +1,6 @@
 services:
   echo:
-    image: kotoconn-tun:local
+    image: ${KOTOCONN_RUNTIME_IMAGE:-kotoconn-tun:local}
     entrypoint: [python3]
     command: [-u, /tests/traffic.py, serve]
     volumes:

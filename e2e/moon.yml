@@ -1,12 +1,12 @@
 language: python
 tasks:
   build-app:
-    command: uv run --locked python tools/docker.py app --tag kotoconn-e2e:local
+    command: uv run --no-project python tools/docker.py app --tag kotoconn-e2e:local
     deps: [rust:build-linux-debug]
     options:
       cache: false
   build-runtime:
-    command: uv run --locked python tools/docker.py test-runtime --tag kotoconn-tun:local
+    command: uv run --no-project python tools/docker.py test-runtime --tag kotoconn-tun:local
     options:
       cache: false
   build:
@@ -20,23 +20,23 @@ tasks:
     inputs: [/e2e/anytls/reference/**/*, /mise.toml, $KOTOCONN_BUILD_HOST]
     outputs: [/target/anytls-interop/anytls-go-peer]
   build-anytls:
-    command: uv run --locked python tools/docker.py anytls-interop --tag kotoconn-anytls-interop:local
+    command: uv run --no-project python tools/docker.py anytls-interop --tag kotoconn-anytls-interop:local
     deps: [rust:build-anytls-interop, build-anytls-peer]
     options:
       cache: false
   test:
-    command: uv run --locked python e2e/run.py
+    command: uv run --no-project python e2e/run.py
     deps: [build]
     options:
       cache: false
       mutex: docker-host-network
   test-tun:
-    command: uv run --locked python e2e/tun.py
+    command: uv run --no-project python e2e/tun.py
     deps: [rust:build-linux-debug, build-runtime]
     options:
       cache: false
   test-isolation:
-    command: uv run --locked python e2e/tun_support/check_isolation.py
+    command: uv run --no-project python e2e/tun_support/check_isolation.py
     deps: [rust:build-linux-debug, build]
     options:
       cache: false

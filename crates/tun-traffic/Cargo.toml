@@ -8,9 +8,9 @@ publish.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive"] }
 fearless_simd.workspace = true
-hdrhistogram = { version = "7", default-features = false }
+hdrhistogram.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "io-std", "net", "macros", "rt-multi-thread", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2.189"
+libc.workspace = true

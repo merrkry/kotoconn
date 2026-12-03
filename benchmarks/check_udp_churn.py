@@ -5,16 +5,10 @@ import json
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from benchmarks import run as benchmark
-from e2e.tun_support.environment import (
-    Process,
-    add_arguments,
-    enter,
-    traffic,
-)
+from e2e.tun_support.environment import Process, enter, traffic
 
 if TYPE_CHECKING:
     from e2e.tun_support.packets import Injector
@@ -49,8 +43,7 @@ def fixed_work(
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    add_arguments(parser, release=True)
-    benchmark.add_traffic_arguments(parser)
+    benchmark.add_common_arguments(parser, release=False)
     args = parser.parse_args()
     args.binary = args.binary.resolve(strict=True)
     args.traffic_binary = args.traffic_binary.resolve(strict=True)
@@ -62,22 +55,28 @@ def main():
     ):
         return
 
-    args.profile = "full"
-    args.mtu = [1500]
-    args.family = [4, 6]
-    args.case = ["udp-churn"]
-    args.duration = 1
-    args.warmup = 1
-    args.repetitions = 1
-    args.udp_rate = 10000
-    args.sing_box = None
-    with (
-        patch.object(benchmark, "traffic", fixed_work),
-    ):
-        benchmark.run(args)
+    options = benchmark.BenchmarkOptions(
+        binary=args.binary,
+        traffic_binary=args.traffic_binary,
+        output=args.output,
+        seed=args.seed,
+        daemon_cpus=args.daemon_cpus,
+        udp_server_receive_buffer=args.udp_server_receive_buffer,
+        udp_echo_batch=args.udp_echo_batch,
+        traffic_workers=args.traffic_workers,
+        profile="full",
+        mtu=(1500,),
+        family=(4, 6),
+        case=("udp-churn",),
+        duration=1,
+        warmup=1,
+        repetitions=1,
+        udp_rate=10000,
+    )
+    benchmark.run(options, traffic_fn=fixed_work)
 
-    for family in args.family:
-        sample = args.output / f"mtu1500-v{family}-udp-churn-0-candidate"
+    for family in options.family:
+        sample = options.output / f"mtu1500-v{family}-udp-churn-0-candidate"
         warmup = json.loads((sample / "warmup/result.json").read_text())
         measure = json.loads((sample / "measure/result.json").read_text())
         assert warmup["spec"]["port"] == measure["spec"]["port"]

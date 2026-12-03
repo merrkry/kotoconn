@@ -20,9 +20,9 @@ kotoconn-shadowsocks2022.workspace = true
 kotoconn-socks5.workspace = true
 kotoconn-tun.workspace = true
 rustls.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "time"] }
-tokio-util = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+tokio-util.workspace = true

@@ -41,6 +41,8 @@ tasks:
     deps: [check-format, lint, typecheck, typecheck-e2e-policy, test]
 fileGroups:
   sources:
+    - /mise.toml
+    - $KOTOCONN_BUILD_HOST
     - /packages/**/*
     - /e2e/policy/**/*
     - "!/packages/**/dist/**"

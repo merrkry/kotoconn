@@ -4,6 +4,7 @@
     "noEmit": true,
     "allowImportingTsExtensions": true,
     "paths": {
+      "@kotoconn/api": ["../../packages/api/src/index.ts"],
       "@kotoconn/bindings": ["../../packages/bindings/src/generated.d.ts"]
     }
   },

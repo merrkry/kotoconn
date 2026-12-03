@@ -6,7 +6,7 @@
   "cloneSubmodules": true,
   "packageRules": [
     {
-      "description": "Match the local pnpm minimum release age.",
+      "description": "Match the workspace pnpm minimumReleaseAge (7 days).",
       "matchDatasources": ["npm"],
       "minimumReleaseAge": "7 days"
     },
@@ -15,18 +15,6 @@
       "matchManagers": ["gomod"],
       "matchPackageNames": ["anytls"],
       "enabled": false
-    }
-  ],
-  "customManagers": [
-    {
-      "customType": "regex",
-      "description": "Update versioned Cargo tools installed in Docker builds.",
-      "managerFilePatterns": ["/(^|/)Dockerfile$/"],
-      "matchStrings": [
-        "cargo install (?<depName>[a-zA-Z0-9_-]+) --version (?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)"
-      ],
-      "datasourceTemplate": "crate",
-      "versioningTemplate": "semver"
     }
   ]
 }

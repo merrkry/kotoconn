@@ -18,5 +18,5 @@ before starting the host isolation check. Docker can create host bridge
 interfaces during those tasks.
 
 Keep the artifact directory printed by a failed run. If cleanup was interrupted,
-use the recorded Compose project name to remove its resources. Give concurrent
-builds distinct image tags when testing different revisions.
+use the Compose project name recorded in `scenario.json` to remove its resources.
+Give concurrent builds distinct image tags when testing different revisions.

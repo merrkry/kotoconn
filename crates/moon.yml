@@ -1,17 +1,21 @@
 language: rust
 fileGroups:
   rust_format:
+    - /mise.toml
     - /Cargo.toml
     - /crates/**/*.rs
     - /crates/**/Cargo.toml
     - /e2e/anytls/**/*.rs
   rust_toolchain:
+    - /mise.toml
     - /Cargo.toml
     - /Cargo.lock
     - /tools/rust.py
     - /tools/cronet.py
     - /tools/fetch.py
     - /tools/libnode.py
+    - $KOTOCONN_BUILD_HOST
+    - $KOTOCONN_LIBNODE_DIR
     - $RUSTFLAGS
     - $CARGO_ENCODED_RUSTFLAGS
     - $CFLAGS
@@ -46,12 +50,12 @@ tasks:
     command: cargo fmt --all -- --check
   lint:
     inputs: ["@group(rust_toolchain)", "@group(sources)"]
-    command: uv run --locked python tools/rust.py clippy --workspace --all-targets --features kotoconn-anytls/interop-tests --locked -- -D warnings
+    command: uv run --no-project python tools/rust.py clippy --workspace --all-targets --features kotoconn-anytls/interop-tests --locked -- -D warnings
     options:
       mutex: cargo
   test:
     inputs: ["@group(rust_toolchain)", "@group(sources)"]
-    command: uv run --locked python tools/rust.py test --workspace --locked
+    command: uv run --no-project python tools/rust.py test --workspace --locked
     options:
       mutex: cargo
   check:
@@ -59,31 +63,31 @@ tasks:
     deps: [check-format, lint, test]
   build:
     inputs: ["@group(rust_toolchain)", "@group(sources)"]
-    command: uv run --locked python tools/rust.py zigbuild --workspace --locked
+    command: uv run --no-project python tools/rust.py zigbuild --workspace --locked
     options:
       cache: false
       mutex: cargo
   generate-bindings:
     inputs: ["@group(rust_toolchain)", "@group(bindings)"]
-    command: uv run --locked python tools/rust.py run --locked --quiet -p kotoconn-script --bin generate-types
+    command: uv run --no-project python tools/rust.py run --locked --quiet -p kotoconn-script --bin generate-types
     outputs: [/packages/bindings/src/generated.d.ts]
     options:
       mutex: cargo
   build-linux-debug:
     inputs: ["@group(rust_toolchain)", "@group(sources)"]
-    command: uv run --locked python tools/rust.py stage debug
+    command: uv run --no-project python tools/rust.py stage debug
     outputs: [/target/tun/debug/kotoconn, /target/tun/debug/kotoconn-tun-traffic, /target/tun/debug/libcronet.so, /target/tun/debug/libnode.so.*, /target/tun/debug/libkotoconn_node.so]
     options:
       mutex: cargo
   build-anytls-interop:
     inputs: ["@group(rust_toolchain)", "@group(anytls_interop)"]
-    command: uv run --locked python tools/rust.py stage-anytls-interop
+    command: uv run --no-project python tools/rust.py stage-anytls-interop
     outputs: [/target/anytls-interop/anytls-tests]
     options:
       mutex: cargo
   build-linux-release:
     inputs: ["@group(rust_toolchain)", "@group(sources)"]
-    command: uv run --locked python tools/rust.py stage release
+    command: uv run --no-project python tools/rust.py stage release
     outputs: [/target/tun/release/kotoconn, /target/tun/release/kotoconn-tun-traffic, /target/tun/release/libcronet.so, /target/tun/release/libnode.so.*, /target/tun/release/libkotoconn_node.so]
     options:
       mutex: cargo

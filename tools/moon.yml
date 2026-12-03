@@ -28,6 +28,8 @@ tasks:
     deps: [check-format, lint, typecheck]
 fileGroups:
   sources:
+    - /mise.toml
+    - $KOTOCONN_BUILD_HOST
     - /**/*.py
     - "!/external/**"
     - "!/target/**"
