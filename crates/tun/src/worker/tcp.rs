@@ -1,20 +1,42 @@
-use super::Worker;
+use super::{BlockedToken, Worker};
 use crate::{
     packet::{FlowId, FlowKey, Packet, RouteKey},
     tcp,
 };
 use anyhow::Result;
-use kotoconn_protocol as p;
-use smoltcp::wire::{IpProtocol, TcpControl};
+use kotoconn_protocol::{self as p, ServerContext};
+use smoltcp::wire::TcpControl;
 use tokio::time::Instant;
 
 pub(super) struct TcpEntry {
     pub connection: tcp::Connection,
     pub generation: u64,
     pub deadline: Option<Instant>,
-    pub blocked: u64,
+    pub blocked: Option<BlockedToken>,
     pub half_open: bool,
     pub _tracking: Option<p::WorkGuard>,
+}
+
+fn spawn_tcp_handler(
+    context: &ServerContext,
+    flow: FlowKey,
+    stream: tcp::Stream,
+) -> Result<p::WorkGuard> {
+    let session = context.scope.child();
+    let tracking = session.track()?;
+    let handler = context.handler.clone();
+    let admission_scope = session.clone();
+    session.spawn(async move {
+        handler
+            .tcp(
+                flow.source,
+                p::target(flow.destination),
+                Box::pin(stream),
+                admission_scope,
+            )
+            .await
+    })?;
+    Ok(tracking)
 }
 
 impl Worker {
@@ -27,7 +49,7 @@ impl Worker {
         if let Some(at) = entry.deadline {
             self.timers.remove(&(at, entry.generation));
         }
-        self.clear_blocked(entry.blocked);
+        self.blocked.remove(entry.blocked);
         Some(entry)
     }
 
@@ -44,11 +66,8 @@ impl Worker {
         }
         // Ingress or application readiness can supersede an output wait.
         // Remove its single blocked record immediately in O(log B).
-        let old_blocked = std::mem::take(&mut entry.blocked);
-        self.clear_blocked(old_blocked);
+        self.blocked.remove(entry.blocked.take());
 
-        // SAFETY: `entry` was just looked up and not removed.
-        let entry = self.tcp.get_mut(&flow).expect("live TCP entry");
         entry.connection.begin_turn();
         let turn = entry
             .connection
@@ -60,11 +79,8 @@ impl Worker {
             entry.half_open = false;
             self.half_open_tcp -= 1;
             if !matches!(turn.progress, tcp::Progress::Closed) {
-                match self.spawn_tcp_handler(flow, stream) {
-                    Ok(tracking) => {
-                        // SAFETY: `entry` was not removed during handler spawning.
-                        self.tcp.get_mut(&flow).expect("live TCP entry")._tracking = Some(tracking);
-                    }
+                match spawn_tcp_handler(&self.context, flow, stream) {
+                    Ok(tracking) => entry._tracking = Some(tracking),
                     Err(_) => {
                         // Scope closed concurrently; dropping `stream` already set
                         // `shared.abort` and woke this flow for prompt cleanup.
@@ -75,50 +91,19 @@ impl Worker {
 
         match turn.progress {
             tcp::Progress::Idle(deadline) => {
-                // SAFETY: `entry` remains live in all non-Closed branches.
-                let entry = self.tcp.get_mut(&flow).expect("live TCP entry");
                 entry.deadline = deadline;
                 if let Some(at) = deadline {
                     self.timers.insert((at, generation), flow);
                 }
             }
-            tcp::Progress::Again => {
-                // SAFETY: `entry` remains live in all non-Closed branches.
-                self.tcp
-                    .get(&flow)
-                    .expect("live TCP entry")
-                    .connection
-                    .wake();
-            }
+            tcp::Progress::Again => entry.connection.wake(),
             tcp::Progress::Blocked(bytes) => {
-                let seq = self.next_blocked_seq();
-                // SAFETY: `entry` remains live in all non-Closed branches.
-                self.tcp.get_mut(&flow).expect("live TCP entry").blocked = seq;
-                self.blocked
-                    .insert(seq, (FlowId::Tcp(flow, generation), bytes));
+                entry.blocked = Some(self.blocked.insert(FlowId::Tcp(flow, generation), bytes));
             }
             tcp::Progress::Closed => {
                 self.remove_tcp(&flow);
             }
         }
-    }
-
-    fn spawn_tcp_handler(&self, flow: FlowKey, stream: tcp::Stream) -> Result<p::WorkGuard> {
-        let session = self.context.scope.child();
-        let tracking = session.track()?;
-        let handler = self.context.handler.clone();
-        let admission_scope = session.clone();
-        session.spawn(async move {
-            handler
-                .tcp(
-                    flow.source,
-                    p::target(flow.destination),
-                    Box::pin(stream),
-                    admission_scope,
-                )
-                .await
-        })?;
-        Ok(tracking)
     }
 
     pub(super) fn handle_tcp(
@@ -131,9 +116,7 @@ impl Worker {
         let Some((flow, repr)) = packet.tcp_with_checksum(verified) else {
             return Ok(false);
         };
-        let owner = self
-            .shared
-            .owner(RouteKey::Flow(u8::from(IpProtocol::Tcp), flow));
+        let owner = self.shared.owner(RouteKey::tcp(flow));
         if owner != self.id {
             self.forward_packet(packet, owner);
             return Ok(false);
@@ -191,7 +174,7 @@ impl Worker {
                     connection,
                     generation,
                     deadline: None,
-                    blocked: 0,
+                    blocked: None,
                     half_open: true,
                     _tracking: None,
                 },

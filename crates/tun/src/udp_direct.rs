@@ -86,7 +86,7 @@ impl Wake for Ready {
     }
 }
 
-pub(crate) struct Direct {
+struct State {
     flow: FlowKey,
     io: p::BoxPacketIo,
     pending: VecDeque<p::Packet>,
@@ -99,6 +99,11 @@ pub(crate) struct Direct {
     ready: Arc<Ready>,
 }
 
+pub(crate) struct Direct {
+    waker: Waker,
+    state: State,
+}
+
 impl Direct {
     pub fn new(mut transfer: Transfer, sender: mpsc::UnboundedSender<FlowId>) -> Self {
         let mut pending = VecDeque::new();
@@ -109,50 +114,94 @@ impl Direct {
             bytes += cost(&packet);
             pending.push_back(packet);
         }
+        let ready = Arc::new(Ready {
+            id: FlowId::Udp(transfer.flow, transfer.generation),
+            sender,
+            queued: AtomicBool::new(false),
+        });
+        let waker = Waker::from(ready.clone());
         let direct = Self {
-            flow: transfer.flow,
-            io: transfer.io,
-            pending,
-            received: Vec::new(),
-            received_offset: 0,
-            bytes,
-            capacity: queue::Capacity::new(queue::INITIAL_BYTES),
-            activity: transfer.activity,
-            done: Some(transfer.done),
-            ready: Arc::new(Ready {
-                id: FlowId::Udp(transfer.flow, transfer.generation),
-                sender,
-                queued: AtomicBool::new(false),
-            }),
+            waker,
+            state: State {
+                flow: transfer.flow,
+                io: transfer.io,
+                pending,
+                received: Vec::new(),
+                received_offset: 0,
+                bytes,
+                capacity: queue::Capacity::new(queue::INITIAL_BYTES),
+                activity: transfer.activity,
+                done: Some(transfer.done),
+                ready,
+            },
         };
         direct.wake();
         direct
     }
 
     pub fn wake(&self) {
-        self.ready.wake_by_ref();
+        self.state.ready.wake_by_ref();
     }
 
     pub fn enqueue(&mut self, packet: p::Packet) -> bool {
         let cost = cost(&packet);
-        if self.bytes != 0 && self.bytes.saturating_add(cost) > self.capacity.target(Instant::now())
+        if self.state.bytes != 0
+            && self.state.bytes.saturating_add(cost) > self.state.capacity.target(Instant::now())
         {
             // A receive batch can exceed this flow's byte allowance. Submit its
             // current prefix before dropping input that a writable socket accepts.
-            let waker = Waker::from(self.ready.clone());
-            self.flush_requests(&mut Context::from_waker(&waker));
-            if self.bytes != 0
-                && self.bytes.saturating_add(cost) > self.capacity.target(Instant::now())
+            self.state
+                .flush_requests(&mut Context::from_waker(&self.waker));
+            if self.state.bytes != 0
+                && self.state.bytes.saturating_add(cost)
+                    > self.state.capacity.target(Instant::now())
             {
                 return false;
             }
         }
-        self.bytes += cost;
-        self.pending.push_back(packet);
+        self.state.bytes += cost;
+        self.state.pending.push_back(packet);
         self.wake();
         true
     }
 
+    /// Retain at most one received batch under output pressure. The worker retries
+    /// on output readiness; this flow's send half and other flows remain runnable.
+    pub fn poll(&mut self, output: &queue::Sender<Transmit>) -> Progress {
+        self.state.ready.queued.store(false, Ordering::Release);
+        let mut cx = Context::from_waker(&self.waker);
+        self.state.flush_requests(&mut cx);
+        match self.state.flush_replies(output) {
+            Progress::Idle => {}
+            blocked => return blocked,
+        }
+        for _ in 0..4 {
+            match self.state.io.poll_recv(&mut cx, &mut self.state.received) {
+                Poll::Ready(Ok(0)) => return Progress::Closed,
+                Poll::Ready(Ok(_)) => {
+                    let progress = self.state.flush_replies(output);
+                    if matches!(progress, Progress::Idle) {
+                        self.wake();
+                    }
+                    return progress;
+                }
+                Poll::Ready(Err(error)) if is_transient_receive_error(&error) => {
+                    tracing::debug!(%error, "transient direct UDP receive error");
+                    continue;
+                }
+                Poll::Ready(Err(error)) => {
+                    tracing::warn!(%error, "direct UDP receive failed");
+                    return Progress::Closed;
+                }
+                Poll::Pending => return Progress::Idle,
+            }
+        }
+        tracing::warn!("repeated transient direct UDP receive errors; closing flow");
+        Progress::Closed
+    }
+}
+
+impl State {
     fn flush_replies(&mut self, output: &queue::Sender<Transmit>) -> Progress {
         let mut completed = false;
         let mut progress = Progress::Idle;
@@ -238,46 +287,18 @@ impl Direct {
                 self.bytes -= bytes;
                 self.capacity.complete(bytes, Instant::now());
                 if !self.pending.is_empty() {
-                    self.wake();
+                    self.ready.wake_by_ref();
                 }
             }
         }
     }
+}
 
-    /// Retain at most one received batch under output pressure. The worker retries
-    /// on output readiness; this flow's send half and other flows remain runnable.
-    pub fn poll(&mut self, output: &queue::Sender<Transmit>) -> Progress {
-        self.ready.queued.store(false, Ordering::Release);
-        let waker = Waker::from(self.ready.clone());
-        let mut cx = Context::from_waker(&waker);
-        self.flush_requests(&mut cx);
-        match self.flush_replies(output) {
-            Progress::Idle => {}
-            blocked => return blocked,
+impl Drop for State {
+    fn drop(&mut self) {
+        if let Some(done) = self.done.take() {
+            let _ = done.send(());
         }
-        for _ in 0..4 {
-            match self.io.poll_recv(&mut cx, &mut self.received) {
-                Poll::Ready(Ok(0)) => return Progress::Closed,
-                Poll::Ready(Ok(_)) => {
-                    let progress = self.flush_replies(output);
-                    if matches!(progress, Progress::Idle) {
-                        self.wake();
-                    }
-                    return progress;
-                }
-                Poll::Ready(Err(error)) if is_transient_receive_error(&error) => {
-                    tracing::debug!(%error, "transient direct UDP receive error");
-                    continue;
-                }
-                Poll::Ready(Err(error)) => {
-                    tracing::warn!(%error, "direct UDP receive failed");
-                    return Progress::Closed;
-                }
-                Poll::Pending => return Progress::Idle,
-            }
-        }
-        tracing::warn!("repeated transient direct UDP receive errors; closing flow");
-        Progress::Closed
     }
 }
 
@@ -300,14 +321,6 @@ pub(crate) enum Progress {
 
 fn cost(packet: &p::Packet) -> usize {
     packet.payload.len() + std::mem::size_of::<p::Packet>()
-}
-
-impl Drop for Direct {
-    fn drop(&mut self) {
-        if let Some(done) = self.done.take() {
-            let _ = done.send(());
-        }
-    }
 }
 
 #[cfg(test)]

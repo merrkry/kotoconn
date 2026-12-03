@@ -20,8 +20,18 @@ pub(crate) fn connection(
     stopping: tokio_util::sync::CancellationToken,
 ) -> TestConnection {
     let (ready, mut runnable) = mpsc::unbounded_channel();
-    let mut conn =
-        Connection::new(flow, Link { mtu, gso: false }, ready, 1, Pool::default()).unwrap();
+    let mut conn = Connection::new(
+        flow,
+        Link {
+            mtu,
+            gso: false,
+            checksum_offload: false,
+        },
+        ready,
+        1,
+        Pool::default(),
+    )
+    .unwrap();
     let (accept_tx, accepted) = oneshot::channel();
     let (packets, mut input) = queue::channel(INITIAL, |packet: &QueuedPacket| packet.bytes.len());
     let driver = Box::pin(async move {

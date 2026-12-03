@@ -1,9 +1,13 @@
 //! Normalize Linux virtio frames before the common IP validation path.
-use crate::{PacketReceive, PacketSend, ReceiveBuffer, Received};
+use crate::{
+    PacketReceive, PacketSend, ReceiveBuffer, Received,
+    packet::{self, IpMeta, TransportProtocol},
+};
 use bytes::Bytes;
-use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
+use smoltcp::wire::{Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
 use std::{
     io::{self, IoSlice},
+    num::NonZeroU16,
     sync::Arc,
     task::{Context, Poll, ready},
 };
@@ -13,6 +17,13 @@ use tun_rs::{
 };
 
 const MAX_IP_PACKET: usize = 65575;
+const VIRTIO_NET_HDR_GSO_ECN: u8 = 0x80;
+
+pub(crate) struct OffloadMetadata {
+    pub checksum_verified: bool,
+    pub udp_segment_size: Option<NonZeroU16>,
+    pub ip: Option<IpMeta>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct Capabilities {
@@ -47,28 +58,30 @@ pub(crate) struct Sender {
     caps: Capabilities,
 }
 
-pub(crate) fn tcp_gso_header(
+pub(crate) fn tcp_offload_header(
     packet: &[u8],
-    segment_size: u16,
+    segment_size: Option<NonZeroU16>,
 ) -> io::Result<[u8; VIRTIO_NET_HDR_LEN]> {
-    let (ip_len, gso_type) = match packet.first().map(|b| b >> 4) {
+    let (ip_len, tcp_gso_type) = match packet.first().map(|b| b >> 4) {
         Some(4) => (usize::from(packet[0] & 15) * 4, VIRTIO_NET_HDR_GSO_TCPV4),
         Some(6) => (40, VIRTIO_NET_HDR_GSO_TCPV6),
-        _ => return Err(invalid("invalid GSO IP version")),
+        _ => return Err(invalid("invalid TCP offload IP version")),
     };
     let payload = packet
         .get(ip_len..)
-        .ok_or_else(|| invalid("short GSO IP header"))?;
-    let tcp = TcpPacket::new_checked(payload).map_err(|_| invalid("invalid GSO TCP header"))?;
-    if segment_size == 0 {
-        return Err(invalid("zero GSO segment size"));
-    }
+        .ok_or_else(|| invalid("short TCP offload IP header"))?;
+    let tcp =
+        TcpPacket::new_checked(payload).map_err(|_| invalid("invalid TCP offload TCP header"))?;
+    let (gso_type, gso_size) = match segment_size {
+        Some(size) => (tcp_gso_type, size.get()),
+        None => (0, 0),
+    };
     let mut bytes = [0; VIRTIO_NET_HDR_LEN];
     VirtioNetHdr {
         flags: 1, // VIRTIO_NET_HDR_F_NEEDS_CSUM
         gso_type,
         hdr_len: (ip_len + usize::from(tcp.header_len())) as u16,
-        gso_size: segment_size,
+        gso_size,
         csum_start: ip_len as u16,
         csum_offset: 16,
     }
@@ -118,18 +131,6 @@ pub(crate) fn queues(
 }
 
 impl PacketReceive for Receiver {
-    fn poll_recv(&mut self, cx: &mut Context<'_>, bytes: &mut [u8]) -> Poll<io::Result<usize>> {
-        let frame = ready!(self.poll_frame(cx, &mut ReceiveBuffer::default()))?;
-        if frame.udp_segment_size.is_some() || frame.checksum_verified {
-            return Poll::Ready(Err(invalid("offloaded frames require poll_frame")));
-        }
-        let Some(out) = bytes.get_mut(..frame.bytes.len()) else {
-            return Poll::Ready(Err(invalid("short packet buffer")));
-        };
-        out.copy_from_slice(&frame.bytes);
-        Poll::Ready(Ok(out.len()))
-    }
-
     fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
@@ -158,7 +159,11 @@ impl PacketReceive for Receiver {
                     }
                 }
             } else {
-                (false, None)
+                OffloadMetadata {
+                    checksum_verified: false,
+                    udp_segment_size: None,
+                    ip: None,
+                }
             };
             let (bytes, allocation_size) = buffer.publish(len);
             return Poll::Ready(Ok(Received {
@@ -168,14 +173,19 @@ impl PacketReceive for Receiver {
                 } else {
                     bytes
                 },
-                checksum_verified: metadata.0,
-                udp_segment_size: metadata.1,
+                checksum_verified: metadata.checksum_verified,
+                udp_segment_size: metadata.udp_segment_size,
+                ip: metadata.ip,
             }));
         }
     }
 }
 
 impl PacketSend for Sender {
+    fn tcp_checksum(&self) -> bool {
+        self.caps.vnet_hdr
+    }
+
     fn tcp_gso(&self) -> bool {
         self.caps.tcp_gso
     }
@@ -217,10 +227,10 @@ impl PacketSend for Sender {
         &mut self,
         header: &[u8],
         payload: &[Bytes],
-        segment_size: u16,
+        segment_size: Option<NonZeroU16>,
     ) -> io::Result<()> {
-        debug_assert!(self.caps.tcp_gso && self.caps.vnet_hdr);
-        let virtio = tcp_gso_header(header, segment_size)?;
+        debug_assert!(self.caps.vnet_hdr && (segment_size.is_none() || self.caps.tcp_gso));
+        let virtio = tcp_offload_header(header, segment_size)?;
         send_vectors(&self.device, Some(&virtio), header, payload).await
     }
 
@@ -319,17 +329,29 @@ fn invalid(message: &str) -> io::Error {
 /// Normalize lengths in place. Linux has already validated or scheduled the
 /// transport checksum; retain that fact instead of computing and verifying it.
 /// Structural validation still runs here and in the common decoder.
-pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<(bool, Option<u16>)> {
+pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<OffloadMetadata> {
     let header = VirtioNetHdr::decode(frame)?;
     let packet = &mut frame[VIRTIO_NET_HDR_LEN..];
     let gso = header.gso_type != 0;
     let verified = header.flags & 3 != 0;
     if !gso && !verified {
-        return Ok((false, None));
+        return Ok(OffloadMetadata {
+            checksum_verified: false,
+            udp_segment_size: None,
+            ip: None,
+        });
     }
-    if gso && (header.gso_size == 0 || !verified) {
-        return Err(invalid("invalid GSO checksum or segment size"));
-    }
+    let gso_size = if gso {
+        if !verified {
+            return Err(invalid("invalid GSO checksum or segment size"));
+        }
+        Some(
+            NonZeroU16::new(header.gso_size)
+                .ok_or_else(|| invalid("invalid GSO checksum or segment size"))?,
+        )
+    } else {
+        None
+    };
     let is_v6 = match packet.first().map(|b| b >> 4) {
         Some(4) => false,
         Some(6) => true,
@@ -362,25 +384,29 @@ pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<(bool, Option<u16>)> {
             Ipv4Packet::new_checked(&*packet).map_err(|_| invalid("short GSO IPv4 header"))?;
         }
     }
-    let (protocol, start) = crate::packet::offload_transport(packet)
-        .ok_or_else(|| invalid("invalid offload IP header or fragmented frame"))?;
-    let expected_offset = match protocol {
-        IpProtocol::Tcp => 16,
-        IpProtocol::Udp => 6,
-        _ => return Err(invalid("unsupported offload transport")),
+    let (protocol, meta) = {
+        let parsed = packet::parse(packet)
+            .filter(|parsed| !parsed.is_fragment())
+            .ok_or_else(|| invalid("invalid offload IP header or fragmented frame"))?;
+        let protocol = parsed
+            .transport()
+            .ok_or_else(|| invalid("unsupported offload transport"))?;
+        (protocol, parsed.meta(packet))
     };
+    let start = meta.payload_offset();
     if (gso || header.flags & 1 != 0)
-        && (usize::from(header.csum_start) != start || header.csum_offset != expected_offset)
+        && (usize::from(header.csum_start) != start
+            || header.csum_offset != protocol.checksum_offset())
     {
         return Err(invalid(
             "offload checksum metadata does not match transport",
         ));
     }
-    if protocol == IpProtocol::Tcp {
+    if protocol == TransportProtocol::Tcp {
         TcpPacket::new_checked(&packet[start..])
             .map_err(|_| invalid("short offload TCP header"))?;
         if gso
-            && header.gso_type
+            && (header.gso_type & !VIRTIO_NET_HDR_GSO_ECN)
                 != if is_v6 {
                     VIRTIO_NET_HDR_GSO_TCPV6
                 } else {
@@ -389,7 +415,11 @@ pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<(bool, Option<u16>)> {
         {
             return Err(invalid("GSO type does not match TCP"));
         }
-        return Ok((true, None));
+        return Ok(OffloadMetadata {
+            checksum_verified: true,
+            udp_segment_size: None,
+            ip: Some(meta),
+        });
     }
     let length =
         u16::try_from(packet.len() - start).map_err(|_| invalid("invalid offload UDP size"))?;
@@ -405,5 +435,9 @@ pub(crate) fn normalize(frame: &mut [u8]) -> io::Result<(bool, Option<u16>)> {
         UdpPacket::new_unchecked(&mut packet[start..]).set_len(length);
     }
     UdpPacket::new_checked(&packet[start..]).map_err(|_| invalid("short offload UDP header"))?;
-    Ok((true, gso.then_some(header.gso_size)))
+    Ok(OffloadMetadata {
+        checksum_verified: true,
+        udp_segment_size: gso_size,
+        ip: Some(meta),
+    })
 }

@@ -99,15 +99,15 @@ fn gso_tcp_preserves_aggregate_bytes_sequence_and_flags_in_both_families() {
         let mut frame = vec![0; tun_rs::VIRTIO_NET_HDR_LEN];
         header.encode(&mut frame).unwrap();
         frame.extend_from_slice(&packet);
-        let (verified, segments) = platform::offload::normalize(&mut frame).unwrap();
+        let meta = platform::offload::normalize(&mut frame).unwrap();
         let packet = decoded(&frame[tun_rs::VIRTIO_NET_HDR_LEN..]);
-        let (actual_flow, tcp) = packet.tcp_with_checksum(verified).unwrap();
+        let (actual_flow, tcp) = packet.tcp_with_checksum(meta.checksum_verified).unwrap();
         assert_eq!(actual_flow, flow(ipv6));
         assert_eq!(tcp.seq_number, TcpSeqNumber(100));
         assert_eq!(tcp.ack_number, Some(TcpSeqNumber(200)));
         assert_eq!(tcp.control, TcpControl::Psh);
         assert_eq!(tcp.payload, payload);
-        assert!(segments.is_none());
+        assert!(meta.udp_segment_size.is_none());
     }
 }
 
@@ -133,11 +133,14 @@ fn gso_udp_preserves_payload_and_segment_size_in_both_families() {
         let mut frame = vec![0; tun_rs::VIRTIO_NET_HDR_LEN];
         header.encode(&mut frame).unwrap();
         frame.extend_from_slice(&packet);
-        let (verified, size) = platform::offload::normalize(&mut frame).unwrap();
+        let meta = platform::offload::normalize(&mut frame).unwrap();
         let packet = decoded(&frame[tun_rs::VIRTIO_NET_HDR_LEN..]);
-        let (actual_flow, actual) = packet.udp_with_checksum(verified).unwrap();
+        let (actual_flow, actual) = packet.udp_with_checksum(meta.checksum_verified).unwrap();
         assert_eq!(actual_flow, flow);
-        assert_eq!(size, Some(segment_size as u16));
+        assert_eq!(
+            meta.udp_segment_size,
+            std::num::NonZeroU16::new(segment_size as u16)
+        );
         assert_eq!(actual, payload);
     }
 }
@@ -195,11 +198,15 @@ fn udp_offload_encodes_a_computed_zero_checksum_as_all_ones() {
             let mut frame = vec![0; tun_rs::VIRTIO_NET_HDR_LEN];
             header.encode(&mut frame).unwrap();
             frame.extend_from_slice(&packet);
-            let (verified, size) = platform::offload::normalize(&mut frame).unwrap();
+            let meta = platform::offload::normalize(&mut frame).unwrap();
             let packet = decoded(&frame[tun_rs::VIRTIO_NET_HDR_LEN..]);
-            let (_, actual) = packet.udp_with_checksum(verified).unwrap();
+            let (_, actual) = packet.udp_with_checksum(meta.checksum_verified).unwrap();
             let parts: Vec<_> = actual
-                .chunks(size.map(usize::from).unwrap_or(actual.len()))
+                .chunks(
+                    meta.udp_segment_size
+                        .map(|s| usize::from(s.get()))
+                        .unwrap_or(actual.len()),
+                )
                 .collect();
             assert_eq!(parts.len(), if gso { 2 } else { 1 });
             for part in parts {
@@ -369,12 +376,7 @@ fn route_and_decode(
         key,
         owner,
         parsed.is_supported_transport(),
-        Received {
-            bytes: bytes::Bytes::copy_from_slice(bytes),
-            allocation_size: bytes.len(),
-            checksum_verified: false,
-            udp_segment_size: None,
-        },
+        Received::new(bytes::Bytes::copy_from_slice(bytes), bytes.len()),
         now,
     )?;
     let mut completed = None;
@@ -880,7 +882,9 @@ impl transmit::Transmit {
                 }
                 out
             }
-            Self::Datagrams { .. } | Self::TcpGso { .. } => panic!("expected ordinary TCP packet"),
+            Self::Datagrams { .. } | Self::TcpOffload { .. } => {
+                panic!("expected ordinary TCP packet")
+            }
         }
     }
 }
@@ -1173,9 +1177,12 @@ fn offload_normalize_accepts_zeroed_gso_lengths() {
     }
     .encode(&mut frame[..tun_rs::VIRTIO_NET_HDR_LEN])
     .unwrap();
-    let (verified, segment_size) = platform::offload::normalize(&mut frame).unwrap();
-    assert!(verified);
-    assert_eq!(segment_size, Some(size as u16));
+    let meta = platform::offload::normalize(&mut frame).unwrap();
+    assert!(meta.checksum_verified);
+    assert_eq!(
+        meta.udp_segment_size,
+        std::num::NonZeroU16::new(size as u16)
+    );
 }
 
 #[test]
@@ -1236,12 +1243,7 @@ fn reassembly_drops_malformed_ipv4_without_poisoning_and_detects_icmpv6_conflict
                 key6,
                 None,
                 parsed_icmp6.is_supported_transport(),
-                Received {
-                    bytes: icmp6.clone().into(),
-                    allocation_size: icmp6.len(),
-                    checksum_verified: false,
-                    udp_segment_size: None,
-                },
+                Received::new(icmp6.clone().into(), icmp6.len()),
                 now,
             )
             .is_none()
@@ -1255,12 +1257,7 @@ fn reassembly_drops_malformed_ipv4_without_poisoning_and_detects_icmpv6_conflict
             key6,
             Some(0),
             parsed0.is_supported_transport(),
-            Received {
-                bytes: frames6[0].clone(),
-                allocation_size: frames6[0].len(),
-                checksum_verified: false,
-                udp_segment_size: None,
-            },
+            Received::new(frames6[0].clone(), frames6[0].len()),
             now,
         )
         .unwrap();
@@ -1270,12 +1267,7 @@ fn reassembly_drops_malformed_ipv4_without_poisoning_and_detects_icmpv6_conflict
             key6,
             None,
             parsed_icmp6.is_supported_transport(),
-            Received {
-                bytes: icmp6.into(),
-                allocation_size: frames6[1].len(),
-                checksum_verified: false,
-                udp_segment_size: None,
-            },
+            Received::new(icmp6.into(), frames6[1].len()),
             now,
         )
         .unwrap();
@@ -1300,12 +1292,7 @@ fn reassembly_drops_malformed_ipv4_without_poisoning_and_detects_icmpv6_conflict
                 key6,
                 None,
                 parsed1.is_supported_transport(),
-                Received {
-                    bytes: frames6[1].clone(),
-                    allocation_size: frames6[1].len(),
-                    checksum_verified: false,
-                    udp_segment_size: None,
-                },
+                Received::new(frames6[1].clone(), frames6[1].len()),
                 now,
             )
             .is_none()
@@ -1417,19 +1404,7 @@ fn bounded_reassembly_admission_caps_active_assemblies_and_orphan_fragments() {
         key = Some(k);
         assert!(
             routes
-                .route(
-                    0,
-                    k,
-                    None,
-                    true,
-                    Received {
-                        bytes: frag.into(),
-                        allocation_size: 256,
-                        checksum_verified: false,
-                        udp_segment_size: None,
-                    },
-                    now,
-                )
+                .route(0, k, None, true, Received::new(frag.into(), 256), now,)
                 .is_none()
         );
     }
@@ -1440,12 +1415,7 @@ fn bounded_reassembly_admission_caps_active_assemblies_and_orphan_fragments() {
             key.unwrap(),
             Some(0),
             true,
-            Received {
-                bytes: first.into(),
-                allocation_size: 256,
-                checksum_verified: false,
-                udp_segment_size: None,
-            },
+            Received::new(first.into(), 256),
             now,
         )
         .unwrap();
@@ -1657,6 +1627,133 @@ async fn direct_takeover_after_reset_returns_error_without_hanging() {
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         assert!(uploaded.lock().unwrap().is_empty());
+    })
+    .await
+    .unwrap();
+}
+
+struct StoppedReadingPeer {
+    outgoing: Vec<u8>,
+}
+
+impl tokio::io::AsyncRead for StoppedReadingPeer {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        out: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        if !self.outgoing.is_empty() {
+            let n = out.remaining().min(self.outgoing.len());
+            out.put_slice(&self.outgoing.drain(..n).collect::<Vec<_>>());
+        }
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl tokio::io::AsyncWrite for StoppedReadingPeer {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+        _: &[u8],
+    ) -> std::task::Poll<io::Result<usize>> {
+        std::task::Poll::Ready(Err(kotoconn_protocol::PeerStoppedReading::error()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+impl kotoconn_protocol::Stream for StoppedReadingPeer {
+    fn poll_direct(
+        self: std::pin::Pin<&mut Self>,
+        _: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<io::Result<bool>> {
+        std::task::Poll::Ready(Ok(true))
+    }
+}
+
+#[tokio::test]
+async fn direct_takeover_drains_upload_after_peer_stops_reading_and_delivers_reply() {
+    use kotoconn_protocol::Stream as _;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut stream, packets, mut replies, driver, server_seq) = accepted(false).await;
+        let rx = stream.rx_counters();
+
+        // Client uploads a first chunk before handoff; peer stops reading and replies.
+        packets
+            .send(segment(
+                flow(false),
+                101,
+                Some(server_seq),
+                TcpControl::None,
+                b"early-upload",
+            ))
+            .await
+            .unwrap();
+        let mut peer: Option<kotoconn_protocol::BoxStream> = Some(Box::pin(StoppedReadingPeer {
+            outgoing: b"early-reply".to_vec(),
+        }));
+        let completion = std::pin::Pin::new(&mut stream)
+            .take_over(&mut peer, &mut bytes::Bytes::new())
+            .expect("direct takeover accepted");
+
+        // Client continues uploading and closes after the reply arrives.
+        let mut downloaded = Vec::new();
+        let client_seq = 101 + b"early-upload".len() as i32;
+        let mut server_ack = server_seq;
+        while let Some(reply) = replies.recv().await {
+            let transmit::Transmit::Packet(bytes) = reply else {
+                panic!("expected TCP packet");
+            };
+            let decoded = decoded(&bytes);
+            let (_, repr) = decoded.tcp().unwrap();
+            assert_ne!(repr.control, TcpControl::Rst);
+            downloaded.extend_from_slice(repr.payload);
+            let fin = repr.control == TcpControl::Fin;
+            let end = repr.seq_number + repr.payload.len() + usize::from(fin);
+            if end != TcpSeqNumber(server_ack) {
+                server_ack = end.0;
+                packets
+                    .send(segment(
+                        flow(false),
+                        client_seq,
+                        Some(server_ack),
+                        TcpControl::None,
+                        &[],
+                    ))
+                    .await
+                    .unwrap();
+            }
+            if fin {
+                packets
+                    .send(segment(
+                        flow(false),
+                        client_seq,
+                        Some(server_ack),
+                        TcpControl::Fin,
+                        b"trailing-upload",
+                    ))
+                    .await
+                    .unwrap();
+                break;
+            }
+        }
+        assert_eq!(downloaded, b"early-reply");
+        assert_eq!(completion.await.unwrap(), (0, b"early-reply".len() as u64));
+        assert_eq!(rx.outstanding.load(std::sync::atomic::Ordering::Acquire), 0);
+        driver.abort();
+        let _ = driver.await;
     })
     .await
     .unwrap();

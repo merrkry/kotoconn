@@ -10,37 +10,23 @@ use kotoconn_protocol::{ServerContext, queue};
 use std::{
     future::poll_fn,
     io,
+    num::NonZeroU16,
     sync::Arc,
-    task::{Context, Poll, ready},
+    task::{Context, Poll},
 };
 use tokio::{sync::mpsc, task::JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument;
 
-/// A queue has one receive owner. Implementations preserve packet boundaries,
-/// register the supplied waker on Pending, and return at most bytes.len() bytes.
+/// A queue has one receive owner. Implementations preserve packet boundaries
+/// and register the supplied waker on Pending.
 pub trait PacketReceive: Send {
-    fn poll_recv(&mut self, cx: &mut Context<'_>, bytes: &mut [u8]) -> Poll<io::Result<usize>>;
-
-    /// Transfer a frame's backing storage. The default supports ordinary packet
-    /// readers; device implementations can preserve offload metadata as well.
+    /// Transfer a frame's backing storage, preserving offload metadata when available.
     fn poll_frame(
         &mut self,
         cx: &mut Context<'_>,
         buffer: &mut ReceiveBuffer,
-    ) -> Poll<io::Result<Received>> {
-        let lease = buffer
-            .lease
-            .get_or_insert_with(|| buffer.pool.acquire(65575));
-        let len = ready!(self.poll_recv(cx, lease.as_mut()))?;
-        let (bytes, allocation_size) = buffer.publish(len);
-        Poll::Ready(Ok(Received {
-            bytes,
-            allocation_size,
-            checksum_verified: false,
-            udp_segment_size: None,
-        }))
-    }
+    ) -> Poll<io::Result<Received>>;
 }
 
 #[derive(Default)]
@@ -50,8 +36,16 @@ pub struct ReceiveBuffer {
 }
 
 impl ReceiveBuffer {
+    pub(crate) fn with_pool(pool: crate::pool::Pool) -> Self {
+        Self { pool, lease: None }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.lease = None;
+    }
+
     pub(crate) fn publish(&mut self, len: usize) -> (Bytes, usize) {
-        // SAFETY: Both receive paths install a lease with get_or_insert_with,
+        // SAFETY: Receive paths install a lease with get_or_insert_with,
         // receive into it, and publish only after that receive completed. The
         // receive initialized this prefix.
         let lease = self.lease.take().expect("receive lease");
@@ -61,10 +55,9 @@ impl ReceiveBuffer {
         // Non-GSO MTU leases require filling over half the backing power-of-two
         // pool class so mid-size packets do not inflate downstream queue memory
         // beyond ~2x their payload length.
-        let lease_len = lease.as_ref().len();
-        let allocation_size = lease_len.max(256).next_power_of_two();
-        let compact = if lease_len >= 65575 {
-            len < lease_len / 4
+        let allocation_size = lease.as_ref().len().max(256).next_power_of_two();
+        let compact = if allocation_size > 65536 {
+            len < allocation_size / 4
         } else {
             len <= allocation_size / 2
         };
@@ -87,12 +80,31 @@ pub struct Received {
     pub allocation_size: usize,
     pub checksum_verified: bool,
     /// UDP L4 segmentation, never IP fragmentation. Each slice is one datagram.
-    pub udp_segment_size: Option<u16>,
+    pub udp_segment_size: Option<NonZeroU16>,
+    pub(crate) ip: Option<crate::packet::IpMeta>,
+}
+
+impl Received {
+    pub fn new(bytes: Bytes, allocation_size: usize) -> Self {
+        Self {
+            bytes,
+            allocation_size,
+            checksum_verified: false,
+            udp_segment_size: None,
+            ip: None,
+        }
+    }
 }
 
 /// A queue has one transmit owner, independent of its receive owner.
 pub trait PacketSend: Send {
     fn poll_send(&mut self, cx: &mut Context<'_>, bytes: &[u8]) -> Poll<io::Result<usize>>;
+
+    /// Whether this writer accepts TCP packets with partial checksums
+    /// (pseudo-header sum in the TCP checksum field).
+    fn tcp_checksum(&self) -> bool {
+        false
+    }
 
     /// Whether this writer accepts TCP aggregates with partial checksums.
     fn tcp_gso(&self) -> bool {
@@ -114,13 +126,14 @@ pub trait PacketSend: Send {
         async { Err(io::ErrorKind::Unsupported.into()) }
     }
 
-    /// Header and payload vectors belong to a single GSO frame.
-    /// Only called when `tcp_gso` returned true.
+    /// Write one TCP packet with partial checksum offload, optionally segmented
+    /// by the device when `segment_size` is `Some`.
+    /// Only called when `tcp_checksum` (or `tcp_gso` for segmented frames) returned true.
     fn send_tcp_segments(
         &mut self,
         _header: &[u8],
         _payload: &[Bytes],
-        _segment_size: u16,
+        _segment_size: Option<NonZeroU16>,
     ) -> impl Future<Output = io::Result<()>> + Send {
         async { Err(io::ErrorKind::Unsupported.into()) }
     }
@@ -223,6 +236,10 @@ where
         (1280..=65535).contains(&mtu),
         "TUN MTU must be between 1280 and 65535"
     );
+    ensure!(
+        !context.udp_idle_timeout.is_zero(),
+        "UDP idle timeout must be positive"
+    );
     ensure!(!queues.is_empty(), "TUN needs at least one queue");
     // Local failure cancels this endpoint's connections, without closing other inbounds.
     context.scope = context.scope.child();
@@ -256,6 +273,7 @@ where
         let work = async move {
             let (read, write) = open().with_context(|| format!("open TUN queue {id}"))?;
             let gso = write.tcp_gso();
+            let checksum_offload = write.tcp_checksum() || gso;
             // RX and TX progress independently, but share one queue's task and wakeup.
             // Other queues run in parallel; a pending writer does not stop this receiver.
             tokio::try_join!(
@@ -265,7 +283,11 @@ where
                         read,
                         inbox,
                         state,
-                        crate::tcp::Link { mtu, gso },
+                        crate::tcp::Link {
+                            mtu,
+                            gso,
+                            checksum_offload,
+                        },
                         context,
                         output,
                     )
@@ -381,7 +403,7 @@ async fn transmit<W: PacketSend>(
                     sent_bytes +=
                         packet.len() as u64 + payload.iter().map(|p| p.len() as u64).sum::<u64>();
                 }
-                Transmit::TcpGso {
+                Transmit::TcpOffload {
                     packet,
                     payload,
                     segment_size,
@@ -555,5 +577,28 @@ mod tests {
                 [vec![], vec![7; 2500], vec![3; 17], vec![9; 2500]]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_rejects_zero_udp_idle_timeout() {
+        struct PendingRecv;
+        impl PacketReceive for PendingRecv {
+            fn poll_frame(
+                &mut self,
+                _: &mut Context<'_>,
+                _: &mut ReceiveBuffer,
+            ) -> Poll<io::Result<Received>> {
+                Poll::Pending
+            }
+        }
+
+        let (tx, _rx) = mpsc::channel(1);
+        let mut context = crate::parallel_tests::context();
+        context.udp_idle_timeout = std::time::Duration::ZERO;
+        assert!(
+            run(vec![(PendingRecv, Sink(tx))], 1500, context)
+                .await
+                .is_err()
+        );
     }
 }

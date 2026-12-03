@@ -1,4 +1,4 @@
-use crate::{PacketReceive, PacketSend, packet, run, udp};
+use crate::{PacketReceive, PacketSend, ReceiveBuffer, Received, packet, run, udp};
 use anyhow::{Result, bail};
 use futures_util::future::BoxFuture;
 use kotoconn_protocol::{self as p, Scope, ServerContext};
@@ -17,12 +17,16 @@ struct Receiver {
 }
 
 impl PacketReceive for Receiver {
-    fn poll_recv(&mut self, cx: &mut Context<'_>, bytes: &mut [u8]) -> Poll<io::Result<usize>> {
+    fn poll_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+        _: &mut ReceiveBuffer,
+    ) -> Poll<io::Result<Received>> {
         let Some(packet) = ready!(self.packets.poll_recv(cx)) else {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         };
-        bytes[..packet.len()].copy_from_slice(&packet);
-        Poll::Ready(Ok(packet.len()))
+        let len = packet.len();
+        Poll::Ready(Ok(Received::new(packet.into(), len)))
     }
 }
 

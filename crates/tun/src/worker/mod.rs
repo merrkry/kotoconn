@@ -5,14 +5,15 @@ mod udp;
 
 use crate::{
     PacketReceive,
-    packet::{self, Decoder, FlowId, FlowKey, Packet, ReassemblyLimits, RouteKey},
+    packet::{
+        self, Decoder, FlowId, FlowKey, Packet, ReassemblyLimits, RouteKey, TransportProtocol,
+    },
     tcp as tun_tcp,
     transmit::Transmit,
 };
 use ahash::{AHashMap as HashMap, RandomState};
 use anyhow::Result;
 use kotoconn_protocol::{ServerContext, queue};
-use smoltcp::wire::IpProtocol;
 use std::{collections::BTreeMap, future::poll_fn, sync::Arc};
 use tcp::TcpEntry;
 use tokio::{sync::mpsc, time::Instant};
@@ -106,6 +107,73 @@ impl Drop for Statistics {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct BlockedToken {
+    seq: u64,
+    bytes: usize,
+}
+
+#[derive(Default)]
+pub(super) struct BlockedQueue {
+    by_seq: BTreeMap<u64, (FlowId, usize)>,
+    by_size: BTreeMap<(usize, u64), FlowId>,
+    next_seq: u64,
+}
+
+impl BlockedQueue {
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.by_seq.len()
+    }
+
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.by_seq.is_empty()
+    }
+
+    pub fn insert(&mut self, id: FlowId, bytes: usize) -> BlockedToken {
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        let seq = self.next_seq;
+        self.by_seq.insert(seq, (id, bytes));
+        self.by_size.insert((bytes, seq), id);
+        BlockedToken { seq, bytes }
+    }
+
+    pub fn remove(&mut self, token: Option<BlockedToken>) {
+        if let Some(BlockedToken { seq, bytes }) = token {
+            self.by_seq.remove(&seq);
+            self.by_size.remove(&(bytes, seq));
+        }
+    }
+
+    /// Smallest pending reservation across all blocked flows so a large GSO
+    /// frame never stalls smaller blocked flows behind it.
+    pub fn min_bytes(&self) -> Option<usize> {
+        self.by_size.first_key_value().map(|(&(bytes, _), _)| bytes)
+    }
+
+    /// Pop the oldest blocked flow when `output` can admit it, otherwise pop
+    /// the smallest blocked flow so smaller reservations bypass a stalled head.
+    pub fn pop_ready(&mut self, output: &queue::Sender<Transmit>) -> Option<FlowId> {
+        let (&head_seq, &(head_id, head_bytes)) = self.by_seq.first_key_value()?;
+        // SAFETY: `by_seq` and `by_size` always contain the exact same entries.
+        let (&(min_bytes, min_seq), &min_id) = self
+            .by_size
+            .first_key_value()
+            .expect("blocked size index out of sync");
+        if head_seq == min_seq || head_bytes == min_bytes || output.try_reserve(head_bytes).is_ok()
+        {
+            self.by_seq.remove(&head_seq);
+            self.by_size.remove(&(head_bytes, head_seq));
+            Some(head_id)
+        } else {
+            self.by_seq.remove(&min_seq);
+            self.by_size.remove(&(min_bytes, min_seq));
+            Some(min_id)
+        }
+    }
+}
+
 struct Worker {
     id: usize,
     link: tun_tcp::Link,
@@ -120,8 +188,7 @@ struct Worker {
     ready: mpsc::UnboundedSender<FlowId>,
     transfers: mpsc::UnboundedSender<crate::udp_direct::Transfer>,
     timers: BTreeMap<(Instant, u64), FlowKey>,
-    blocked: BTreeMap<u64, (FlowId, usize)>,
-    blocked_seq: u64,
+    blocked: BlockedQueue,
     pool: crate::pool::Pool,
     arena: crate::storage::PacketArena,
     generation: u64,
@@ -145,23 +212,8 @@ impl Worker {
         self.generation
     }
 
-    fn next_blocked_seq(&mut self) -> u64 {
-        self.blocked_seq = self.blocked_seq.wrapping_add(1).max(1);
-        self.blocked_seq
-    }
-
-    fn clear_blocked(&mut self, seq: u64) {
-        if seq != 0 {
-            self.blocked.remove(&seq);
-        }
-    }
-
-    fn next_blocked(&self) -> Option<(FlowId, usize)> {
-        self.blocked.first_key_value().map(|(_, &entry)| entry)
-    }
-
     fn pop_blocked(&mut self) -> Option<FlowId> {
-        let (_, (id, _)) = self.blocked.pop_first()?;
+        let id = self.blocked.pop_ready(&self.output)?;
         match id {
             FlowId::Tcp(flow, generation) => {
                 if let Some(entry) = self
@@ -169,7 +221,7 @@ impl Worker {
                     .get_mut(&flow)
                     .filter(|e| e.generation == generation)
                 {
-                    entry.blocked = 0;
+                    entry.blocked = None;
                 }
             }
             FlowId::Udp(flow, generation) => {
@@ -178,7 +230,7 @@ impl Worker {
                     .get_mut(&flow)
                     .filter(|e| e.generation == generation)
                 {
-                    entry.blocked = 0;
+                    entry.blocked = None;
                 }
             }
         }
@@ -188,9 +240,7 @@ impl Worker {
     fn begin_stopping(&mut self) {
         self.stopping = true;
         for (_, entry) in self.udp.drain() {
-            if entry.blocked != 0 {
-                self.blocked.remove(&entry.blocked);
-            }
+            self.blocked.remove(entry.blocked);
         }
         for entry in self.tcp.values() {
             entry.connection.wake();
@@ -213,7 +263,8 @@ impl Worker {
     ) -> Result<()> {
         match forwarded.packet {
             ForwardedPacket::Frame(frame) => {
-                if let Some(packet) = decoder.decode(&frame.bytes, now) {
+                if let Some(packet) = decoder.decode_received(&frame.bytes, frame.ip.as_ref(), now)
+                {
                     self.packet(packet, Some(&frame), now)?;
                 }
             }
@@ -223,13 +274,26 @@ impl Worker {
         Ok(())
     }
 
-    fn frame(&mut self, frame: crate::Received, decoder: &mut Decoder, now: Instant) -> Result<()> {
-        let bytes = &frame.bytes;
+    fn frame(
+        &mut self,
+        mut frame: crate::Received,
+        decoder: &mut Decoder,
+        now: Instant,
+    ) -> Result<()> {
         self.stats.received_packets += 1;
-        self.stats.received_bytes += bytes.len() as u64;
-        let Some(parsed) = packet::parse(bytes) else {
-            return Ok(());
-        };
+        self.stats.received_bytes += frame.bytes.len() as u64;
+        if frame.ip.is_none() {
+            let Some(parsed) = packet::parse(&frame.bytes) else {
+                return Ok(());
+            };
+            frame.ip = Some(parsed.meta(&frame.bytes));
+        }
+        // SAFETY: `frame.ip` was either already present or installed above.
+        let parsed = frame
+            .ip
+            .as_ref()
+            .expect("parsed IP meta")
+            .bind(&frame.bytes);
         let Some(key) = parsed.route() else {
             return Ok(());
         };
@@ -295,7 +359,8 @@ impl Worker {
         decoder: &mut Decoder,
         now: Instant,
     ) -> Result<()> {
-        let packet = decoder.decode_fragment(&frame.bytes, now, binding);
+        let packet =
+            decoder.decode_fragment_with_meta(&frame.bytes, frame.ip.as_ref(), now, binding);
         self.shared.fragments.settle(binding, decoder, now);
         if let Some(packet) = packet {
             self.packet(packet, None, now)?;
@@ -340,9 +405,11 @@ impl Worker {
     ) -> Result<()> {
         let verified =
             frame.is_some_and(|frame| frame.checksum_verified) && packet.owned_bytes().is_none();
-        let processed = match packet.ip.next_header() {
-            IpProtocol::Tcp => self.handle_tcp(packet, frame, verified, now)?,
-            IpProtocol::Udp if !self.stopping => self.handle_udp(packet, frame, verified)?,
+        let processed = match packet.transport() {
+            Some(TransportProtocol::Tcp) => self.handle_tcp(packet, frame, verified, now)?,
+            Some(TransportProtocol::Udp) if !self.stopping => {
+                self.handle_udp(packet, frame, verified)?
+            }
             _ => true,
         };
         if processed {
@@ -370,7 +437,9 @@ pub(crate) async fn dispatch<R: PacketReceive>(
     let mut pressure = shared.reassembly.pressure();
     let (ready, mut runnable) = mpsc::unbounded_channel();
     let (transfers, mut transfer_events) = mpsc::unbounded_channel();
-    let pool = crate::pool::Pool::default();
+    // Share the worker thread's pool across Worker, PacketArena, ReceiveBuffer,
+    // and direct takeover ChunkBuffers so recycling and shutdown trimming unify.
+    let pool = crate::pool::Pool::shared();
     let limits = shared.limits;
     let mut worker = Worker {
         id,
@@ -386,10 +455,9 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         ready,
         transfers,
         timers: BTreeMap::new(),
-        blocked: BTreeMap::new(),
-        blocked_seq: 0,
+        blocked: BlockedQueue::default(),
         pool: pool.clone(),
-        arena: crate::storage::PacketArena::with_pool(pool),
+        arena: crate::storage::PacketArena::with_pool(pool.clone()),
         generation: 0,
         stopping: false,
         stats: Statistics {
@@ -403,7 +471,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
         },
     };
     let mut decoder = Decoder::new(shared.reassembly.clone());
-    let mut buffer = crate::ReceiveBuffer::default();
+    let mut buffer = crate::ReceiveBuffer::with_pool(pool);
     let mut turns = 0;
     let mut reported_drained = false;
 
@@ -438,7 +506,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 tcp_sleep.as_mut().reset(at);
             }
         }
-        let blocked = worker.next_blocked();
+        let blocked = worker.blocked.min_bytes();
         let event = tokio::select! {
             _ = shared.stop.cancelled() => return Ok(()),
             Ok(()) = pressure.changed() => {
@@ -454,6 +522,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 continue;
             },
             _ = worker.context.stopping.cancelled(), if !worker.stopping => {
+                buffer.clear();
                 worker.begin_stopping();
                 continue;
             },
@@ -507,7 +576,7 @@ pub(crate) async fn dispatch<R: PacketReceive>(
                 }
                 continue;
             },
-            permit = writable.reserve(blocked.map_or(0, |(_, bytes)| bytes)), if blocked.is_some() => {
+            permit = writable.reserve(blocked.unwrap_or(0)), if blocked.is_some() => {
                 drop(permit?);
                 if let Some(id) = worker.pop_blocked() {
                     worker.drive(id, Instant::now());

@@ -1,4 +1,6 @@
-use super::{FlowLimits, Shared, Statistics, Worker, tcp::TcpEntry, udp::udp_replies};
+use super::{
+    BlockedQueue, FlowLimits, Shared, Statistics, Worker, tcp::TcpEntry, udp::udp_replies,
+};
 use crate::{
     packet::{Decoder, FlowId, FlowKey, ReassemblyLimits},
     tcp,
@@ -72,6 +74,7 @@ fn test_worker(
     let link = tcp::Link {
         mtu: 1280,
         gso: false,
+        checksum_offload: false,
     };
     let shared = Arc::new(Shared {
         drained,
@@ -96,8 +99,7 @@ fn test_worker(
         ready,
         transfers: mpsc::unbounded_channel().0,
         timers: BTreeMap::new(),
-        blocked: BTreeMap::new(),
-        blocked_seq: 0,
+        blocked: BlockedQueue::default(),
         pool: pool.clone(),
         arena: crate::storage::PacketArena::with_pool(pool),
         generation: 0,
@@ -133,12 +135,8 @@ fn tcp_flow(port: u16) -> FlowKey {
 }
 
 fn feed_raw(worker: &mut Worker, decoder: &mut Decoder, bytes: Vec<u8>, now: Instant) {
-    let frame = crate::Received {
-        allocation_size: bytes.len(),
-        bytes: Bytes::from(bytes),
-        checksum_verified: false,
-        udp_segment_size: None,
-    };
+    let len = bytes.len();
+    let frame = crate::Received::new(Bytes::from(bytes), len);
     worker.frame(frame, decoder, now).unwrap();
 }
 
@@ -236,7 +234,7 @@ async fn cancelling_a_blocked_handshake_replaces_its_wait_and_releases_it_on_clo
             connection,
             generation: 1,
             deadline: None,
-            blocked: 0,
+            blocked: None,
             half_open: true,
             _tracking: None,
         },
@@ -244,7 +242,7 @@ async fn cancelling_a_blocked_handshake_replaces_its_wait_and_releases_it_on_clo
 
     let now = Instant::now();
     worker.drive(FlowId::Tcp(flow, 1), now);
-    let syn_cost = worker.next_blocked().unwrap().1;
+    let syn_cost = worker.blocked.min_bytes().unwrap();
     assert_eq!(worker.blocked.len(), 1);
 
     // Cancellation supersedes the pending SYN-ACK with a smaller reset.
@@ -252,7 +250,7 @@ async fn cancelling_a_blocked_handshake_replaces_its_wait_and_releases_it_on_clo
     worker.tcp.get(&flow).unwrap().connection.abort();
     worker.drive(FlowId::Tcp(flow, 1), now);
     assert_eq!(worker.blocked.len(), 1);
-    assert!(worker.next_blocked().unwrap().1 < syn_cost);
+    assert!(worker.blocked.min_bytes().unwrap() < syn_cost);
 
     packets.try_recv().unwrap();
     worker.drive(FlowId::Tcp(flow, 1), now);
@@ -519,4 +517,55 @@ async fn stopping_aborts_half_open_tcp_without_spawning_handler() {
     };
     assert_eq!(decoded(&rst).tcp().unwrap().1.control, TcpControl::Rst);
     assert_eq!(Instant::now(), now);
+}
+
+#[tokio::test(start_paused = true)]
+async fn udp_scope_close_does_not_fail_worker_or_insert_flow() {
+    let context = crate::parallel_tests::context();
+    let (mut worker, _packets, _runnable) =
+        test_worker(context.clone(), FlowLimits::for_workers(1), 128 * 1024);
+    context.scope.close();
+    let mut decoder = Decoder::default();
+    let pkt = udp::Encoder::new(1280)
+        .encode(
+            "192.0.2.2:5001".parse().unwrap(),
+            "198.51.100.1:53".parse().unwrap(),
+            b"ping",
+        )
+        .unwrap()
+        .remove(0);
+    let len = pkt.len();
+    worker
+        .frame(crate::Received::new(pkt, len), &mut decoder, Instant::now())
+        .expect("closed scope must not fail the TUN worker");
+    assert!(worker.udp.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn blocked_queue_does_not_stall_small_flow_behind_large_reservation() {
+    let (output, mut packets) = queue::channel(1024, Transmit::size);
+    // Occupy 768 bytes of the 1024-byte queue so 120 bytes fit, but 65536 bytes do not.
+    output
+        .try_reserve(700)
+        .unwrap()
+        .send(Transmit::Packet(Bytes::from(vec![0; 350])));
+    let mut blocked = BlockedQueue::default();
+    let large = FlowId::Tcp(tcp_flow(6001), 1);
+    let small = FlowId::Tcp(tcp_flow(6002), 2);
+    blocked.insert(large, 65536);
+    blocked.insert(small, 120);
+
+    // Wait threshold must be the smaller reservation, not the large GSO head.
+    assert_eq!(blocked.min_bytes(), Some(120));
+    // While only small capacity is available, the smaller flow bypasses the large head.
+    assert_eq!(blocked.pop_ready(&output), Some(small));
+    assert_eq!(blocked.min_bytes(), Some(65536));
+
+    // Once the queue drains completely, FIFO order resumes and the large head runs.
+    packets.try_recv().unwrap();
+    let second_small = FlowId::Tcp(tcp_flow(6003), 3);
+    blocked.insert(second_small, 120);
+    assert_eq!(blocked.pop_ready(&output), Some(large));
+    assert_eq!(blocked.pop_ready(&output), Some(second_small));
+    assert!(blocked.is_empty());
 }

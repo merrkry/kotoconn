@@ -1,4 +1,6 @@
-use super::{Fragment, FragmentKey, Packet, complete_transport_header, parse};
+use super::{
+    Fragment, FragmentKey, IpMeta, Packet, TransportProtocol, complete_transport_header, parse,
+};
 use crate::reassembly::{Lease, Limits};
 use ahash::AHashMap as HashMap;
 use bytes::Bytes;
@@ -71,6 +73,14 @@ impl Decoder {
         }
     }
 
+    fn remove_assembly(&mut self, key: &FragmentKey) -> Option<Assembly> {
+        let assembly = self.fragments.remove(key)?;
+        if self.fragments.is_empty() {
+            self.next_expiry = None;
+        }
+        Some(assembly)
+    }
+
     /// Reclaim one incomplete datagram under shared pressure. Rejected IPv6
     /// identities live in `fragments::Routes`, outside this table, so pressure
     /// reclamation never bypasses RFC 5722.
@@ -80,7 +90,7 @@ impl Decoder {
             .iter()
             .min_by_key(|(_, assembly)| assembly.expires)
             .map(|(key, _)| *key)?;
-        self.fragments.remove(&key)?.binding
+        self.remove_assembly(&key)?.binding
     }
 
     pub fn expire(&mut self, now: Instant) {
@@ -92,13 +102,38 @@ impl Decoder {
         }
     }
 
+    #[cfg(test)]
     pub fn decode<'a>(&mut self, data: &'a [u8], now: Instant) -> Option<Packet<'a>> {
         parse(data)?.decode(self, now)
     }
 
+    pub fn decode_received<'a>(
+        &mut self,
+        data: &'a [u8],
+        ip: Option<&IpMeta>,
+        now: Instant,
+    ) -> Option<Packet<'a>> {
+        let parsed = match ip {
+            Some(meta) => meta.bind(data),
+            None => parse(data)?,
+        };
+        parsed.decode(self, now)
+    }
+
+    #[cfg(test)]
     pub fn decode_fragment<'a>(
         &mut self,
         data: &'a [u8],
+        now: Instant,
+        binding: &Arc<crate::fragments::Binding>,
+    ) -> Option<Packet<'a>> {
+        self.decode_fragment_with_meta(data, None, now, binding)
+    }
+
+    pub fn decode_fragment_with_meta<'a>(
+        &mut self,
+        data: &'a [u8],
+        ip: Option<&IpMeta>,
         now: Instant,
         binding: &Arc<crate::fragments::Binding>,
     ) -> Option<Packet<'a>> {
@@ -109,14 +144,17 @@ impl Decoder {
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, binding))
             }) {
-                self.fragments.remove(&binding.key);
+                self.remove_assembly(&binding.key);
             }
             return None;
         }
         if !binding.active(now) {
             return None;
         }
-        let parsed = parse(data)?;
+        let parsed = match ip {
+            Some(meta) => meta.bind(data),
+            None => parse(data)?,
+        };
         debug_assert_eq!(parsed.fragment_key(), Some(binding.key));
         if self.fragments.get(&binding.key).is_some_and(|assembly| {
             assembly
@@ -125,7 +163,7 @@ impl Decoder {
                 .is_none_or(|old| !Arc::ptr_eq(old, binding))
         }) {
             // A reused ID must not inherit an expired or completed assembly.
-            self.fragments.remove(&binding.key);
+            self.remove_assembly(&binding.key);
         }
         parsed.decode_with(self, now, Some(binding))
     }
@@ -140,7 +178,7 @@ impl Decoder {
     }
 
     fn reject_ipv6(&mut self, key: FragmentKey, binding: Option<&Arc<crate::fragments::Binding>>) {
-        self.fragments.remove(&key);
+        self.remove_assembly(&key);
         if let Some(binding) = binding {
             binding.reject();
         }
@@ -155,12 +193,9 @@ impl Decoder {
         now: Instant,
         binding: Option<&Arc<crate::fragments::Binding>>,
     ) -> Option<Bytes> {
-        let Fragment {
-            offset,
-            more,
-            prefix_len,
-            ..
-        } = fragment;
+        let offset = usize::from(fragment.offset);
+        let more = fragment.more;
+        let prefix_len = usize::from(fragment.prefix_len);
         // SAFETY: Parsing validates the IP length and derives the byte offset
         // from the fragment header's 13-bit field for either address family.
         debug_assert!(prefix_len <= 65535);
@@ -169,9 +204,7 @@ impl Decoder {
 
         let ipv4 = key.is_ipv4();
         if !self.fragments.contains_key(&key) {
-            if !matches!(protocol, IpProtocol::Tcp | IpProtocol::Udp) {
-                return None;
-            }
+            TransportProtocol::from_ip(protocol)?;
             if !ipv4 && offset == 0 && !complete_transport_header(protocol, data) {
                 if let Some(binding) = binding {
                     binding.reject();
@@ -232,7 +265,7 @@ impl Decoder {
             || assembly.data.len() > 65535 - prefix_len
         {
             if ipv4 {
-                self.fragments.remove(&key);
+                self.remove_assembly(&key);
             } else {
                 // RFC 5722: free the IPv6 assembly immediately and mark its
                 // binding so `Routes` retains only its compact identity.
@@ -242,28 +275,40 @@ impl Decoder {
         }
 
         let length = assembly.data.len().max(end);
-        // Reject growth before allocating or zeroing attacker-selected offsets.
-        let required = assembly.data.capacity().max(length);
-        if !assembly.lease.resize(ASSEMBLY_METADATA + required, now) {
-            self.fragments.remove(&key);
-            return None;
-        }
-
-        // Avoid Vec's geometric growth exceeding the reserved allowance or crowding
-        // out concurrent interleaved datagrams. The allocator may still supply
-        // extra capacity, which must also be charged.
-        assembly.data.reserve_exact(length - assembly.data.len());
-        if !assembly
-            .lease
-            .resize(ASSEMBLY_METADATA + assembly.data.capacity(), now)
-        {
-            self.fragments.remove(&key);
-            return None;
+        // Grow in bounded power-of-two steps to avoid O(N^2) reallocation and
+        // per-fragment lease locking, falling back to exact `length` under tight budget.
+        if length > assembly.data.capacity() {
+            let max_len = if !more {
+                end
+            } else {
+                assembly.total.unwrap_or(65535 - prefix_len)
+            };
+            let target = length.next_power_of_two().min(max_len);
+            let reserve_to =
+                if target > length && assembly.lease.try_resize(ASSEMBLY_METADATA + target, now) {
+                    target
+                } else if assembly.lease.resize(ASSEMBLY_METADATA + length, now) {
+                    length
+                } else {
+                    self.remove_assembly(&key);
+                    return None;
+                };
+            assembly
+                .data
+                .reserve_exact(reserve_to - assembly.data.len());
+            if assembly.data.capacity() > reserve_to
+                && !assembly
+                    .lease
+                    .resize(ASSEMBLY_METADATA + assembly.data.capacity(), now)
+            {
+                self.remove_assembly(&key);
+                return None;
+            }
         }
 
         if assembly.ranges.add(offset, data.len()).is_err() {
             if ipv4 {
-                self.fragments.remove(&key);
+                self.remove_assembly(&key);
             } else {
                 self.reject_ipv6(key, binding.or(assembly_binding.as_ref()));
             }
@@ -274,8 +319,8 @@ impl Decoder {
             assembly.total = Some(end);
         }
 
-        // SAFETY: `reserve_exact` and the lease check above already budgeted
-        // `capacity >= length` where `length = max(len, end)` and `end = offset + data.len()`,
+        // SAFETY: The reservation check above budgeted `capacity >= length`
+        // where `length = max(len, end)` and `end = offset + data.len()`,
         // so appending or resizing up to `length` cannot reallocate past the lease,
         // and `offset..end` lies within the initialized slice on the overwrite branch.
         debug_assert!(assembly.data.capacity() >= length);
@@ -295,7 +340,7 @@ impl Decoder {
         if assembly.total != Some(assembly.ranges.peek_front()) {
             return None;
         }
-        let assembly = self.fragments.remove(&key)?;
+        let assembly = self.remove_assembly(&key)?;
         if binding.is_some_and(|binding| binding.is_rejected()) {
             return None;
         }

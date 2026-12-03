@@ -99,10 +99,10 @@ fn offload_metadata_must_match_the_packet_before_checksums_can_be_trusted() {
             bytes.extend_from_slice(&packet);
             bytes
         };
-        assert_eq!(
-            platform::offload::normalize(&mut encode(valid)).unwrap(),
-            (true, Some(1000))
-        );
+        let meta = platform::offload::normalize(&mut encode(valid)).unwrap();
+        assert!(meta.checksum_verified);
+        assert_eq!(meta.udp_segment_size, std::num::NonZeroU16::new(1000));
+        assert!(meta.ip.is_some());
         for header in [
             VirtioNetHdr { flags: 0, ..valid },
             VirtioNetHdr {
@@ -121,6 +121,10 @@ fn offload_metadata_must_match_the_packet_before_checksums_can_be_trusted() {
                 gso_type: tun_rs::VIRTIO_NET_HDR_GSO_TCPV4,
                 ..valid
             },
+            VirtioNetHdr {
+                gso_type: VIRTIO_NET_HDR_GSO_UDP_L4 | 0x80,
+                ..valid
+            },
         ] {
             assert!(platform::offload::normalize(&mut encode(header)).is_err());
         }
@@ -128,5 +132,56 @@ fn offload_metadata_must_match_the_packet_before_checksums_can_be_trusted() {
         for length in 0..VIRTIO_NET_HDR_LEN + usize::from(valid.csum_start) + 8 {
             assert!(platform::offload::normalize(&mut original[..length].to_vec()).is_err());
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tcp_gso_accepts_ecn_bit_while_rejecting_bare_ecn_or_udp_ecn() {
+    use smoltcp::wire::TcpControl;
+    use tun_rs::{
+        VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
+    };
+
+    const GSO_ECN: u8 = 0x80;
+    for ipv6 in [false, true] {
+        let f = crate::tests::flow(ipv6);
+        let tcp_pkt = crate::tests::segment(f, 100, Some(200), TcpControl::Psh, &[3; 3000]).bytes;
+        let base_type = if ipv6 {
+            VIRTIO_NET_HDR_GSO_TCPV6
+        } else {
+            VIRTIO_NET_HDR_GSO_TCPV4
+        };
+        let mut frame = vec![0; VIRTIO_NET_HDR_LEN];
+        VirtioNetHdr {
+            flags: 1,
+            gso_type: base_type | GSO_ECN,
+            hdr_len: 0,
+            gso_size: 1220,
+            csum_start: if ipv6 { 40 } else { 20 },
+            csum_offset: 16,
+        }
+        .encode(&mut frame)
+        .unwrap();
+        frame.extend_from_slice(&tcp_pkt);
+        let meta = platform::offload::normalize(&mut frame).unwrap();
+        assert!(meta.checksum_verified);
+        assert!(meta.udp_segment_size.is_none());
+        assert!(meta.ip.is_some());
+
+        // Bare ECN bit with no TCP GSO base type must still be rejected.
+        let mut bare_ecn = vec![0; VIRTIO_NET_HDR_LEN];
+        VirtioNetHdr {
+            flags: 1,
+            gso_type: GSO_ECN,
+            hdr_len: 0,
+            gso_size: 1220,
+            csum_start: if ipv6 { 40 } else { 20 },
+            csum_offset: 16,
+        }
+        .encode(&mut bare_ecn)
+        .unwrap();
+        bare_ecn.extend_from_slice(&tcp_pkt);
+        assert!(platform::offload::normalize(&mut bare_ecn).is_err());
     }
 }
