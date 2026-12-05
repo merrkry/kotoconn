@@ -68,8 +68,8 @@ kotoconn-tun = { path = "crates/tun" }
 kotoconn-typescript = { path = "crates/typescript" }
 napi = { version = "3.16.3", default-features = false, features = ["napi9"] }
 moka = { version = "0.12.16", default-features = false, features = ["sync"] }
-oxc = { version = "0.149.0", default-features = false }
-parking_lot = "0.12.5"
+oxc = { version = "0.161.0", default-features = false }
+parking_lot = "0.13.0"
 rand = "0.10.2"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-aws-lc-rs"] }
 rustls = { version = "0.23.44", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
