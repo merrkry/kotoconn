@@ -15,12 +15,12 @@ services:
       - ${CASE_DIR}/gateway:/config:ro
     profiles: [nested]
   peer:
-    image: ghcr.io/sagernet/sing-box:v1.14.4@sha256:988b3b5369524452a1ff3ae7ee6d9c2afc675d2d820501d18d20b3ba230a11ad
+    image: ghcr.io/sagernet/sing-box:v1.14.9@sha256:986613ff16b7f041357ae519899bf8ec48811b762196cfb2abf6cd4d08abecc2
     command: [run, -c, /config/peer.json]
     volumes:
       - ${CASE_DIR}:/config:ro
   entry:
-    image: ghcr.io/sagernet/sing-box:v1.14.4@sha256:988b3b5369524452a1ff3ae7ee6d9c2afc675d2d820501d18d20b3ba230a11ad
+    image: ghcr.io/sagernet/sing-box:v1.14.9@sha256:986613ff16b7f041357ae519899bf8ec48811b762196cfb2abf6cd4d08abecc2
     command: [run, -c, /config/entry.json]
     volumes:
       - ${CASE_DIR}:/config:ro

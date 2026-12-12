@@ -19,13 +19,13 @@ concurrency:
 jobs:
   release:
     name: Prepare the release
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     outputs:
       tag: ${{ steps.release.outputs.tag }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - id: release
@@ -64,7 +64,7 @@ jobs:
       # glibc 2.28, the baseline of tools/rust.py, with a current GCC.
       IMAGE: quay.io/pypa/manylinux_2_28_${{ matrix.architecture }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Find missing assets
