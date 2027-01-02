@@ -1,4 +1,4 @@
-FROM docker.io/library/debian:bookworm-slim@sha256:a3bba7dc7dbcc1f37c2856c51fc9a7fac96608f50cb87b1b4e4d8b8c85ae988e AS runtime
+FROM docker.io/library/debian:bookworm-slim@sha256:89752e4ca018819124905ecbc6990f385c0e2aab3b7cf7ccb104d7ad3fc5ab5b AS runtime
 
 # Rust compilation is a moon dependency. This image only packages its outputs.
 FROM runtime AS app
@@ -14,7 +14,7 @@ COPY target/anytls-interop/anytls-tests /usr/local/bin/anytls-tests
 COPY target/anytls-interop/anytls-go-peer /usr/local/bin/anytls-go-peer
 ENTRYPOINT ["anytls-tests"]
 
-FROM ghcr.io/astral-sh/uv:0.13.6 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0 AS uv
 
 FROM runtime AS test-runtime
 COPY --from=uv /uv /usr/local/bin/uv
